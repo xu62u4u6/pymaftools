@@ -7,6 +7,7 @@ MCP server or agent can wrap these commands without parsing prose::
     pymaftools inspect cohort.maf --json
     pymaftools oncoplot cohort.maf -o oncoplot.png --top 20
     pymaftools interactions cohort.maf --top 25 --json
+    pymaftools vcf-merge --mutect2 a.vcf --muse b.vcf -o consensus.vcf --json
     pymaftools session-info
 
 Every JSON record starts with ``schema_version`` (see
@@ -253,6 +254,133 @@ def cmd_session_info(args: argparse.Namespace) -> dict[str, Any]:
     return {"command": "session-info", **session_info()}
 
 
+_VCF_CALLER_FLAGS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("mutect2", ("--mutect2",)),
+    ("muse", ("--muse",)),
+    ("varscan2", ("--varscan2", "--varscan")),
+    ("pindel", ("--pindel",)),
+    ("strelka2", ("--strelka2",)),
+    ("deepsomatic", ("--deepsomatic",)),
+    ("dragen", ("--dragen",)),
+    ("lofreq", ("--lofreq",)),
+)
+
+
+def _read_caller_vcf(
+    paths: Sequence[str],
+    caller: str,
+    tumor_id: str | None,
+    normal_id: str | None,
+):
+    from .core.VCF import VCF
+
+    try:
+        return VCF.read_vcf(
+            list(paths),
+            caller=caller,
+            tumor_sample=tumor_id,
+            normal_sample=normal_id,
+        )
+    except ValueError:
+        if tumor_id is None and normal_id is None:
+            raise
+        # Callers such as VarScan2 emit literal NORMAL/TUMOR column names even
+        # when sample-specific --tumor-id/--normal-id are provided.
+        return VCF.read_vcf(list(paths), caller=caller)
+
+
+def cmd_vcf_merge(args: argparse.Namespace) -> dict[str, Any]:
+    import json
+    from pathlib import Path
+
+    from .core.VCF import VCF
+
+    vcfs = []
+    for caller_name, _ in _VCF_CALLER_FLAGS:
+        paths = getattr(args, caller_name, None) or []
+        if not paths:
+            continue
+        raw = _read_caller_vcf(paths, caller_name, args.tumor_id, args.normal_id)
+        vcfs.append(
+            raw.filter_variants(
+                min_dp=args.min_dp,
+                min_ad=args.min_ad,
+                min_af=args.min_af,
+            )
+        )
+
+    for path in args.vcfs or []:
+        raw = _read_caller_vcf([path], "auto", args.tumor_id, args.normal_id)
+        vcfs.append(
+            raw.filter_variants(
+                min_dp=args.min_dp,
+                min_ad=args.min_ad,
+                min_af=args.min_af,
+            )
+        )
+
+    if not vcfs:
+        raise ValueError(
+            "Provide at least one caller VCF via positional paths or "
+            "--mutect2/--muse/--varscan/--pindel/--strelka2/..."
+        )
+
+    merged = VCF.merge_callers(
+        vcfs,
+        min_callers=args.min_callers,
+        min_callers_snv=args.min_callers_snv,
+        min_callers_indel=args.min_callers_indel,
+        aggregation=args.aggregation,
+        sort=True,
+    )
+    if args.tumor_id or args.normal_id:
+        merged.header = dict(getattr(merged, "header", None) or {})
+        if args.tumor_id:
+            merged.header["tumor_sample"] = args.tumor_id
+        if args.normal_id:
+            merged.header["normal_sample"] = args.normal_id
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    merged.to_file(out_path, sort=True)
+
+    summary = VCF.concordance_summary(
+        vcfs,
+        min_callers=args.min_callers,
+        min_callers_snv=args.min_callers_snv,
+        min_callers_indel=args.min_callers_indel,
+    )
+    if args.summary_json:
+        summary_path = Path(args.summary_json)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n",
+            encoding="utf-8",
+        )
+
+    record: dict[str, Any] = {
+        "command": "vcf-merge",
+        "output": str(out_path),
+        "n_consensus_variants": int(len(merged)),
+        "callers": summary.get("callers", []),
+        "summary": summary,
+        "parameters": {
+            "min_dp": args.min_dp,
+            "min_ad": args.min_ad,
+            "min_af": args.min_af,
+            "min_callers": args.min_callers,
+            "min_callers_snv": args.min_callers_snv,
+            "min_callers_indel": args.min_callers_indel,
+            "aggregation": args.aggregation,
+            "tumor_id": args.tumor_id,
+            "normal_id": args.normal_id,
+        },
+    }
+    if args.summary_json:
+        record["summary_json"] = str(args.summary_json)
+    return record
+
+
 # --------------------------------------------------------------------------
 # text rendering (non-JSON mode)
 # --------------------------------------------------------------------------
@@ -297,6 +425,17 @@ def _print_text(record: dict[str, Any]) -> None:
                 f"  {row['gene1']} - {row['gene2']}: {row['interaction']}, "
                 f"FDR={row['adjusted_p_value']}"
             )
+    elif command == "vcf-merge":
+        summary = record.get("summary") or {}
+        print(
+            f"{record['output']}: {record['n_consensus_variants']} consensus variants "
+            f"(unique={summary.get('total_unique_variants', 0)}, "
+            f"snv={summary.get('snv_consensus_count', 0)}, "
+            f"indel={summary.get('indel_consensus_count', 0)})"
+        )
+        print(f"  callers: {', '.join(record.get('callers') or [])}")
+        if record.get("summary_json"):
+            print(f"  summary_json: {record['summary_json']}")
     elif command == "session-info":
         print(
             f"pymaftools {record['pymaftools']} (Python {record['python']}, "
@@ -388,11 +527,66 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inter.set_defaults(func=cmd_interactions)
 
+    vcf_merge = sub.add_parser(
+        "vcf-merge",
+        help="filter and consensus-merge multi-caller somatic VCFs into vcf2maf-ready VCF",
+    )
+    vcf_merge.add_argument(
+        "vcfs",
+        nargs="*",
+        help="optional caller VCF paths with automatic caller detection",
+    )
+    for caller_name, flags in _VCF_CALLER_FLAGS:
+        vcf_merge.add_argument(
+            *flags,
+            dest=caller_name,
+            action="append",
+            default=[],
+            metavar="VCF",
+            help=f"{caller_name} VCF path (repeatable, e.g. SNP + INDEL)",
+        )
+    vcf_merge.add_argument("--min-dp", type=int, default=30, help="minimum tumour depth")
+    vcf_merge.add_argument(
+        "--min-ad", type=int, default=3, help="minimum tumour alt allele depth"
+    )
+    vcf_merge.add_argument(
+        "--min-af", type=float, default=0.05, help="minimum tumour alt allele fraction"
+    )
+    vcf_merge.add_argument(
+        "--min-callers", type=int, default=2, help="minimum distinct callers"
+    )
+    vcf_merge.add_argument(
+        "--min-callers-snv", type=int, default=None, help="SNV-specific min callers"
+    )
+    vcf_merge.add_argument(
+        "--min-callers-indel",
+        type=int,
+        default=None,
+        help="INDEL-specific min callers",
+    )
+    vcf_merge.add_argument(
+        "--aggregation",
+        choices=("priority", "median", "mean"),
+        default="priority",
+        help="cross-caller DP/AD/AF aggregation strategy",
+    )
+    vcf_merge.add_argument("--tumor-id", default=None, help="output tumour sample ID")
+    vcf_merge.add_argument("--normal-id", default=None, help="output normal sample ID")
+    vcf_merge.add_argument(
+        "-o", "--output", required=True, help="output harmonized VCF (.vcf or .vcf.gz)"
+    )
+    vcf_merge.add_argument(
+        "--summary-json",
+        default=None,
+        help="also write concordance summary JSON to this path",
+    )
+    vcf_merge.set_defaults(func=cmd_vcf_merge)
+
     info = sub.add_parser("session-info", help="package and dependency versions")
     info.set_defaults(func=cmd_session_info)
 
     # Accept --json after the subcommand too (`pymaftools inspect x.maf --json`).
-    for subparser in (inspect, onco, inter, info):
+    for subparser in (inspect, onco, inter, vcf_merge, info):
         subparser.add_argument(
             "--json",
             action="store_true",
