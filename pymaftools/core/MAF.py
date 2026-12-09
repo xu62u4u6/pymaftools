@@ -9,6 +9,7 @@ from functools import lru_cache
 from importlib.resources import files
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 import pandas as pd
 
 from .._deprecation import DeprecatedClassAttribute, warn_deprecated
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from ..plot.MafPlot import MafPlot
     from .SampleManifest import SampleManifest
     from .TMBAudit import TMBAudit
+    from .VariantClassCountTable import VariantClassCountTable
 
 
 @lru_cache(maxsize=1)
@@ -940,6 +942,91 @@ class MAF(pd.DataFrame):
         """
         from .SmallVariationTable import SmallVariationTable
 
+        events, sample_universe = self._gene_table_events(
+            sample_manifest, samples, caller="to_gene_table()"
+        )
+        grouped = events.groupby(["Hugo_Symbol", "sample_ID"], sort=True)[
+            "Variant_Classification"
+        ].agg(event_count="size", first_classification="first")
+        grouped["classification"] = grouped["first_classification"].where(
+            grouped["event_count"].eq(1), "Multi_Hit"
+        )
+        gene_matrix = grouped["classification"].unstack("sample_ID", fill_value=False)
+        gene_matrix = gene_matrix.fillna(False)
+        return self._finish_gene_table(
+            SmallVariationTable(gene_matrix),
+            events,
+            sample_manifest,
+            sample_universe,
+            fill_value=False,
+        )
+
+    def to_variant_class_counts(
+        self,
+        sample_manifest: "SampleManifest | None" = None,
+        *,
+        samples: Iterable[object] | None = None,
+    ) -> "VariantClassCountTable":
+        """
+        Gene × sample table of per-class variant counts, without ``Multi_Hit`` loss.
+
+        Same rows, columns, metadata, sample universe, warnings and errors as
+        :meth:`to_gene_table`, but each cell records how many events of every
+        variant class the gene has in that sample (0, 1, 2, or 3 meaning 3 or
+        more). A cell is non-zero exactly where :meth:`to_gene_table` is not
+        ``False``. Built directly from the event table; the string table is
+        never materialised.
+
+        Query the result with its methods, e.g. ``table.has_truncating()``,
+        ``table.hit_count(table.TRUNCATING_CLASSES) >= 2`` (two truncating
+        events: a two-hit candidate, since a MAF has no phasing) or
+        ``table.decode_cell("TP53", sample)``.
+
+        Parameters
+        ----------
+        sample_manifest : SampleManifest, optional
+            Full, auditable sample universe (eligible samples become columns).
+        samples : iterable of sample IDs, optional
+            Full sample universe as plain IDs, including samples with zero
+            events. Mutually exclusive with ``sample_manifest``.
+
+        Returns
+        -------
+        VariantClassCountTable
+        """
+        from . import class_counts
+        from .VariantClassCountTable import VariantClassCountTable
+
+        events, sample_universe = self._gene_table_events(
+            sample_manifest, samples, caller="to_variant_class_counts()"
+        )
+        codes = class_counts.encode_events(
+            events["Hugo_Symbol"], events["sample_ID"], events["Variant_Classification"]
+        )
+        matrix = codes.unstack("sample", fill_value=np.uint64(0))
+        matrix.index.name = "Hugo_Symbol"
+        matrix.columns.name = "sample_ID"
+        return self._finish_gene_table(
+            VariantClassCountTable(matrix),
+            events,
+            sample_manifest,
+            sample_universe,
+            fill_value=0,
+        )
+
+    def _gene_table_events(
+        self,
+        sample_manifest: "SampleManifest | None",
+        samples: Iterable[object] | None,
+        *,
+        caller: str,
+    ) -> "tuple[pd.DataFrame, pd.Index | None]":
+        """Validate gene-table inputs; return the events and the sample universe.
+
+        Shared by :meth:`to_gene_table` and :meth:`to_variant_class_counts` so
+        both report the same warnings and errors. Warnings point at the
+        caller's caller (``stacklevel=3``).
+        """
         if sample_manifest is not None and samples is not None:
             raise ValueError("Pass either sample_manifest or samples, not both.")
         if (
@@ -953,13 +1040,13 @@ class MAF(pd.DataFrame):
                 warnings.warn(
                     f"MAF has an attached sample_manifest with {len(omitted)} "
                     f"eligible sample(s) absent from current events (examples: "
-                    f"{omitted[:3].tolist()}); to_gene_table() does not "
+                    f"{omitted[:3].tolist()}); {caller} does not "
                     "implicitly apply it so sliced subsets never resurrect "
                     "excluded samples as wild-type. Pass "
                     "sample_manifest=maf.sample_manifest to retain zero-mutation "
                     "samples for the full cohort, or pass a subsetted manifest.",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
         sample_universe = None
         if samples is not None:
@@ -980,13 +1067,13 @@ class MAF(pd.DataFrame):
             )
             if other_classes:
                 warnings.warn(
-                    "to_gene_table() is keeping non-nonsynonymous events "
+                    f"{caller} is keeping non-nonsynonymous events "
                     f"{other_classes[:6]}{'...' if len(other_classes) > 6 else ''}. "
                     "For a typical driver-focused oncoplot or frequency analysis, "
                     "call maf.filter_maf(MAF.nonsynonymous_types) first; ignore "
                     "this warning if keeping them is intended.",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
 
         if sample_manifest is not None:
@@ -1013,22 +1100,31 @@ class MAF(pd.DataFrame):
                 "cannot be placed in a gene row and are left out of the gene "
                 "table (their samples are kept).",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
-        grouped = events.groupby(["Hugo_Symbol", "sample_ID"], sort=True)[
-            "Variant_Classification"
-        ].agg(event_count="size", first_classification="first")
-        grouped["classification"] = grouped["first_classification"].where(
-            grouped["event_count"].eq(1), "Multi_Hit"
-        )
-        gene_matrix = grouped["classification"].unstack("sample_ID", fill_value=False)
-        gene_matrix = gene_matrix.fillna(False)
-        result = SmallVariationTable(gene_matrix)
+        return events, sample_universe
+
+    def _finish_gene_table(
+        self,
+        result,
+        events: pd.DataFrame,
+        sample_manifest: "SampleManifest | None",
+        sample_universe: "pd.Index | None",
+        *,
+        fill_value: Any,
+    ):
+        """Apply the sample universe, metadata, scientific context and input
+        fingerprint to a freshly built gene × sample ``result``.
+
+        ``fill_value`` is the "no event" cell for samples added here (``False``
+        for the string table, ``0`` for encoded counts).
+        """
+        from .SmallVariationTable import SmallVariationTable
 
         if sample_universe is not None:
             result = result.reindex(
                 columns=sample_universe,
-                fill_value=False,
+                fill_value=fill_value,
                 sample_fill_value=pd.NA,
             )
         elif sample_manifest is None:
@@ -1040,18 +1136,18 @@ class MAF(pd.DataFrame):
                     f"row (e.g. {lost[:3].tolist()}); kept as all-False "
                     "columns so frequency denominators stay correct.",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
                 result = result.reindex(
                     columns=result.columns.append(lost),
-                    fill_value=False,
+                    fill_value=fill_value,
                     sample_fill_value=pd.NA,
                 )
 
         if sample_manifest is not None:
             result = result.reindex(
                 columns=sample_manifest.eligible_samples,
-                fill_value=False,
+                fill_value=fill_value,
                 sample_fill_value=pd.NA,
             )
             result.sample_metadata = sample_manifest.eligible_frame()

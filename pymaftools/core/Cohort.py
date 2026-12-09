@@ -9,8 +9,17 @@ import warnings
 from .PivotTable import PivotTable
 from ._atomic import atomic_output_path
 from .._deprecation import deprecated_alias, warn_deprecated
+from .pivot_io import check_encoding_schema
 import sqlite3
 from pathlib import Path
+
+
+def _encoding_fields(table: PivotTable) -> dict[str, str]:
+    """Bit-layout fields for the HDF5 table registry ("" for plain tables)."""
+    fields = {"encoding_version": "", "class_slots_json": ""}
+    if hasattr(table, "_encoding_schema"):
+        fields.update(table._encoding_schema())
+    return fields
 
 
 class Cohort:
@@ -371,6 +380,12 @@ class Cohort:
         db_path = Path(db_path)
 
         for table_name, table in self.tables.items():
+            if hasattr(table, "_encoding_schema"):
+                raise NotImplementedError(
+                    f"Table '{table_name}' is a {type(table).__name__} of "
+                    "bit-packed codes, which SQLite cannot store safely (signed "
+                    "64-bit INTEGER, no class_slots). Use cohort.to_h5(path)."
+                )
             warn_sqlite_unpersisted_attributes(table, table_name=table_name)
 
         registry = self.to_sql_registry()
@@ -502,10 +517,18 @@ class Cohort:
                             "class_name": type(table).__name__,
                             "storage_key": f"tables/table_{index:06d}",
                             "value_scale": getattr(table, "value_scale", None) or "",
+                            **_encoding_fields(table),
                         }
                         for index, (table_name, table) in enumerate(self.tables.items())
                     ],
-                    columns=["table_name", "class_name", "storage_key", "value_scale"],
+                    columns=[
+                        "table_name",
+                        "class_name",
+                        "storage_key",
+                        "value_scale",
+                        "encoding_version",
+                        "class_slots_json",
+                    ],
                 )
                 store.put("table_registry", table_registry)
 
@@ -595,6 +618,11 @@ class Cohort:
                         )
                         table_cls = PivotTable
 
+                check_encoding_schema(
+                    table_cls,
+                    {key: row[key] for key in table_registry.columns},
+                    source=f"Cohort table '{table_name}' in '{h5_path}'",
+                )
                 pivot = table_cls(data)
                 if "value_scale" in table_registry.columns and hasattr(
                     pivot, "value_scale"
