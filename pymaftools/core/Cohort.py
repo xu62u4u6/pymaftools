@@ -269,9 +269,114 @@ class Cohort:
         return new_instance
 
     def __getattr__(self, name: str) -> PivotTable:
-        if name in self.tables:
-            return self.tables[name]
+        # Read ``tables`` straight from ``__dict__``: during pickle.load /
+        # copy.deepcopy the instance exists before ``__dict__`` is restored,
+        # and ``self.tables`` would re-enter __getattr__ forever.
+        tables = object.__getattribute__(self, "__dict__").get("tables")
+        if tables is not None and name in tables:
+            return tables[name]
         raise AttributeError(f"'Cohort' object has no attribute '{name}'")
+
+    def gene(
+        self,
+        symbol: str,
+        tables: Iterable[str] | str | None = None,
+        *,
+        gene_column: str = "gene_name",
+        missing: str = "omit",
+    ) -> pd.DataFrame:
+        """
+        Pull one gene across tables as a sample-aligned DataFrame.
+
+        Each table is resolved independently: first an exact match of
+        ``symbol`` in ``table.index`` (e.g. a mutation table keyed by HGNC
+        symbol), otherwise ``table.feature_metadata[gene_column] == symbol``
+        (e.g. expression / CNV tables keyed by Ensembl ID).
+
+        Parameters
+        ----------
+        symbol : str
+            Gene symbol to look up.
+        tables : iterable of str, optional
+            Table names to search, in output column order. Default: all tables.
+        gene_column : str, default "gene_name"
+            ``feature_metadata`` column holding gene symbols.
+        missing : {"omit", "raise"}, default "omit"
+            What to do with a table that does not contain ``symbol``:
+            ``"omit"`` skips it, ``"raise"`` raises ``KeyError``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Index = ``self.sample_IDs``; one column per table that contains
+            ``symbol``. ``df.attrs["feature_ids"]`` maps each column to the
+            feature ID it was read from.
+
+        Raises
+        ------
+        KeyError
+            Unknown table name, ``symbol`` absent from every searched table,
+            or absent from one table with ``missing="raise"``.
+        ValueError
+            ``symbol`` maps to more than one feature in a table, or
+            ``missing`` is not ``"omit"``/``"raise"``.
+        """
+        if missing not in {"omit", "raise"}:
+            raise ValueError(
+                f"missing must be 'omit' or 'raise', got {missing!r}."
+            )
+        available = list(self.tables)
+        if tables is None:
+            table_names = available
+        else:
+            table_names = [tables] if isinstance(tables, str) else list(tables)
+            unknown = [name for name in table_names if name not in self.tables]
+            if unknown:
+                raise KeyError(
+                    f"Unknown table(s) {unknown} in Cohort('{self.name}'). "
+                    f"Available tables: {available}."
+                )
+
+        columns: dict[str, pd.Series] = {}
+        feature_ids: dict[str, object] = {}
+        for table_name in table_names:
+            table = self.tables[table_name]
+            candidates = table.index[table.index == symbol]
+            if len(candidates) == 0 and gene_column in table.feature_metadata:
+                symbols = table.feature_metadata[gene_column]
+                candidates = symbols.index[symbols == symbol]
+            if len(candidates) > 1:
+                raise ValueError(
+                    f"Gene symbol '{symbol}' maps to {len(candidates)} features "
+                    f"in table '{table_name}': {list(candidates)}. Select one "
+                    f"explicitly, e.g. cohort.{table_name}.loc['{candidates[0]}']."
+                )
+            if len(candidates) == 0:
+                if missing == "raise":
+                    raise KeyError(
+                        f"Gene symbol '{symbol}' not found in table "
+                        f"'{table_name}' (searched index and "
+                        f"feature_metadata['{gene_column}']). Pass "
+                        "missing='omit' to skip tables without it."
+                    )
+                continue
+            feature_id = candidates[0]
+            row = table.loc[feature_id]
+            columns[table_name] = pd.Series(
+                row.to_numpy(), index=table.columns, name=table_name
+            ).reindex(self.sample_IDs)
+            feature_ids[table_name] = feature_id
+
+        if not columns:
+            raise KeyError(
+                f"Gene symbol '{symbol}' not found in any of tables "
+                f"{table_names} (searched index and "
+                f"feature_metadata['{gene_column}']). Check the symbol, or pass "
+                "gene_column=... if symbols live in another metadata column."
+            )
+        result = pd.DataFrame(columns, index=self.sample_IDs)
+        result.attrs["feature_ids"] = feature_ids
+        return result
 
     def info(self) -> str:
         """
@@ -535,7 +640,9 @@ class Cohort:
         print(f"[Cohort] saved to {h5_path}")
 
     @classmethod
-    def read_h5(cls, h5_path: str) -> Cohort:
+    def read_h5(
+        cls, h5_path: str, *, tables: Iterable[str] | str | None = None
+    ) -> Cohort:
         """
         Load Cohort from HDF5 format.
 
@@ -543,6 +650,14 @@ class Cohort:
         ----------
         h5_path : str
             Path to the HDF5 file.
+        tables : iterable of str, optional
+            Load only these tables (in this order); unselected tables are not
+            read from disk. Default: all tables.
+
+        Raises
+        ------
+        KeyError
+            If ``tables`` names a table that is not in the file.
 
         Returns
         -------
@@ -565,6 +680,23 @@ class Cohort:
                     "to_h5() to preserve subclass type.",
                     UserWarning,
                     stacklevel=2,
+                )
+
+            if tables is not None:
+                requested = list(
+                    dict.fromkeys([tables] if isinstance(tables, str) else tables)
+                )
+                stored = table_registry["table_name"].tolist()
+                unknown = [name for name in requested if name not in stored]
+                if unknown:
+                    raise KeyError(
+                        f"Table(s) {unknown} not found in '{h5_path}'. "
+                        f"Tables in file: {stored}."
+                    )
+                table_registry = (
+                    table_registry.set_index("table_name", drop=False)
+                    .loc[requested]
+                    .reset_index(drop=True)
                 )
 
             for _, row in table_registry.iterrows():
