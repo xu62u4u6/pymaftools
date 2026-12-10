@@ -275,7 +275,12 @@ def to_jsonable(obj: Any) -> Any:
 
     Handles objects with ``to_dict()``, dataclasses, DataFrames, Series, numpy
     arrays/scalars, sets and paths. ``NaN`` -> ``None``; ``inf`` -> ``"inf"``.
+    Tables whose cells are encoded (``VariantClassCountTable``) provide
+    ``to_jsonable_record()`` so raw codes are never emitted.
     """
+    record = getattr(obj, "to_jsonable_record", None)
+    if callable(record) and not isinstance(obj, type):
+        return to_jsonable(record())
     if isinstance(obj, pd.DataFrame):
         return dataframe_to_dict(obj)
     if isinstance(obj, pd.Series):

@@ -114,6 +114,31 @@ global threshold until low-coverage, high-risk modules improve.
   pymaftools knows that background (SampleManifest / ObservationMask), so it
   should export it; EnrichRAG should pass it to `gseapy.enrichr(background=)`.
 
+### VariantClassCountTable decisions (0.6.0)
+
+- `MAF.to_variant_class_counts()` builds a gene x sample table that keeps how
+  many events of each variant class a cell has (0, 1, 2, 3 = 3+), bit-packed
+  into `uint64` (2 bits per class across two 32-bit planes). It is built from
+  events directly, not from `to_gene_table()`, and replaces the
+  `to_gene_class_table()` prototype. Why: the string table collapses every
+  2+ event cell into `Multi_Hit`, which hides two-hit truncating genes and can
+  even hide Silent+Intron combinations; on 840 TCGA samples the encoded table
+  matches every non-empty legacy cell at ~1/4 of the memory.
+- Codes are not numbers. Numeric reductions, arithmetic, variance filters,
+  similarity, PCA without `to_binary=True` and AnnData export raise with the
+  explicit conversion (`to_binary_table()`, `hit_count()`, `class_count()`).
+- Plots decode first instead of refusing: `table.plot.oncoplot()` draws
+  `to_summary_table()` (identical to the legacy figure) and records the lossy
+  conversion in the figure summary (`decoded_from`);
+  `table.plot.somatic_interactions()` tests presence via `to_binary_table()`.
+  Plots with no faithful decoding raise with the conversion to use.
+- Persistence carries the bit layout: HDF5 stores `encoding_version` and
+  `class_slots` and verifies them on read; SQLite is blocked (signed 64-bit
+  INTEGER cannot hold bit 63). `to_json` emits decoded `{class: count}` cells,
+  never raw codes (JSON readers lose precision above 2**53).
+- Not yet: an encoding-aware OncoPlot that splits cells by class or marks
+  two-hit genes (see Plotting Gaps).
+
 ## Shipped in 0.5.0
 
 The full list is in `CHANGELOG.md`. The main roadmap milestones delivered were:
@@ -202,6 +227,9 @@ a global percentage.
       forest plot instead of relying only on capped display odds ratios.
 - [ ] Add chromosome ticks/boundaries to rainfall plots.
 - [ ] Add optional outlier handling and a raw Ti/Tv inset to the MAF overview.
+- [ ] Encoding-aware OncoPlot for `VariantClassCountTable`: split multi-class
+      cells and mark two-hit (e.g. `hit_count(TRUNCATING_CLASSES) >= 2`)
+      genes instead of the lossy `Multi_Hit` summary.
 
 ### 5. Documentation and Developer Experience
 
