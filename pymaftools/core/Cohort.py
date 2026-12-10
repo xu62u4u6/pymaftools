@@ -322,9 +322,7 @@ class Cohort:
             ``missing`` is not ``"omit"``/``"raise"``.
         """
         if missing not in {"omit", "raise"}:
-            raise ValueError(
-                f"missing must be 'omit' or 'raise', got {missing!r}."
-            )
+            raise ValueError(f"missing must be 'omit' or 'raise', got {missing!r}.")
         available = list(self.tables)
         if tables is None:
             table_names = available
