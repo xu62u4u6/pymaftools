@@ -799,3 +799,51 @@ def test_cohort_sqlite_is_blocked(tmp_path, tables):
             warnings.simplefilter("ignore", DeprecationWarning)
             cohort.to_sqlite(str(tmp_path / "cohort.db"))
     assert not (tmp_path / "cohort.db").exists()
+
+
+# --- .plot accessor: decode first, never draw raw codes ----------------------
+
+
+def test_plot_oncoplot_draws_the_decoded_summary_table(tables):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    encoded, legacy = tables
+    oncoplot = encoded.plot.oncoplot(figsize=(6, 4))
+    # Same cells as the legacy string table: the figure is the legacy figure.
+    pd.testing.assert_frame_equal(
+        pd.DataFrame(oncoplot.pivot_table), pd.DataFrame(legacy), check_dtype=False
+    )
+    oncoplot.main().render()
+    summary = oncoplot.summary()
+    assert summary["decoded_from"]["via"] == "to_summary_table()"
+    assert "Multi_Hit" in summary["decoded_from"]["lossy"]
+    oncoplot.close()
+
+
+def test_plot_somatic_interactions_matches_presence_table(tables):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    encoded, legacy = tables
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fig, stats = encoded.plot.somatic_interactions(top=5)
+        _, legacy_stats = legacy.plot.somatic_interactions(top=5)
+    pd.testing.assert_frame_equal(
+        pd.DataFrame(stats).reset_index(drop=True),
+        pd.DataFrame(legacy_stats).reset_index(drop=True),
+    )
+    matplotlib.pyplot.close(fig)
+
+
+@pytest.mark.parametrize("name", ["boxplot", "pca"])
+def test_plot_without_faithful_decoding_names_the_conversion(tables, name):
+    encoded, _ = tables
+    with pytest.raises(TypeError, match=rf"to_binary_table\(\)\.plot\.{name}"):
+        getattr(encoded.plot, name)
+
+
+def test_plot_unknown_attribute_is_attribute_error(tables):
+    encoded, _ = tables
+    assert not hasattr(encoded.plot, "no_such_plot")

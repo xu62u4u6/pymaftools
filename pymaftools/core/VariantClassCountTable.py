@@ -248,6 +248,45 @@ class VariantClassCountTable(PivotTable):
             )
         return self._derived(self._codes() != 0)
 
+    @property
+    def plot(self):
+        """Plots that decode the codes first (see :class:`VariantClassCountPlot`).
+
+        ``table.plot.oncoplot()`` draws the decoded summary table and
+        ``table.plot.somatic_interactions()`` tests presence; other plots raise
+        with the conversion to use.
+        """
+        from ..plot.VariantClassCountPlot import VariantClassCountPlot
+
+        return VariantClassCountPlot(self)
+
+    def to_jsonable_record(self) -> dict[str, Any]:
+        """JSON-ready record with decoded cells (used by ``pymaftools.to_json``).
+
+        Raw codes are never emitted: they are meaningless without the bit
+        layout and lose precision above 2**53 in JSON readers. Only cells with
+        at least one event are listed, as ``{class: count}`` (3 means 3+).
+        """
+        codes = self._codes()
+        rows, cols = np.nonzero(codes)
+        return {
+            "table_type": type(self).__name__,
+            "encoding_version": self.encoding_version,
+            "class_slots": list(self.class_slots),
+            "count_cap": 3,
+            "n_features": int(self.shape[0]),
+            "n_samples": int(self.shape[1]),
+            "samples": [str(sample) for sample in self.columns],
+            "cells": [
+                {
+                    "feature": str(self.index[row]),
+                    "sample": str(self.columns[col]),
+                    "counts": class_counts.decode(codes[row, col], self.class_slots),
+                }
+                for row, col in zip(rows, cols)
+            ],
+        }
+
     def to_summary_table(self):
         """Lossy bridge to the legacy string table (``SmallVariationTable``).
 

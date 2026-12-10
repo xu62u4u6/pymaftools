@@ -984,6 +984,9 @@ class OncoPlot(BasePlot):
         }
         if obs_mask is not None:
             record["n_unobserved_cells"] = n_unobserved
+        decoded_from = getattr(self, "decoded_from", None)
+        if decoded_from:
+            record["decoded_from"] = dict(decoded_from)
         record.update(getattr(self, "_render_info", {}))
         warnings_list = []
         if n_features == 0 or n_samples == 0:
