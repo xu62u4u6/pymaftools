@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+
 import pandas as pd
 from pandas.api.types import is_bool_dtype
 
@@ -29,6 +31,80 @@ class ObservationMask:
     def fully_observed(cls, table) -> "ObservationMask":
         """Create an explicit all-observed mask for a table."""
         return cls(pd.DataFrame(True, index=table.index, columns=table.columns))
+
+    @classmethod
+    def from_panels(
+        cls,
+        features: Iterable[str],
+        sample_to_panel: Mapping[str, str] | pd.Series,
+        panel_to_genes: Mapping[str, Iterable[str]],
+    ) -> "ObservationMask":
+        """Build a mask from per-sample sequencing panels.
+
+        A cell is observed (``True``) when the sample's panel covers the
+        feature. Panel genes outside ``features`` are ignored.
+
+        Parameters
+        ----------
+        features : iterable of str
+            Ordered, unique feature (gene) IDs; the mask's row index.
+        sample_to_panel : Mapping or pd.Series
+            Sample ID -> panel name; keys/index become the mask's columns.
+        panel_to_genes : Mapping[str, Iterable[str]]
+            Panel name -> genes the panel covers.
+
+        Raises
+        ------
+        KeyError
+            A sample's panel is missing from ``panel_to_genes``.
+        ValueError
+            Duplicate features or samples, or a sample without a panel.
+        """
+        feature_index = pd.Index(list(features))
+        if not feature_index.is_unique:
+            duplicated = feature_index[feature_index.duplicated()].unique().tolist()
+            raise ValueError(f"features must be unique; duplicated: {duplicated}.")
+
+        panels = (
+            sample_to_panel.copy()
+            if isinstance(sample_to_panel, pd.Series)
+            else pd.Series(dict(sample_to_panel), dtype=object)
+        )
+        if not panels.index.is_unique:
+            duplicated = panels.index[panels.index.duplicated()].unique().tolist()
+            raise ValueError(
+                f"sample_to_panel sample IDs must be unique; duplicated: {duplicated}."
+            )
+        if panels.isna().any():
+            raise ValueError(
+                "sample_to_panel has sample(s) without a panel: "
+                f"{panels.index[panels.isna()].tolist()}."
+            )
+
+        unknown_panels = sorted(set(panels) - set(panel_to_genes), key=str)
+        if unknown_panels:
+            raise KeyError(
+                f"Panel(s) {unknown_panels} used in sample_to_panel are missing "
+                f"from panel_to_genes. Valid panels: {sorted(panel_to_genes, key=str)}."
+            )
+
+        coverage = {}
+        for panel in panels.unique():
+            genes = panel_to_genes[panel]
+            if isinstance(genes, str):
+                raise TypeError(
+                    f"panel_to_genes['{panel}'] is a string; pass a list of "
+                    f"genes, e.g. ['{genes}']."
+                )
+            coverage[panel] = feature_index.isin(list(genes))
+
+        data = pd.DataFrame(
+            {sample: coverage[panel] for sample, panel in panels.items()},
+            index=feature_index,
+            columns=panels.index,
+            dtype=bool,
+        )
+        return cls(data)
 
     def to_frame(self) -> pd.DataFrame:
         """Return a defensive copy of the mask."""
