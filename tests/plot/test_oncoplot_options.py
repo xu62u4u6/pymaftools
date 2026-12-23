@@ -192,15 +192,18 @@ def test_show_n_leaves_group_lookups_and_summary_on_the_raw_name():
     assert op.summary()["sample_groups"] == ["LUAD", "LUSC"]
 
 
+@pytest.mark.parametrize("title_align", ["start", "center", "end"])
 @pytest.mark.parametrize("first_group_size", [4, 8, 15, 25])
 def test_counted_titles_stay_clear_of_each_other_and_of_the_bar_label(
-    first_group_size,
+    first_group_size, title_align
 ):
     table = _cohort({"LUAD": first_group_size, "LUSC": 50 - first_group_size})
-    op = _grouped(table, figsize=(12, 6), show_n=True)
+    op = _grouped(table, figsize=(12, 6), show_n=True, title_align=title_align)
     op.fig.canvas.draw()
     first, second = _group_titles(op)
-    assert "(n=" in first.get_text() and "(n=" in second.get_text()
+    separator = "\n" if first_group_size == 4 else " "
+    assert first.get_text() == f"LUAD{separator}(n={first_group_size})"
+    assert second.get_text() == f"LUSC{separator}(n={50 - first_group_size})"
     bar_label = _axes_with_title(op, "mutations_count").title
     boxes = [text.get_window_extent() for text in (first, second, bar_label)]
     assert not boxes[0].overlaps(boxes[1])

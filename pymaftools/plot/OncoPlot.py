@@ -726,7 +726,7 @@ class OncoPlot(BasePlot):
         show_n : bool, default False
             Add the number of samples drawn in each section to its title, e.g.
             ``LUAD (n=424)``. If a section is too narrow for that, every title
-            puts the count on a second line.
+            has the count on a second line.
         freq : bool, default False
             Draw a per-section frequency strip right of each sample section.
         freq_suffix : str, default "_freq"
@@ -1268,27 +1268,34 @@ class OncoPlot(BasePlot):
 
     @classmethod
     def _titles_with_n(
-        cls, sections: list[tuple], axes: list, top: list[Track], fontsize: float
+        cls, sections: list[tuple], axes: list, top: list[Track], group_config: dict
     ) -> tuple[list[str], float]:
         """Group titles with sample counts, and how far to lift them (points).
 
-        ``LUAD (n=424)`` when it fits every section. Otherwise all counts go on
-        a second line, lifted above the label of a bar track right below, which
-        is centred over the first section at the height of the titles."""
+        ``LUAD (n=424)``, or every count on a second line if one section is
+        narrower than that. The label of a bar track right below is centred over
+        the first section at title height, so titles that would reach it are
+        lifted above it."""
+
+        def width_pt(text: str) -> float:
+            size = group_config["title_fontsize"]
+            return cls._text_width_pt(text, size, fontweight="bold")
+
         counts = [(str(label), f"(n={len(pos)})") for label, pos in sections]
         room = [ax.get_position().width * ax.figure.get_figwidth() * 72 for ax in axes]
-        lift = 0.0
-        if top and isinstance(top[0], BarTrack) and top[0].label:
-            label_size = top[0].ylabel_size
-            room[0] = (room[0] - cls._text_width_pt(top[0].title, label_size)) / 2
-            lift = 1.5 * label_size
-        one_line = [f"{label} {count}" for label, count in counts]
-        if all(
-            cls._text_width_pt(title, fontsize, fontweight="bold") <= available
-            for title, available in zip(one_line, room)
-        ):
-            return one_line, 0.0
-        return [f"{label}\n{count}" for label, count in counts], lift
+        titles = [f"{label} {count}" for label, count in counts]
+        if any(width_pt(title) > width for title, width in zip(titles, room)):
+            titles = [f"{label}\n{count}" for label, count in counts]
+
+        if not (top and isinstance(top[0], BarTrack) and top[0].label):
+            return titles, 0.0
+        label_size = top[0].ylabel_size
+        beside_label = (room[0] - cls._text_width_pt(top[0].title, label_size)) / 2
+        clear = (
+            group_config["title_align"] != "center"
+            and width_pt(titles[0]) + label_size <= beside_label
+        )
+        return titles, 0.0 if clear else 1.5 * label_size
 
     def _render_simple(
         self,
@@ -1676,9 +1683,7 @@ class OncoPlot(BasePlot):
             title_axes = [fig.add_subplot(self.gs[stitle_row, c]) for c in samp_cols]
             titles, lift = [str(slbl) for slbl, _spos in ssecs], 0.0
             if scfg["show_n"]:
-                titles, lift = self._titles_with_n(
-                    ssecs, title_axes, top, scfg["title_fontsize"]
-                )
+                titles, lift = self._titles_with_n(ssecs, title_axes, top, scfg)
             for ax, title in zip(title_axes, titles):
                 ax.axis("off")
                 ax.text(
