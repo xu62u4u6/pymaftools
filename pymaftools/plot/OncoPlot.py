@@ -8,7 +8,9 @@ import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from matplotlib.gridspec import GridSpec
 from matplotlib.textpath import TextPath
+from matplotlib.transforms import offset_copy
 from .BasePlot import BasePlot
+from .style import ACCENT
 from .Track import (
     Track,
     MainMatrixTrack,
@@ -25,6 +27,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..core.PivotTable import PivotTable
+
+
+def _percent_label(percent: float) -> str:
+    """``46.3`` -> ``"46%"``, rounded like the heat strip's two decimals so the
+    two styles never disagree on a tie (0.465 is ``0.47`` there, so ``47%``)."""
+    return f"{float(f'{percent / 100:.2f}'):.0%}"
 
 
 class OncoPlot(BasePlot):
@@ -348,7 +356,9 @@ class OncoPlot(BasePlot):
         """Register a per-sample bar track for ``render()``.
 
         ``kwargs`` go to :class:`BarTrack`; pass the same ``unit=`` to bars that
-        should be compared, so they are drawn on one scale.
+        should be compared, so they are drawn on one scale. ``scale="log"``
+        keeps small bars readable when a few samples are far above the rest;
+        zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
         """
         if bar_col not in self.sample_metadata.columns:
             hint = (
@@ -410,7 +420,12 @@ class OncoPlot(BasePlot):
     )
 
     def add_freq(
-        self, freq_columns: list[str] | None = None, side: str = "right", **kwargs
+        self,
+        freq_columns: list[str] | None = None,
+        side: str = "right",
+        *,
+        style: str = "heatmap",
+        **kwargs,
     ) -> OncoPlot:
         """Register a per-feature frequency track for ``render()``.
 
@@ -422,9 +437,16 @@ class OncoPlot(BasePlot):
             :meth:`PivotTable.add_freq` (``groups=`` or ``group_col=``).
         side : {"right", "left"}, default "right"
             Which side of the matrix to place the strip(s) on.
+        style : {"heatmap", "bar"}, default "heatmap"
+            ``"heatmap"`` draws colour strips labelled ``0.46``; ``"bar"`` draws
+            one bar track per column labelled ``46%``. Both read the same
+            ``feature_metadata`` columns.
         **kwargs
             Forwarded to :class:`Track.FreqTrack` (e.g. ``annot``, ``linewidths``,
-            ``vmin``/``vmax`` — defaults pin the scale to 0–1).
+            ``vmin``/``vmax`` — defaults pin the scale to 0–1), or to
+            :class:`Track.BarTrack` for ``style="bar"`` (e.g. ``color``,
+            ``size``, ``fontsize``). Bars are in percent with ``unit="%"``, so
+            all of them share one scale; ``vmax=100`` ends it at 100%.
 
         Notes
         -----
@@ -436,6 +458,10 @@ class OncoPlot(BasePlot):
         self._require_columns(
             self.feature_metadata, freq_columns, "feature_metadata", self._FREQ_HINT
         )
+        if style == "bar":
+            return self._add_freq_bars(freq_columns, side, kwargs)
+        if style != "heatmap":
+            raise ValueError(f"style must be 'heatmap' or 'bar'; got {style!r}")
         track = FreqTrack(
             self.feature_metadata[freq_columns], line_color=self.line_color, **kwargs
         )
@@ -443,6 +469,44 @@ class OncoPlot(BasePlot):
         track.summary_info = {"columns": [str(c) for c in freq_columns]}
         self.tracks.append(track)
         return self
+
+    # Axis end / longest frequency bar: leaves room for that bar's label.
+    _FREQ_BAR_HEADROOM = 1.7
+
+    def _add_freq_bars(self, freq_columns: list[str], side: str, kwargs: dict):
+        """Register one percent :class:`BarTrack` per frequency column."""
+        percent = self.feature_metadata[freq_columns] * 100
+        fontsize = kwargs.get("fontsize", 8)
+        options = {
+            "color": ACCENT,
+            "bar_value": True,
+            "value_format": _percent_label,
+            "fontsize": fontsize,
+            "size": self._freq_bar_size(freq_columns, fontsize),
+            "unit": "%",
+        }
+        largest = percent.max().max()
+        if largest > 0:
+            options["vmax"] = largest * self._FREQ_BAR_HEADROOM
+        for column in freq_columns:
+            track = BarTrack(percent[column], column, side=side, **(options | kwargs))
+            track.summary_info = self._column_info(
+                percent[column], column, "feature_metadata"
+            )
+            self._warn_uninformative(track.summary_info)
+            self.tracks.append(track)
+        return self
+
+    def _freq_bar_size(self, freq_columns: list[str], fontsize: float) -> float:
+        """Width ratio that fits a bar with its label, and the column title, on
+        a figure this wide (a fixed ratio collides on small figures)."""
+        title_pt = max(self._text_width_pt(column, 8) for column in freq_columns)
+        column_pt = max(7.5 * fontsize, title_pt + 8)
+        figure_pt = 72 * 0.775 * self.figsize[0]  # inside matplotlib's margins
+        # Matrix plus about 7 units of gene names, spacer and legend.
+        other_width = self.width_ratios[0] + 7
+        free_pt = max(figure_pt - column_pt * len(freq_columns), figure_pt / 4)
+        return max(2.5, other_width * column_pt / free_pt)
 
     def _add_annotation(self, metadata, columns, side, cmap_dict, default_cmap, kwargs):
         """Register one track per column, dtype-inferred (numeric vs categorical),
@@ -634,6 +698,7 @@ class OncoPlot(BasePlot):
         show_titles: bool = True,
         title_fontsize: int = 11,
         title_align: str = "start",
+        show_n: bool = False,
         freq: bool = False,
         freq_suffix: str = "_freq",
         freq_size: float = 1.0,
@@ -658,6 +723,10 @@ class OncoPlot(BasePlot):
 
         Parameters
         ----------
+        show_n : bool, default False
+            Add the number of samples drawn in each section to its title, e.g.
+            ``LUAD (n=424)``. If a section is too narrow for that, every title
+            has the count on a second line.
         freq : bool, default False
             Draw a per-section frequency strip right of each sample section.
         freq_suffix : str, default "_freq"
@@ -673,6 +742,7 @@ class OncoPlot(BasePlot):
             "show_titles": show_titles,
             "title_fontsize": title_fontsize,
             "title_align": title_align,
+            "show_n": show_n,
             "freq": freq,
             "freq_suffix": freq_suffix,
             "freq_size": freq_size,
@@ -1196,6 +1266,37 @@ class OncoPlot(BasePlot):
         req_pt = max_lines * fs * 1.3 + 8.0
         return cls._pts_to_width_ratio(req_pt, fig, other_width_sum, min_ratio=0.8)
 
+    @classmethod
+    def _titles_with_n(
+        cls, sections: list[tuple], axes: list, top: list[Track], group_config: dict
+    ) -> tuple[list[str], float]:
+        """Group titles with sample counts, and how far to lift them (points).
+
+        ``LUAD (n=424)``, or every count on a second line if one section is
+        narrower than that. The label of a bar track right below is centred over
+        the first section at title height, so titles that would reach it are
+        lifted above it."""
+
+        def width_pt(text: str) -> float:
+            size = group_config["title_fontsize"]
+            return cls._text_width_pt(text, size, fontweight="bold")
+
+        counts = [(str(label), f"(n={len(pos)})") for label, pos in sections]
+        room = [ax.get_position().width * ax.figure.get_figwidth() * 72 for ax in axes]
+        titles = [f"{label} {count}" for label, count in counts]
+        if any(width_pt(title) > width for title, width in zip(titles, room)):
+            titles = [f"{label}\n{count}" for label, count in counts]
+
+        if not (top and isinstance(top[0], BarTrack) and top[0].label):
+            return titles, 0.0
+        label_size = top[0].ylabel_size
+        beside_label = (room[0] - cls._text_width_pt(top[0].title, label_size)) / 2
+        clear = (
+            group_config["title_align"] != "center"
+            and width_pt(titles[0]) + label_size <= beside_label
+        )
+        return titles, 0.0 if clear else 1.5 * label_size
+
     def _render_simple(
         self,
         fig,
@@ -1331,6 +1432,13 @@ class OncoPlot(BasePlot):
                 key = id(t) if t.unit is None else t.unit
                 by_unit.setdefault(key, []).append(t)
             for same_unit in by_unit.values():
+                if len({t.scale for t in same_unit}) > 1:
+                    raise ValueError(
+                        f"BarTracks {[t.label for t in same_unit]} share "
+                        f"unit={same_unit[0].unit!r} but mix linear and log axes, so "
+                        "equal lengths would mean different values. Pass the same "
+                        "scale= to all of them, or give them different unit= values."
+                    )
                 shared = max(t._axis_max() for t in same_unit)
                 for t in same_unit:
                     t._shared_max = shared
@@ -1572,13 +1680,17 @@ class OncoPlot(BasePlot):
                 "center": (0.5, "center"),
                 "end": (1.0, "right"),
             }[scfg["title_align"]]
-            for si, (slbl, _spos) in enumerate(ssecs):
-                ax = fig.add_subplot(self.gs[stitle_row, samp_cols[si]])
+            title_axes = [fig.add_subplot(self.gs[stitle_row, c]) for c in samp_cols]
+            titles, lift = [str(slbl) for slbl, _spos in ssecs], 0.0
+            if scfg["show_n"]:
+                titles, lift = self._titles_with_n(ssecs, title_axes, top, scfg)
+            for ax, title in zip(title_axes, titles):
                 ax.axis("off")
                 ax.text(
                     x,
                     0.0,
-                    str(slbl),
+                    title,
+                    transform=offset_copy(ax.transData, fig, y=lift, units="points"),
                     ha=ha,
                     va="bottom",
                     fontsize=scfg["title_fontsize"],

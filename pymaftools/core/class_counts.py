@@ -51,6 +51,15 @@ TRUNCATING_CLASSES: tuple[str, ...] = (
 """Protein-truncating classes: the ``Truncating`` functional group plus
 canonical ``Splice_Site`` (``Splice_Region`` is excluded)."""
 
+COLLAPSED_GROUP: dict[str, str] = {
+    name: "Truncating" if name in TRUNCATING_CLASSES else group
+    for name, group in FUNCTIONAL_GROUP.items()
+    if name in TRUNCATING_CLASSES or group in ("Missense", "In-frame")
+}
+"""Default mapping of :meth:`SmallVariationTable.collapse_classes`: coding
+classes to ``Missense``, ``Truncating`` (``TRUNCATING_CLASSES``) or
+``In-frame``. Extend it with ``COLLAPSED_GROUP | {...}``."""
+
 _SLOT = {name: position for position, name in enumerate(CLASS_SLOTS)}
 _LOW_PLANE = np.uint64(0xFFFFFFFF)
 _HIGH_SHIFT = np.uint64(32)

@@ -168,6 +168,28 @@ removal release.
   explicit conversion to use; oncoplots and somatic interactions decode first;
   HDF5 stores and checks the encoding, and SQLite is not supported (#77).
 
+### 🎛️ OncoPlot options
+
+All are opt-in; without them a figure stays as it was (#86). Unfiltered tables
+look different for another reason, see *Plot fixes*.
+
+* **`SmallVariationTable.collapse_classes(mapping=None)`** relabels variant
+  classes as `Missense`, `Truncating`, `In-frame` and `Multi_Hit`, drawn with
+  the new `"collapsed"` colour map. No mutated cell becomes wild type, so
+  frequencies stay identical: a class outside the mapping becomes `Other`, a
+  missing class stays `Unknown`, and a warning counts both.
+* **`OncoPlot.add_freq(style="bar")`** draws the frequency columns as bars
+  labelled `46%` instead of a heat strip, on one shared percent scale.
+* **`OncoPlot.group_samples(show_n=True)`** titles groups `LUAD (n=424)`,
+  counting the samples drawn.
+* **`BarTrack(scale="log")`**, also through `add_bar()`, draws
+  `log(1 + value)` with ticks in original units and zero on a labelled
+  baseline. Negative values, stacked bars and mixing linear and log bars under
+  one `unit` raise an error that names the fix.
+* `BarTrack(value_format=...)` sets the text of `bar_value=True` labels. Labels
+  of bars that grow to the left are now written past the bar's end instead of
+  on top of it.
+
 ### 🧭 Error messages
 
 * Calling `.plot(...)` like pandas on a table or `MAF` lists the available plot
@@ -414,6 +436,14 @@ rendered PNG bytes verified identical to the previous `dev`).
 
 ### 🎨 Plot fixes
 
+* **Oncoplots of unfiltered tables look different: every mutated cell is now
+  coloured.** A class outside the colour map was drawn white, like wild type,
+  and was missing from the legend. With the default map that hid 79 of the 338
+  mutated cells in the bundled example MAF (`Silent`, `Intron`,
+  `Splice_Region`). Such classes, and custom groups from `collapse_classes()`,
+  now get a colour and a legend entry, also in boolean tables. To leave them
+  out, filter first with `maf.filter_maf(MAF.nonsynonymous_types)`. Figures
+  whose classes are all in the colour map do not change (#86).
 * **Oncoplot colours every nonsynonymous class.** `Translation_Start_Site` and
   `Nonstop_Mutation` had no colour and were drawn white, like wild-type, with
   no legend entry.

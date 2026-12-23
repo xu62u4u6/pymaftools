@@ -148,6 +148,21 @@ global threshold until low-coverage, high-risk modules improve.
 - `BarTrack`s share a value scale only when they declare the same `unit`. Not
   shared by default: TMB next to a percentage would flatten one of them, and
   existing figures would change silently. Undeclared units on one side warn.
+- `scale="log"` draws `log(1 + value)`, not a plain log or symlog axis. A plain
+  log axis has no position for 0 and gives 1 no height; symlog needs a linear
+  threshold that would have to agree between tracks. Tracks sharing a `unit`
+  must also share the `scale`.
+
+### Collapsed variant classes (0.6.0)
+
+- `collapse_classes()` puts `Splice_Site` in `Truncating`, following
+  `TRUNCATING_CLASSES`; `FUNCTIONAL_GROUP` keeps splice variants apart because
+  the consequence plots show them separately.
+- A class outside the mapping becomes `Other` with a warning, never wild type:
+  dropping it would lower the reported mutation frequency.
+- `MainMatrixTrack` gives every class its colour map does not name a colour and
+  a legend entry, for raw and collapsed tables alike. Only the copy-number map
+  (`cmap="cnv"`) may leave labels white: it omits the neutral state on purpose.
 
 ## Shipped in 0.5.0
 

@@ -341,3 +341,136 @@ def test_grouped_bar_shows_label_ticks_and_axis_line_once(side):
     expected[-1 if horizontal else 0] = True
     assert ticked == expected
     assert lined == expected
+
+
+# --- scale="log" ----------------------------------------------------------- #
+
+
+def _tick_values(ax, side):
+    """Labelled value-axis ticks as ``{label: drawn position in pixels}``."""
+    horizontal = side in ("left", "right")
+    axis = ax.xaxis if horizontal else ax.yaxis
+    points = {
+        t.get_text(): p for t, p in zip(axis.get_ticklabels(), axis.get_ticklocs())
+    }
+    to_pixels = ax.transData.transform
+    return {
+        label: to_pixels((loc, 0) if horizontal else (0, loc))[0 if horizontal else 1]
+        for label, loc in points.items()
+    }
+
+
+@pytest.mark.parametrize("side", ALL_SIDES)
+def test_log_ticks_are_powers_of_ten_in_original_units(side):
+    fig, ax = _render(BarTrack([0, 1, 40, 3650], "TMB", side=side, scale="log"))
+    ticks = _tick_values(ax, side)
+    assert set(ticks) == {"0", "1", "10", "100", "1000"}
+    # Equal ratios are (nearly) equal steps: the axis really is logarithmic.
+    steps = abs(ticks["1000"] - ticks["100"]), abs(ticks["100"] - ticks["10"])
+    assert steps[0] == pytest.approx(steps[1], rel=0.05)
+    assert "TMB (log)" in (ax.get_title(), ax.get_xlabel())
+    plt.close(fig)
+
+
+def test_zero_sits_on_the_labelled_baseline_and_one_is_above_it():
+    """On a plain log axis 0 has no position and 1 has no height."""
+    fig, ax = _render(BarTrack([0, 1, 1000], "TMB", scale="log"))
+    fig.canvas.draw()
+    zero, one, largest = [bar.get_window_extent() for bar in ax.patches]
+    baseline = _tick_values(ax, "top")["0"]
+    assert zero.y0 == zero.y1 == pytest.approx(baseline)
+    assert one.height / largest.height == pytest.approx(np.log1p(1) / np.log1p(1000))
+    assert one.height > 5
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("largest", [0.6, 5, 9.9, 50, 1000, 2_000_000])
+def test_log_ticks_never_overprint_and_always_include_zero(largest):
+    for side, figsize in (("top", (6, 0.5)), ("right", (1, 6))):
+        fig, ax = plt.subplots(figsize=figsize)
+        BarTrack([0, largest], side=side, scale="log").render(ax)
+        fig.canvas.draw()
+        axis = ax.xaxis if side == "right" else ax.yaxis
+        labels = axis.get_ticklabels()
+        assert labels[0].get_text() == "0"
+        assert len(labels) > 1
+        boxes = [label.get_window_extent() for label in labels]
+        assert not any(a.overlaps(b) for a, b in zip(boxes, boxes[1:]))
+        plt.close(fig)
+
+
+def test_all_zero_log_bars_still_draw_an_axis():
+    fig, ax = _render(BarTrack([0, 0, 0], scale="log"))
+    assert "0" in _tick_values(ax, "top")
+    assert ax.get_ylim() == pytest.approx((0, 1))
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("side", ALL_SIDES)
+def test_log_scale_is_shared_across_groups_and_same_unit_tracks(side):
+    op = _oncoplot(
+        _bar(side, 3000, "TMB A", "red", unit="mutations", scale="log"),
+        _bar(side, 40, "TMB B", "blue", unit="mutations", scale="log"),
+        group=True,
+    )
+    horizontal = side in ("left", "right")
+    lengths_per_log_unit = []
+    for color in ("red", "blue"):
+        for ax in _bar_axes(op, color):
+            limits = sorted(ax.get_xlim() if horizontal else ax.get_ylim())
+            assert limits == pytest.approx([0, 3000])
+            for bar in ax.patches:
+                box = bar.get_window_extent()
+                drawn = box.width if horizontal else box.height
+                value = bar.get_width() if horizontal else bar.get_height()
+                lengths_per_log_unit.append(drawn / np.log1p(value))
+    np.testing.assert_allclose(lengths_per_log_unit, lengths_per_log_unit[0])
+
+
+def test_add_bar_exposes_the_log_scale_and_vmax():
+    table = _grouped_table()
+    table.sample_metadata["TMB"] = [0, 0.5, 1, 2, 4, 8, 16, 300]
+    op = table.plot.oncoplot().main().add_bar("TMB", scale="log", vmax=1000)
+    op.group_samples(by="cohort").render()
+    axes = [ax for ax in op.fig.axes if ax.get_ylim() == pytest.approx((0, 1000))]
+    assert len(axes) == 2
+    assert axes[0].get_title() == "TMB (log)"
+    assert _value_ticks(axes[0], "top") and not _value_ticks(axes[1], "top")
+
+
+def test_default_scale_is_linear():
+    fig, ax = _render(BarTrack([0, 5, 1000], "TMB"))
+    assert ax.get_yscale() == "linear"
+    assert ax.get_title() == "TMB"
+    plt.close(fig)
+
+
+def test_log_scale_rejects_data_it_would_misrepresent():
+    with pytest.raises(ValueError, match=r"'d' has 2 negative.*lowest -3.*'linear'"):
+        BarTrack([-3, -1, 0, 4], "d", scale="log")
+    with pytest.raises(ValueError, match=r"stacks 2 series.*sum\(axis=1\)"):
+        BarTrack(_stacked_frame(), "TMB", cmap=CMAP, scale="log")
+    with pytest.raises(ValueError, match="'linear' or 'log'.*'log10'"):
+        BarTrack([1, 2], scale="log10")
+
+
+def test_one_unit_cannot_mix_linear_and_log_axes():
+    """A shared unit promises that equal lengths mean equal values."""
+    with pytest.raises(ValueError, match=r"'a', 'b'.*unit='n'.*same scale="):
+        _oncoplot(
+            _bar("top", 80, "a", "red", unit="n", scale="log"),
+            _bar("bottom", 80, "b", "blue", unit="n"),
+        )
+
+
+def test_dense_log_bars_leave_no_gaps_that_look_like_zeros():
+    """Tall neighbouring bars must touch: a white pixel between them reads as a
+    sample with no mutations. Default linear bars keep their width."""
+    values = np.full(300, 500.0)
+    widths = {
+        scale: BarTrack(values, scale=scale).render(plt.subplots()[1]).patches[0]
+        for scale in ("linear", "log")
+    }
+    assert widths["linear"].get_width() == pytest.approx(0.95)
+    assert widths["log"].get_width() == pytest.approx(1.0)
+    plt.close("all")

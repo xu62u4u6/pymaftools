@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -163,13 +164,7 @@ class MainMatrixTrack(Track):
         show_all_categories: bool = False,
     ) -> None:
         self.table = table
-        # An "Unknown" mutation must never be drawn as wild-type, even when the
-        # caller's colormap does not name it.
-        if "Unknown" not in cmap_dict and table.eq("Unknown").to_numpy().any():
-            cmap_dict = cmap_dict | {
-                "Unknown": ColorManager.NONSYNONYMOUS_CMAP["Unknown"]
-            }
-        self.cmap_dict = cmap_dict
+        self.cmap_dict = self._colour_every_class(table, cmap_dict)
         self.linecolor = linecolor
         self.linewidths = linewidths
         self.show_frame = show_frame
@@ -180,6 +175,23 @@ class MainMatrixTrack(Track):
         self.show_all_categories = show_all_categories
         mask = getattr(table, "observation_mask", None)
         self.observed = None if mask is None else mask.to_frame()
+
+    @classmethod
+    def _colour_every_class(cls, table: pd.DataFrame, cmap_dict: dict) -> dict:
+        """Extend ``cmap_dict`` with the classes in ``table`` it does not name.
+
+        A mutated cell without a colour would be drawn white, exactly like wild
+        type. Blank cells and numbers are not class names, and the copy-number
+        map leaves the neutral state out on purpose.
+        """
+        if cmap_dict.keys() == ColorManager.CNV_CMAP.keys():
+            return cmap_dict
+        classes = [
+            label
+            for label in pd.unique(table.to_numpy().ravel())
+            if isinstance(label, (str, bool, np.bool_)) and label not in cls._WILDTYPE
+        ]
+        return ColorManager().extend_cmap(cmap_dict, classes)
 
     def render(self, ax: Axes) -> Axes:
         _fig, ax, _legend_info = draw_categorical_heatmap(
@@ -451,6 +463,16 @@ class BarTrack(Track):
     Tracks with different units keep separate scales. ``vmax`` fixes the end of
     the value axis, for tracks sharing the unit as well; it must not be smaller
     than the largest bar.
+
+    ``bar_value=True`` writes the value at the end of each bar of a single
+    series; ``value_format`` turns a value into that text, e.g.
+    ``"{:.0f}%".format``.
+
+    ``scale="log"`` keeps small bars readable next to a long tail (e.g. TMB).
+    Bar length is ``log(1 + value)`` and the ticks show the original values. A
+    plain log axis has no place for 0; here 0 is the labelled baseline and a
+    value of 1 is visibly above it. The drawn label ends in ``(log)``. Only a
+    single series of non-negative values can be drawn this way.
     """
 
     side = "top"
@@ -465,21 +487,29 @@ class BarTrack(Track):
         color: str = "gray",
         grow: str = "out",
         bar_value: bool = False,
+        value_format: Callable[[float], str] = "{:.1f}".format,
         fontsize: int = 6,
         ylabel_size: int = 8,
         size: float = 1.0,
         unit: str | None = None,
         vmax: float | None = None,
+        scale: str = "linear",
     ) -> None:
         if grow not in ("out", "in"):
             raise ValueError(f"grow must be 'out' or 'in'; got {grow!r}")
+        if scale not in ("linear", "log"):
+            raise ValueError(f"scale must be 'linear' or 'log'; got {scale!r}")
         self.frame = self._as_frame(data)
         self.label = label
+        self.scale = scale
+        if scale == "log":
+            self._require_log_drawable()
         self.side = side
         self.cmap = cmap
         self.color = color
         self.grow = grow
         self.bar_value = bar_value
+        self.value_format = value_format
         self.fontsize = fontsize
         self.ylabel_size = ylabel_size
         self.size = size
@@ -500,6 +530,24 @@ class BarTrack(Track):
                     "that, or omit vmax to fit the data."
                 )
 
+    def _require_log_drawable(self) -> None:
+        """Raise for data whose bars would mislead or fail on a log axis."""
+        if self.frame.shape[1] > 1:
+            raise ValueError(
+                f"BarTrack {self.label!r} stacks {self.frame.shape[1]} series; on a "
+                "log axis segment lengths would not reflect their values. Draw the "
+                "total instead, BarTrack(data.sum(axis=1), label, scale='log'), or "
+                "keep the stack with scale='linear'."
+            )
+        values = self.frame.to_numpy(dtype=float)
+        negative = values[values < 0]
+        if len(negative):
+            raise ValueError(
+                f"BarTrack {self.label!r} has {len(negative)} negative value(s) "
+                f"(lowest {negative.min():g}), which a log axis cannot show. Use "
+                "scale='linear', or pass non-negative values such as data.abs()."
+            )
+
     @staticmethod
     def _as_frame(data) -> pd.DataFrame:
         if isinstance(data, pd.DataFrame):
@@ -512,6 +560,12 @@ class BarTrack(Track):
     def values(self) -> np.ndarray:
         """Backward-compatible 1-D view: the per-position stacked total."""
         return self.frame.sum(axis=1).to_numpy()
+
+    @property
+    def title(self) -> str:
+        """Label as drawn; a log axis says so, since a thin track may have room
+        for two ticks only, which would read as a linear axis."""
+        return f"{self.label} (log)" if self.scale == "log" else f"{self.label}"
 
     def _largest_bar(self) -> float:
         """Largest stacked total, counting missing segments as 0."""
@@ -535,6 +589,10 @@ class BarTrack(Track):
             {"edgecolor": "white"} if n <= 50 else {"edgecolor": "none", "linewidth": 0}
         )
 
+        # Below ~20 px per bar the 5% gap rounds to a full white pixel every few
+        # bars; next to tall log bars that looks like samples with a value of 0.
+        thickness = 1.0 if self.scale == "log" and n > 50 else 0.95
+
         offset = np.zeros(n)
         nan_examples: list[str] = []
         nan_count = 0
@@ -556,7 +614,7 @@ class BarTrack(Track):
                     pos,
                     plot_vals,
                     left=offset,
-                    height=0.95,
+                    height=thickness,
                     color=color,
                     **edge_kwargs,
                 )
@@ -565,7 +623,7 @@ class BarTrack(Track):
                     pos,
                     plot_vals,
                     bottom=offset,
-                    width=0.95,
+                    width=thickness,
                     color=color,
                     **edge_kwargs,
                 )
@@ -582,6 +640,7 @@ class BarTrack(Track):
             )
 
         vmax = self._axis_max()
+        grows_left = (self.side == "left") == (self.grow == "out")
 
         if self.bar_value and frame.shape[1] == 1:
             totals = frame.iloc[:, 0].to_numpy(dtype=float)
@@ -589,12 +648,22 @@ class BarTrack(Track):
                 if np.isnan(value):
                     continue
                 if horizontal:
+                    # Written past the bar's end, on whichever side it grows to.
                     ax.text(
-                        value, i, f"{value:.1f}", va="center", fontsize=self.fontsize
+                        value,
+                        i,
+                        self.value_format(value),
+                        ha="right" if grows_left else "left",
+                        va="center",
+                        fontsize=self.fontsize,
                     )
                 else:
                     ax.text(
-                        i, value, f"{value:.1f}", ha="center", fontsize=self.fontsize
+                        i,
+                        value,
+                        self.value_format(value),
+                        ha="center",
+                        fontsize=self.fontsize,
                     )
 
         if horizontal:
@@ -602,8 +671,7 @@ class BarTrack(Track):
             ax.set_ylim(n - 0.5, -0.5)
             ax.set_yticks([])
             # value axis = x; "out" grows away from the matrix (left side mirrors)
-            invert = (self.side == "left") == (self.grow == "out")
-            ax.set_xlim(vmax, 0) if invert else ax.set_xlim(0, vmax)
+            ax.set_xlim(vmax, 0) if grows_left else ax.set_xlim(0, vmax)
             value_spine = "bottom"
         else:
             # position axis = x, aligned to matrix columns
@@ -614,15 +682,18 @@ class BarTrack(Track):
             ax.set_ylim(vmax, 0) if invert else ax.set_ylim(0, vmax)
             value_spine = "left"
 
+        if self.scale == "log":
+            self._apply_log_axis(ax, vmax, horizontal)
+
         # Value label on the track's OUTWARD edge (away from the matrix), so it
         # never intrudes into the heatmap or collides with another track's label
         # at a shared corner. A bottom track's outward edge is below it (xlabel);
         # the others read fine as a top title (their matrix side is up/left/right).
         if self.label and self.show_label:
             if self.side == "bottom":
-                ax.set_xlabel(self.label, fontsize=self.ylabel_size)
+                ax.set_xlabel(self.title, fontsize=self.ylabel_size)
             else:
-                ax.set_title(self.label, fontsize=self.ylabel_size)
+                ax.set_title(self.title, fontsize=self.ylabel_size)
 
         # Frameless house style: keep only a light value-axis spine and a
         # transparent background so adjacent track ticks are never occluded.
@@ -633,6 +704,37 @@ class BarTrack(Track):
         ax.spines[value_spine].set_linewidth(0.8)
         ax.tick_params(labelsize=self.fontsize, length=2, width=0.5)
         return ax
+
+    def _apply_log_axis(self, ax: Axes, vmax: float, horizontal: bool) -> None:
+        """Switch the value axis to ``log(1 + value)`` with ticks in original
+        units: 0 and as many powers of ten as fit without overprinting."""
+        set_scale = ax.set_xscale if horizontal else ax.set_yscale
+        set_scale("function", functions=(np.log1p, np.expm1))
+
+        if vmax < 10:  # fewer than two decades: evenly spaced ticks say more
+            candidates = ticker.MaxNLocator(nbins=3).tick_values(0, vmax)
+            candidates = [tick for tick in candidates if 0 < tick <= vmax]
+        else:
+            candidates = [10.0**k for k in range(int(np.log10(vmax)) + 1)]
+        fig_width, fig_height = ax.figure.get_size_inches() * 72
+        box = ax.get_position()
+        axis_pt = box.width * fig_width if horizontal else box.height * fig_height
+
+        def position(tick: float) -> float:
+            return axis_pt * np.log1p(tick) / np.log1p(vmax)
+
+        # Keep 0 and the largest tick, then fill in downwards where there is room.
+        kept: list[float] = []
+        for tick in reversed(candidates):
+            label_pt = self.fontsize * (0.7 * len(f"{tick:g}") + 0.5)
+            spacing = label_pt if horizontal else 1.2 * self.fontsize
+            if position(tick) >= spacing and (
+                not kept or position(kept[-1]) - position(tick) >= spacing
+            ):
+                kept.append(tick)
+        ticks = [0.0, *reversed(kept)]
+        set_ticks = ax.set_xticks if horizontal else ax.set_yticks
+        set_ticks(ticks, labels=[f"{tick:g}" for tick in ticks])
 
     def legend_entries(self) -> dict[str, dict] | None:
         # A legend only makes sense for the stacked (cmap) form; a single series

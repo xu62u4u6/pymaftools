@@ -55,6 +55,10 @@ not contain callable-territory metadata and therefore must not display TMB:
 The explicit 20-gene subset keeps the first plot readable without changing the
 full ``table`` used for downstream analysis.
 
+Every mutated cell gets a colour and a legend entry, including classes outside
+the colour map such as ``Silent`` or ``Splice_Region``. To leave those out, build
+the table from ``maf.filter_maf(MAF.nonsynonymous_types)``.
+
 .. note::
 
    ``main()`` registers the matrix but draws nothing on its own — ``render()`` is
@@ -189,6 +193,63 @@ frequency strip (``LUAD_freq`` next to the LUAD block, ...), populated by
 .. image:: ../img/demo_oncoplot_grouped_freq.png
    :alt: Grouped oncoplot with per-section frequency strips
    :width: 100%
+
+Coarser classes, percent bars, group sizes and a log axis
+---------------------------------------------------------
+
+Four options, all off by default, for a figure that has to be read quickly.
+This runs on the bundled TCGA table:
+
+.. code-block:: python
+
+   from pymaftools import load_example_table
+
+   table = load_example_table()
+   table = (
+       table.subset(features=table.index[:20])
+       .collapse_classes()                       # Missense, Truncating, ...
+       .add_freq(group_col="subtype")
+       .sort_features(by="freq")
+       .sort_samples_by_group(group_col="subtype", group_order=["LUAD", "LUSC"])
+   )
+
+   op = (
+       table.plot.oncoplot(figsize=(14, 7), cmap="collapsed")
+       .main()
+       .add_bar("mutations_count", scale="log")              # long tail
+       .add_freq(["LUAD_freq", "LUSC_freq"], style="bar")    # "46%" labels
+       .group_samples(by="subtype", show_n=True)             # "LUAD (n=490)"
+       .render()
+   )
+
+**Collapsed classes.** ``collapse_classes()`` returns a new table labelled
+``Missense``, ``Truncating`` (nonsense, frameshift, splice site, nonstop,
+translation start site), ``In-frame`` and ``Multi_Hit``. Mutated cells always
+stay mutated, so frequencies do not change:
+
+- a class outside the mapping, such as ``Silent`` or ``Splice_Region``, becomes
+  ``Other``, and a warning counts the cells per class;
+- a mutation without a class stays ``Unknown``;
+- ``Multi_Hit`` does not say which classes it holds; count them with
+  ``maf.to_variant_class_counts()``.
+
+Pass your own ``{class: group}`` mapping to change the groups. To adjust the
+default, extend it::
+
+    from pymaftools.core.class_counts import COLLAPSED_GROUP
+
+    table.collapse_classes(COLLAPSED_GROUP | {"Splice_Region": "Truncating"})
+
+**Frequency bars.** ``style="bar"`` draws the same ``feature_metadata`` columns
+as the heat strip, with the same rounding. All columns share one percent scale.
+
+**Group sizes.** ``show_n=True`` counts the samples drawn in each section. The
+count moves to a second line when a section is too narrow.
+
+**Log axis.** ``scale="log"`` draws ``log(1 + value)`` with ticks in original
+units, and adds ``(log)`` to the label. Zero is the labelled baseline, where a
+plain log axis would have no place for it. Negative values and stacked bars
+raise an error.
 
 Putting it together: a real cohort
 -----------------------------------
