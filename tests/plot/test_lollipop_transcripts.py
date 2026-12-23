@@ -10,6 +10,7 @@ import warnings
 import matplotlib.pyplot as plt
 import pandas as pd
 import pytest
+from matplotlib.text import Text
 
 from pymaftools import MAF, load_example_maf
 
@@ -54,6 +55,10 @@ def _without_warnings(call, *args, **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         return call(*args, **kwargs)
+
+
+def _drawn_text(plot) -> str:
+    return "\n".join(text.get_text() for text in plot.fig.findobj(Text))
 
 
 def _missense(position: int, count: int) -> dict:
@@ -307,3 +312,91 @@ def test_figure_without_transcript_ids_says_nothing_about_one():
         plot = maf.plot.lollipop("GENEX").plot()
     assert plot.ax_main.get_xlabel() == "Amino Acid Position"
     assert plot.summary()["transcript"] is None
+
+
+# --------------------------------------------------------------------------
+# the figure says when mutations are left out
+# --------------------------------------------------------------------------
+
+_ON_TWO_TRANSCRIPTS = (
+    _on("ENST1", "50/100", CANONICAL="YES"),
+    _on("ENST2", "50/200", CANONICAL=None),
+    _on("ENST2", "70/200", CANONICAL=None),
+)
+
+
+@pytest.mark.filterwarnings("ignore:No protein domains", "ignore:GENEX. using")
+@pytest.mark.parametrize(
+    ("rows", "transcript", "shown", "total", "note"),
+    [
+        (
+            _ON_TWO_TRANSCRIPTS,
+            None,
+            1,
+            3,
+            "1 of 3 mutations; 2 on other transcripts not shown",
+        ),
+        (
+            _ON_TWO_TRANSCRIPTS,
+            "ENST2",
+            2,
+            3,
+            "2 of 3 mutations; 1 on other transcripts not shown",
+        ),
+        (
+            (_on("ENST1", "50/100"), _on(None, "50/100")),
+            None,
+            1,
+            2,
+            "1 of 2 mutations; 1 without a transcript ID not shown",
+        ),
+        (
+            (*_ON_TWO_TRANSCRIPTS, _on("", "50/200", CANONICAL=None)),
+            "ENST1",
+            1,
+            4,
+            "1 of 4 mutations; 2 on other transcripts and 1 without a transcript ID "
+            "not shown",
+        ),
+    ],
+)
+def test_figure_and_summary_state_the_mutations_left_out(
+    rows, transcript, shown, total, note
+):
+    plot = _gene_maf(*rows).plot.lollipop("GENEX", transcript=transcript).plot()
+
+    assert note in _drawn_text(plot)
+    record = plot.summary()
+    assert (record["n_mutations_shown"], record["n_mutations_total"]) == (shown, total)
+    assert note in record["warnings"]
+
+
+@pytest.mark.filterwarnings("ignore:No protein domains")
+@pytest.mark.parametrize("transcript", [None, "ENST1"])
+def test_nothing_is_said_when_every_mutation_is_shown(transcript):
+    maf = _gene_maf(_on("ENST1", "50/100"), _on("ENST1", "50/100"))
+    plot = maf.plot.lollipop("GENEX", transcript=transcript).plot()
+
+    assert "not shown" not in _drawn_text(plot)
+    record = plot.summary()
+    assert (record["n_mutations_shown"], record["n_mutations_total"]) == (2, 2)
+    assert record["warnings"] == []
+
+
+@pytest.mark.filterwarnings("ignore:No protein domains", "ignore:GENEX. using")
+def test_left_out_note_fits_the_default_figure():
+    longest = [
+        *[_on("NM_001206979;NM_001206980", "50/100", CANONICAL="YES")] * 1234,
+        *[_on("NM_002837", "50/200", CANONICAL=None)] * 1234,
+        *[_on(None, "50/200", CANONICAL=None)] * 1234,
+    ]
+    plot = _gene_maf(*longest).plot.lollipop("GENEX").plot()
+    plot.fig.draw_without_rendering()
+
+    [note] = [t for t in plot.ax_main.findobj(Text) if "not shown" in t.get_text()]
+    box = note.get_window_extent()
+    assert plot.fig.bbox.contains(box.x0, box.y0)
+    assert plot.fig.bbox.contains(box.x1, box.y1)
+    for text in plot.fig.findobj(Text):
+        if text is not note and text.get_text().strip() and text.get_visible():
+            assert not box.overlaps(text.get_window_extent()), text.get_text()

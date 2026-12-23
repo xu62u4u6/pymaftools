@@ -124,7 +124,8 @@ class MafPlot:
             Transcript to draw when the gene is annotated on several, e.g.
             ``"ENST00000320301"``. See
             :meth:`~pymaftools.core.MAF.MAF.get_protein_info` for the choice
-            made without it. The ID used is shown on the x-axis.
+            made without it. The ID used is shown on the x-axis, and the
+            number of mutations it leaves out above the plot.
         protein_domains_path : str, os.PathLike, or None, default None
             Path to a protein domains CSV; ``None`` uses the bundled dataset.
         **kwargs
@@ -145,7 +146,9 @@ class MafPlot:
         """
         from .LollipopPlot import LollipopPlot, resolve_lollipop_domains
 
-        AA_length, mutations_data, transcript = self.maf._protein_info(gene, transcript)
+        AA_length, mutations_data, transcript, left_out = self.maf._protein_info(
+            gene, transcript
+        )
         if AA_length is None and mutations_data:
             # cBioPortal / HGVSp-only inputs carry positions but no protein
             # length; take it from the domain table instead.
@@ -176,5 +179,6 @@ class MafPlot:
             domains=domains,
             mutations=mutations_data,
             transcript=transcript,
+            mutations_left_out=left_out,
             **kwargs,
         )

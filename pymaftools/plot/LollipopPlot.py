@@ -99,6 +99,7 @@ class LollipopPlot(BasePlot):
         domain_label_map=None,
         mutation_label_map=None,
         transcript=None,
+        mutations_left_out=None,
     ):
         """
         Initialize a new LollipopPlot object.
@@ -124,6 +125,10 @@ class LollipopPlot(BasePlot):
         transcript : str, optional
             ID of the transcript the positions refer to; shown on the x-axis and
             in :meth:`summary`.
+        mutations_left_out : dict, optional
+            Number of the gene's mutations that are not in ``mutations``, by
+            reason, e.g. ``{"on other transcripts": 62}``. Stated above the plot
+            and in :meth:`summary`.
         """
         # Initialize BasePlot
         super().__init__()
@@ -131,6 +136,7 @@ class LollipopPlot(BasePlot):
         self.protein_name = protein_name
         self.protein_length = protein_length
         self.transcript = transcript
+        self.mutations_left_out = dict(mutations_left_out or {})
         self.domains = list(domains)
         self.mutations = list(mutations)
 
@@ -240,6 +246,20 @@ class LollipopPlot(BasePlot):
             fontsize=16,
             pad=20,
         )
+
+        left_out_note = self._left_out_note()
+        if left_out_note:
+            # In the gap that the title padding leaves above the axes.
+            self.ax_main.annotate(
+                left_out_note,
+                xy=(0.5, 1),
+                xycoords="axes fraction",
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=10,
+            )
 
         # Smart Y-axis tick handling to avoid duplicate labels
         if self.max_mutation_count <= 5:
@@ -430,12 +450,33 @@ class LollipopPlot(BasePlot):
 
         return self
 
+    def _mutation_totals(self):
+        """``(drawn, drawn + left out)`` mutation counts."""
+        drawn = sum(int(mutation.get("count", 0)) for mutation in self.mutations)
+        return drawn, drawn + sum(self.mutations_left_out.values())
+
+    def _left_out_note(self):
+        """One line on the mutations not drawn; ``None`` when all are."""
+        if not self.mutations_left_out:
+            return None
+        drawn, total = self._mutation_totals()
+        reasons = " and ".join(
+            f"{count} {reason}" for reason, count in self.mutations_left_out.items()
+        )
+        return f"{drawn} of {total} mutations; {reasons} not shown"
+
     def _plot_summary(self, dpi):
-        """Protein and transcript whose amino-acid positions are drawn."""
+        """Protein and transcript whose amino-acid positions are drawn, and how
+        many of the gene's mutations that covers."""
+        drawn, total = self._mutation_totals()
+        left_out_note = self._left_out_note()
         return {
             "protein_name": self.protein_name,
             "protein_length": self.protein_length,
             "transcript": self.transcript,
+            "n_mutations_shown": drawn,
+            "n_mutations_total": total,
+            "warnings": [left_out_note] if left_out_note else [],
         }
 
     def show(self):

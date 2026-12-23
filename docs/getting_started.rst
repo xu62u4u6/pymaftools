@@ -91,9 +91,10 @@ lollipops use ``Protein_position``, ``HGVSp_Short`` or ``Protein_Change``.)
 
 Amino-acid positions only mean the same residue within one transcript, so a
 lollipop draws exactly one and names it on the x-axis. When a gene is annotated
-on several, the only one marked ``CANONICAL == "YES"`` is drawn, with a warning
-giving the mutations left out; if there is none, the call raises and lists the
-transcripts to choose from:
+on several, the only one marked ``CANONICAL == "YES"`` is drawn, with a warning;
+if there is none, the call raises and lists the transcripts to choose from.
+Mutations on other transcripts, or without a transcript ID, are not drawn; the
+figure states how many ("9 of 71 mutations; 62 on other transcripts not shown"):
 
 .. code-block:: python
 

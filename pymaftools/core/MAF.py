@@ -190,8 +190,9 @@ def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
 
 def _select_transcript(
     mutations: pd.DataFrame, gene: str, requested: str | None
-) -> tuple[pd.DataFrame, str | None]:
-    """Return the ``mutations`` of ``gene`` on one transcript, and its ID.
+) -> tuple[pd.DataFrame, str | None, dict[str, int]]:
+    """Return the ``mutations`` of ``gene`` on one transcript, its ID, and the
+    number of mutations left out as ``{reason: count}``.
 
     Each transcript has its own amino-acid coordinates, so positions are never
     combined across them. Only transcripts with an amino-acid position are
@@ -208,7 +209,7 @@ def _select_transcript(
                 f"{', '.join(maf_io.TRANSCRIPT_COLUMNS)}). Omit transcript=, or "
                 "add a Transcript_ID column."
             )
-        return mutations, None
+        return mutations, None, {}
 
     unversioned = ids.map(maf_io.unversioned_transcript)
     transcripts = _describe_transcripts(mutations[placed])
@@ -243,9 +244,15 @@ def _select_transcript(
     versions = ids[chosen].unique()
     transcript = versions[0] if len(versions) == 1 else unversioned[chosen].iloc[0]
 
-    left_out = mutations[placed & ~chosen]
-    if requested is None and not left_out.empty:
-        others = _describe_transcripts(left_out)
+    not_chosen = mutations[placed & ~chosen]
+    n_without_id = int(not_chosen["transcript_id"].isna().sum())
+    left_out = {
+        "on other transcripts": len(not_chosen) - n_without_id,
+        "without a transcript ID": n_without_id,
+    }
+    left_out = {reason: count for reason, count in left_out.items() if count}
+    if requested is None and left_out:
+        others = _describe_transcripts(not_chosen)
         if len(candidates) > 1:
             choice = f"the canonical transcript {transcript}"
             fix = (
@@ -256,7 +263,7 @@ def _select_transcript(
             choice = f"transcript {transcript}"
             fix = "Fill in the missing transcript IDs to include them."
         warnings.warn(
-            f"{gene}: using {choice} and leaving out {len(left_out)} of "
+            f"{gene}: using {choice} and leaving out {len(not_chosen)} of "
             f"{int(placed.sum())} mutation(s), whose amino-acid positions belong to "
             "another or an unknown transcript ("
             + "; ".join(f"{name}: {text}" for name, text in others.items())
@@ -264,7 +271,7 @@ def _select_transcript(
             UserWarning,
             stacklevel=4,
         )
-    return mutations[chosen], transcript
+    return mutations[chosen], transcript, left_out
 
 
 class MAF(pd.DataFrame):
@@ -1973,13 +1980,14 @@ class MAF(pd.DataFrame):
             ``transcript`` is not among them, if the chosen rows disagree on
             the protein length, or if the MAF has no amino-acid positions.
         """
-        AA_length, mutations_data, _ = self._protein_info(gene, transcript)
+        AA_length, mutations_data, _, _ = self._protein_info(gene, transcript)
         return AA_length, mutations_data
 
     def _protein_info(
         self, gene: str, transcript: str | None
-    ) -> tuple[int | None, list[dict], str | None]:
-        """:meth:`get_protein_info` plus the ID of the transcript used."""
+    ) -> tuple[int | None, list[dict], str | None, dict[str, int]]:
+        """:meth:`get_protein_info` plus the ID of the transcript used and the
+        mutations left out by that choice (see :func:`_select_transcript`)."""
         maf = self.filter_maf(self.nonsynonymous_types)
         gene_rows = pd.DataFrame(maf.loc[maf["Hugo_Symbol"] == gene])
         gene_rows = gene_rows.reset_index(drop=True)
@@ -2022,7 +2030,9 @@ class MAF(pd.DataFrame):
             },
             index=gene_rows.index,
         )
-        mutations, transcript = _select_transcript(mutations, gene, transcript)
+        mutations, transcript, left_out = _select_transcript(
+            mutations, gene, transcript
+        )
 
         length_counts = mutations["length"].dropna().astype(int).value_counts()
         if len(length_counts) > 1:
@@ -2051,7 +2061,7 @@ class MAF(pd.DataFrame):
             .to_dict(orient="records")
         )
 
-        return AA_length, mutations_data, transcript
+        return AA_length, mutations_data, transcript, left_out
 
     @staticmethod
     def infer_protein_length(
