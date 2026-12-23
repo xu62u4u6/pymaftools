@@ -378,6 +378,28 @@ def detect_kataegis(
     return attach_provenance(result, provenance)
 
 
+def _stagger_xticklabels(fig, ax) -> None:
+    """Move x tick labels that would touch their left neighbour to a lower row.
+
+    Label sizes are only known once rendered, so the figure layout must be final
+    in width before calling this.
+    """
+    fig.draw_without_rendering()
+    min_gap = 2.0 * fig.dpi / 72.0  # 2 pt
+    row_right_edges: list[float] = []
+    for tick, label in zip(ax.xaxis.get_major_ticks(), ax.get_xticklabels()):
+        box = label.get_window_extent()
+        row = 0
+        while row < len(row_right_edges) and box.x0 < row_right_edges[row] + min_gap:
+            row += 1
+        if row == len(row_right_edges):
+            row_right_edges.append(box.x1)
+        else:
+            row_right_edges[row] = box.x1
+        if row:
+            tick.set_pad(tick.get_pad() + row * 1.2 * label.get_fontsize())
+
+
 def plot_rainfall(
     maf: pd.DataFrame,
     sample: str | None = None,
@@ -685,6 +707,9 @@ default "substitution"
     style.style_axes(ax)
     style.draw_legend_cards(legend_ax, {legend_title: present})
     fig.tight_layout()
+    if len(chrom_spans) > 1:
+        _stagger_xticklabels(fig, ax)
+        fig.tight_layout()  # make room for the lower label rows
     fig.kataegis_clusters = clusters
     fig.pymaftools_summary = {
         "plot_type": "rainfall",
