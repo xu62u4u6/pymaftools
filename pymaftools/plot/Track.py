@@ -163,6 +163,12 @@ class MainMatrixTrack(Track):
         show_all_categories: bool = False,
     ) -> None:
         self.table = table
+        # An "Unknown" mutation must never be drawn as wild-type, even when the
+        # caller's colormap does not name it.
+        if "Unknown" not in cmap_dict and table.eq("Unknown").to_numpy().any():
+            cmap_dict = cmap_dict | {
+                "Unknown": ColorManager.NONSYNONYMOUS_CMAP["Unknown"]
+            }
         self.cmap_dict = cmap_dict
         self.linecolor = linecolor
         self.linewidths = linewidths
@@ -258,7 +264,7 @@ class MainMatrixTrack(Track):
 
     def legend_entries(self) -> dict[str, dict]:
         if self.show_all_categories:
-            legend = {k: v for k, v in self.cmap_dict.items() if k != "Unknown"}
+            legend = dict(self.cmap_dict)
             if self._unobserved_cells().any():
                 legend["Not assessed"] = dict(ColorManager.NOT_ASSESSED_STYLE)
             return {"Mutation": legend}
@@ -271,7 +277,7 @@ class MainMatrixTrack(Track):
         legend = {
             k: v
             for k, v in self.cmap_dict.items()
-            if k != "Unknown" and k in present and k not in self._WILDTYPE
+            if k in present and k not in self._WILDTYPE
         }
         if self._unobserved_cells().any():
             legend["Not assessed"] = dict(ColorManager.NOT_ASSESSED_STYLE)

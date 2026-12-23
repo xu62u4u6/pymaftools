@@ -34,6 +34,7 @@ class ColorManager:
         "Translation_Start_Site": "#9467BD",  # Purple
         "Nonstop_Mutation": "#E5C14B",  # Amber
         "Multi_Hit": "#222222",  # Black (multiple mutations)
+        "Unknown": "#117A65",  # Dark teal (mutated, class missing)
     }
 
     NOT_ASSESSED_COLOR = "#F4F4F4"

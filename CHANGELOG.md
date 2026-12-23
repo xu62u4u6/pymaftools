@@ -196,6 +196,14 @@ removal release.
 
 ### 🐛 Correctness and usability
 
+* **A missing `Variant_Classification` counts as mutated (`"Unknown"`).**
+  `to_gene_table()` / `to_pivot_table()` and `to_mutation_table()` turned a
+  missing class into wild type without a message. Missing and blank classes are
+  now recorded as `"Unknown"`, with a warning giving the number of events;
+  oncoplots draw them in their own colour and list them in the legend.
+  `mutation_burden_by_class()`, consequence-coloured `plot_rainfall()` and
+  `pymaftools inspect` class counts include them. `filter_maf()` (also used by
+  the legacy `read_maf_files()`) still drops them but now warns with the count.
 * **Gene-size lookups stay offline.** With the bundled genome-wide
   `ensembl_gene_sizes.tsv`, `get_exon_size()` (and so `add_exon_size()` /
   `add_mutation_density()`) no longer queries Ensembl BioMart for symbols the

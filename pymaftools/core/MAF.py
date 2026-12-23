@@ -25,6 +25,37 @@ if TYPE_CHECKING:
     from .VariantClassCountTable import VariantClassCountTable
 
 
+def _record_missing_classes(events: pd.DataFrame, *, stacklevel: int) -> pd.DataFrame:
+    """Label missing classes ``"Unknown"`` so a matrix cannot read them as wild type.
+
+    Returns ``events`` itself when nothing is missing, otherwise a copy, and
+    warns with the number of affected events that have a gene to be placed in.
+    """
+    if "Variant_Classification" not in events.columns:
+        return events
+    missing = maf_io.missing_class_mask(events["Variant_Classification"])
+    if not missing.any():
+        return events
+    if "Hugo_Symbol" in events.columns:
+        count = int((missing & events["Hugo_Symbol"].notna()).sum())
+    else:
+        count = int(missing.sum())
+    events = events.copy()
+    events["Variant_Classification"] = maf_io.label_missing_classes(
+        events["Variant_Classification"]
+    )
+    if count:
+        warnings.warn(
+            f"{count} event(s) have a missing or blank Variant_Classification; "
+            "they are counted as mutated with class 'Unknown'. Fill "
+            "Variant_Classification in the input (e.g. re-annotate with vcf2maf) "
+            "to classify them.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
+    return events
+
+
 @lru_cache(maxsize=1)
 def _load_variant_classification_aliases() -> dict[str, str]:
     """Load non-GDC -> GDC Variant_Classification aliases from bundled JSON."""
@@ -584,6 +615,15 @@ class MAF(pd.DataFrame):
         """
         vc = self["Variant_Classification"]
         keep_mask = vc.isin(mutation_types)
+        n_missing = int((~keep_mask & maf_io.missing_class_mask(vc)).sum())
+        if n_missing:
+            warnings.warn(
+                f"filter_maf() dropped {n_missing} event(s) with a missing or blank "
+                "Variant_Classification. To keep them, set their class to 'Unknown' "
+                "and include 'Unknown' in mutation_types.",
+                UserWarning,
+                stacklevel=2,
+            )
         dropped_vc = vc[~keep_mask].dropna().astype(str)
         if not dropped_vc.empty:
             alias_map = _load_variant_classification_aliases()
@@ -989,6 +1029,11 @@ class MAF(pd.DataFrame):
         ``UserWarning`` is emitted, because oncoplots and recurrence statistics
         usually expect ``maf.filter_maf(MAF.nonsynonymous_types)`` first.
 
+        An event whose ``Variant_Classification`` is missing or blank is still a
+        mutation: its cell is ``"Unknown"`` (``"Multi_Hit"`` with another event)
+        and a ``UserWarning`` gives the number of such events. A non-empty class
+        outside the GDC vocabulary keeps its own label.
+
         **Denominators.** An event table cannot list samples that were
         sequenced but have no called events, so mutation frequencies computed
         from it are only correct when the full sample universe is supplied,
@@ -1052,6 +1097,10 @@ class MAF(pd.DataFrame):
         more). A cell is non-zero exactly where :meth:`to_gene_table` is not
         ``False``. Built directly from the event table; the string table is
         never materialised.
+
+        Missing or blank classes are counted under ``"Unknown"``, as in
+        :meth:`to_gene_table`. So are non-empty classes outside the GDC
+        vocabulary (with a warning), whereas the string table keeps their label.
 
         Query the result with its methods, e.g. ``table.has_truncating()``,
         ``table.hit_count(table.TRUNCATING_CLASSES) >= 2`` (two truncating
@@ -1141,6 +1190,8 @@ class MAF(pd.DataFrame):
                 set(self["Variant_Classification"].dropna().astype(str))
                 - set(self.nonsynonymous_types)
             )
+            # Blank classes are reported by _record_missing_classes instead.
+            other_classes = [label for label in other_classes if label.strip()]
             if other_classes:
                 warnings.warn(
                     f"{caller} is keeping non-nonsynonymous events "
@@ -1178,6 +1229,7 @@ class MAF(pd.DataFrame):
                 UserWarning,
                 stacklevel=3,
             )
+        events = _record_missing_classes(events, stacklevel=3)
         return events, sample_universe
 
     def _finish_gene_table(
@@ -1368,8 +1420,9 @@ class MAF(pd.DataFrame):
                 raise TypeError("sample_manifest must be a SampleManifest.")
             sample_manifest.validate_event_samples(self["sample_ID"])
 
-        mutation_table = self.pivot_table(
-            index=self.index,
+        events = _record_missing_classes(self, stacklevel=2)
+        mutation_table = events.pivot_table(
+            index=events.index,
             columns="sample_ID",
             values="Variant_Classification",
             aggfunc="first",
@@ -1394,7 +1447,7 @@ class MAF(pd.DataFrame):
             )
 
         # Build feature_metadata from MAF rows (one row per unique mutation index)
-        metadata = pd.DataFrame(self).copy()
+        metadata = pd.DataFrame(events).copy()
         if (
             self.index.name in self._FEATURE_META_COLS
             and self.index.name not in metadata.columns

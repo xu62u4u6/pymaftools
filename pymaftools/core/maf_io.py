@@ -378,6 +378,19 @@ def audit_events(
         report.legacy_allele_rows = int(legacy.sum())
 
 
+def missing_class_mask(classes: pd.Series) -> pd.Series:
+    """True where ``Variant_Classification`` is missing, empty or whitespace."""
+    return classes.isna() | classes.astype(str).str.strip().eq("")
+
+
+def label_missing_classes(classes: pd.Series) -> pd.Series:
+    """Label missing or blank classes ``"Unknown"``; other values are untouched."""
+    missing = missing_class_mask(classes)
+    if not missing.any():
+        return classes
+    return classes.astype(object).mask(missing, "Unknown")
+
+
 def summarize_issues(report: IngestReport, *, deduplicate: bool) -> None:
     """Translate audit counts into human-readable issues and notes."""
     for original, canonical in report.renamed_columns.items():
