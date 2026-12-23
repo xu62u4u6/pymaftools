@@ -9,6 +9,7 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.gridspec import GridSpec
 from matplotlib.textpath import TextPath
 from .BasePlot import BasePlot
+from .style import ACCENT
 from .Track import (
     Track,
     MainMatrixTrack,
@@ -25,6 +26,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..core.PivotTable import PivotTable
+
+
+def _percent_label(percent: float) -> str:
+    """``46.3`` -> ``"46%"``, rounded like the heat strip's two decimals so the
+    two styles never disagree on a tie (0.465 is ``0.47`` there, so ``47%``)."""
+    return f"{float(f'{percent / 100:.2f}'):.0%}"
 
 
 class OncoPlot(BasePlot):
@@ -410,7 +417,12 @@ class OncoPlot(BasePlot):
     )
 
     def add_freq(
-        self, freq_columns: list[str] | None = None, side: str = "right", **kwargs
+        self,
+        freq_columns: list[str] | None = None,
+        side: str = "right",
+        *,
+        style: str = "heatmap",
+        **kwargs,
     ) -> OncoPlot:
         """Register a per-feature frequency track for ``render()``.
 
@@ -422,9 +434,16 @@ class OncoPlot(BasePlot):
             :meth:`PivotTable.add_freq` (``groups=`` or ``group_col=``).
         side : {"right", "left"}, default "right"
             Which side of the matrix to place the strip(s) on.
+        style : {"heatmap", "bar"}, default "heatmap"
+            ``"heatmap"`` draws colour strips labelled ``0.46``; ``"bar"`` draws
+            one bar track per column labelled ``46%``. Both read the same
+            ``feature_metadata`` columns.
         **kwargs
             Forwarded to :class:`Track.FreqTrack` (e.g. ``annot``, ``linewidths``,
-            ``vmin``/``vmax`` — defaults pin the scale to 0–1).
+            ``vmin``/``vmax`` — defaults pin the scale to 0–1), or to
+            :class:`Track.BarTrack` for ``style="bar"`` (e.g. ``color``,
+            ``size``, ``fontsize``). Bars are in percent with ``unit="%"``, so
+            all of them share one scale; ``vmax=100`` ends it at 100%.
 
         Notes
         -----
@@ -436,6 +455,10 @@ class OncoPlot(BasePlot):
         self._require_columns(
             self.feature_metadata, freq_columns, "feature_metadata", self._FREQ_HINT
         )
+        if style == "bar":
+            return self._add_freq_bars(freq_columns, side, kwargs)
+        if style != "heatmap":
+            raise ValueError(f"style must be 'heatmap' or 'bar'; got {style!r}")
         track = FreqTrack(
             self.feature_metadata[freq_columns], line_color=self.line_color, **kwargs
         )
@@ -443,6 +466,44 @@ class OncoPlot(BasePlot):
         track.summary_info = {"columns": [str(c) for c in freq_columns]}
         self.tracks.append(track)
         return self
+
+    # Axis end / longest frequency bar: leaves room for that bar's label.
+    _FREQ_BAR_HEADROOM = 1.7
+
+    def _add_freq_bars(self, freq_columns: list[str], side: str, kwargs: dict):
+        """Register one percent :class:`BarTrack` per frequency column."""
+        percent = self.feature_metadata[freq_columns] * 100
+        fontsize = kwargs.get("fontsize", 8)
+        options = {
+            "color": ACCENT,
+            "bar_value": True,
+            "value_format": _percent_label,
+            "fontsize": fontsize,
+            "size": self._freq_bar_size(freq_columns, fontsize),
+            "unit": "%",
+        }
+        largest = percent.max().max()
+        if largest > 0:
+            options["vmax"] = largest * self._FREQ_BAR_HEADROOM
+        for column in freq_columns:
+            track = BarTrack(percent[column], column, side=side, **(options | kwargs))
+            track.summary_info = self._column_info(
+                percent[column], column, "feature_metadata"
+            )
+            self._warn_uninformative(track.summary_info)
+            self.tracks.append(track)
+        return self
+
+    def _freq_bar_size(self, freq_columns: list[str], fontsize: float) -> float:
+        """Width ratio that fits a bar with its label, and the column title, on
+        a figure this wide (a fixed ratio collides on small figures)."""
+        title_pt = max(self._text_width_pt(column, 8) for column in freq_columns)
+        column_pt = max(7.5 * fontsize, title_pt + 8)
+        figure_pt = 72 * 0.775 * self.figsize[0]  # inside matplotlib's margins
+        # Matrix plus about 7 units of gene names, spacer and legend.
+        other_width = self.width_ratios[0] + 7
+        free_pt = max(figure_pt - column_pt * len(freq_columns), figure_pt / 4)
+        return max(2.5, other_width * column_pt / free_pt)
 
     def _add_annotation(self, metadata, columns, side, cmap_dict, default_cmap, kwargs):
         """Register one track per column, dtype-inferred (numeric vs categorical),

@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -463,6 +464,10 @@ class BarTrack(Track):
     Tracks with different units keep separate scales. ``vmax`` fixes the end of
     the value axis, for tracks sharing the unit as well; it must not be smaller
     than the largest bar.
+
+    ``bar_value=True`` writes the value at the end of each bar of a single
+    series; ``value_format`` turns a value into that text, e.g.
+    ``"{:.0f}%".format``.
     """
 
     side = "top"
@@ -477,6 +482,7 @@ class BarTrack(Track):
         color: str = "gray",
         grow: str = "out",
         bar_value: bool = False,
+        value_format: Callable[[float], str] = "{:.1f}".format,
         fontsize: int = 6,
         ylabel_size: int = 8,
         size: float = 1.0,
@@ -492,6 +498,7 @@ class BarTrack(Track):
         self.color = color
         self.grow = grow
         self.bar_value = bar_value
+        self.value_format = value_format
         self.fontsize = fontsize
         self.ylabel_size = ylabel_size
         self.size = size
@@ -594,6 +601,7 @@ class BarTrack(Track):
             )
 
         vmax = self._axis_max()
+        grows_left = (self.side == "left") == (self.grow == "out")
 
         if self.bar_value and frame.shape[1] == 1:
             totals = frame.iloc[:, 0].to_numpy(dtype=float)
@@ -601,12 +609,22 @@ class BarTrack(Track):
                 if np.isnan(value):
                     continue
                 if horizontal:
+                    # Written past the bar's end, on whichever side it grows to.
                     ax.text(
-                        value, i, f"{value:.1f}", va="center", fontsize=self.fontsize
+                        value,
+                        i,
+                        self.value_format(value),
+                        ha="right" if grows_left else "left",
+                        va="center",
+                        fontsize=self.fontsize,
                     )
                 else:
                     ax.text(
-                        i, value, f"{value:.1f}", ha="center", fontsize=self.fontsize
+                        i,
+                        value,
+                        self.value_format(value),
+                        ha="center",
+                        fontsize=self.fontsize,
                     )
 
         if horizontal:
@@ -614,8 +632,7 @@ class BarTrack(Track):
             ax.set_ylim(n - 0.5, -0.5)
             ax.set_yticks([])
             # value axis = x; "out" grows away from the matrix (left side mirrors)
-            invert = (self.side == "left") == (self.grow == "out")
-            ax.set_xlim(vmax, 0) if invert else ax.set_xlim(0, vmax)
+            ax.set_xlim(vmax, 0) if grows_left else ax.set_xlim(0, vmax)
             value_spine = "bottom"
         else:
             # position axis = x, aligned to matrix columns
