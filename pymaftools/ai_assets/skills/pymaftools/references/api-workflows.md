@@ -42,7 +42,10 @@ fig = cohort_a.plot.forest(diff, top=20)
 
 `maf.plot` also provides `overview()` (summary header plus sample, variant,
 nucleotide and gene panels) and `lollipop(gene)`, which accepts GDC
-`HGVSp_Short`, cBioPortal bare positions and VEP `?-12/393` ranges.
+`HGVSp_Short`, cBioPortal bare positions and VEP `?-12/393` ranges. A lollipop
+draws one transcript: for a gene annotated on several it takes the only
+`CANONICAL == "YES"` one (warning with the mutations left out) or raises with
+the list; choose with `lollipop(gene, transcript="ENST...")`.
 
 For exploratory matrix-level statistics and plots on a `PivotTable`:
 

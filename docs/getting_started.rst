@@ -89,6 +89,16 @@ value used by ``to_gene_table``. Column names are matched case-insensitively
 ``Reference_Allele``. (``Variant_Type`` is needed for base-change analyses;
 lollipops use ``Protein_position``, ``HGVSp_Short`` or ``Protein_Change``.)
 
+Amino-acid positions only mean the same residue within one transcript, so a
+lollipop draws exactly one and names it on the x-axis. When a gene is annotated
+on several, the only one marked ``CANONICAL == "YES"`` is drawn, with a warning
+giving the mutations left out; if there is none, the call raises and lists the
+transcripts to choose from:
+
+.. code-block:: python
+
+   maf.plot.lollipop("PCDH15", transcript="ENST00000320301").plot()
+
 Every read records what was detected and changed in ``maf.ingest_report``, and
 input problems that would silently change results (blank genes, duplicate
 events, mixed genome builds) raise ``MAFValidationError`` by default. See

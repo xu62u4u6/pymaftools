@@ -173,6 +173,100 @@ def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
     return _less_damaging_copies(events, key)
 
 
+def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
+    """Map each transcript ID to its mutation count and protein length.
+
+    Most mutated first; rows without an ID come last as ``"no transcript ID"``.
+    """
+    entries = []
+    for transcript_id, rows in mutations.groupby("transcript_id", dropna=False):
+        lengths = sorted(rows["length"].dropna().astype(int).unique())
+        size = f"{'/'.join(map(str, lengths))} aa" if lengths else "unknown length"
+        blank = pd.isna(transcript_id)
+        name = "no transcript ID" if blank else transcript_id
+        entries.append((blank, -len(rows), name, f"{len(rows)} mutation(s), {size}"))
+    return {name: description for _, _, name, description in sorted(entries)}
+
+
+def _select_transcript(
+    mutations: pd.DataFrame, gene: str, requested: str | None
+) -> tuple[pd.DataFrame, str | None]:
+    """Return the ``mutations`` of ``gene`` on one transcript, and its ID.
+
+    Each transcript has its own amino-acid coordinates, so positions are never
+    combined across them. Only transcripts with an amino-acid position are
+    candidates. The ID is ``None`` when the MAF names no transcript.
+    Warnings point three frames up (the caller of the public method).
+    """
+    placed = mutations["position"].notna()
+    ids = mutations["transcript_id"]
+    if ids[placed].isna().all():
+        if requested is not None and placed.any():
+            raise ValueError(
+                f"transcript={requested!r} cannot be applied: the MAF has no "
+                f"transcript ID for {gene} (looked in "
+                f"{', '.join(maf_io.TRANSCRIPT_COLUMNS)}). Omit transcript=, or "
+                "add a Transcript_ID column."
+            )
+        return mutations, None
+
+    unversioned = ids.map(maf_io.unversioned_transcript)
+    transcripts = _describe_transcripts(mutations[placed])
+    listing = "\n  ".join(f"{name}: {text}" for name, text in transcripts.items())
+
+    if requested is not None:
+        base = maf_io.unversioned_transcript(requested)
+        chosen = unversioned.eq(base) if requested == base else ids.eq(requested)
+        if not (chosen & placed).any():
+            # A versioned request also fits rows that state no version.
+            chosen = ids.eq(base)
+        if not (chosen & placed).any():
+            raise ValueError(
+                f"{gene} has no mutation with an amino-acid position on transcript "
+                f"{requested!r}. Its transcripts in this MAF:\n  {listing}\n"
+                "Pass one of them, e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(transcripts))!r})."
+            )
+    else:
+        candidates = unversioned[placed].dropna().unique()
+        canonical = unversioned[placed & mutations["canonical"]].dropna().unique()
+        if len(candidates) > 1 and len(canonical) != 1:
+            raise ValueError(
+                f"{gene} is annotated on {len(candidates)} transcripts, whose "
+                "amino-acid positions cannot be combined, and CANONICAL == 'YES' "
+                f"does not single one out:\n  {listing}\n"
+                "Choose one, e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(transcripts))!r})."
+            )
+        chosen = unversioned.eq((candidates if len(candidates) == 1 else canonical)[0])
+
+    versions = ids[chosen].unique()
+    transcript = versions[0] if len(versions) == 1 else unversioned[chosen].iloc[0]
+
+    left_out = mutations[placed & ~chosen]
+    if requested is None and not left_out.empty:
+        others = _describe_transcripts(left_out)
+        if len(candidates) > 1:
+            choice = f"the canonical transcript {transcript}"
+            fix = (
+                "To draw another transcript, call e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(others))!r})."
+            )
+        else:
+            choice = f"transcript {transcript}"
+            fix = "Fill in the missing transcript IDs to include them."
+        warnings.warn(
+            f"{gene}: using {choice} and leaving out {len(left_out)} of "
+            f"{int(placed.sum())} mutation(s), whose amino-acid positions belong to "
+            "another or an unknown transcript ("
+            + "; ".join(f"{name}: {text}" for name, text in others.items())
+            + f"). {fix}",
+            UserWarning,
+            stacklevel=4,
+        )
+    return mutations[chosen], transcript
+
+
 class MAF(pd.DataFrame):
     """
     A pandas DataFrame subclass for Mutation Annotation Format (MAF) files.
@@ -1841,14 +1935,27 @@ class MAF(pd.DataFrame):
         )
         return pivot_table
 
-    def get_protein_info(self, gene: str) -> tuple[int | None, list[dict]]:
+    def get_protein_info(
+        self, gene: str, transcript: str | None = None
+    ) -> tuple[int | None, list[dict]]:
         """
         Extract protein mutation information for a given gene.
+
+        Amino-acid positions are only comparable within one transcript, so
+        exactly one is used: ``transcript`` when given, else the only one the
+        gene is annotated on, else the only one with ``CANONICAL == "YES"``.
+        A warning gives the number of mutations left out by a choice made
+        without ``transcript``. Transcript IDs come from
+        ``Transcript_ID``, ``Annotation_Transcript`` or ``RefSeq``, the first
+        that is filled in for the gene.
 
         Parameters
         ----------
         gene : str
             Hugo gene symbol to query.
+        transcript : str, optional
+            Transcript to use, e.g. ``"ENST00000320301"``. Without a version it
+            matches every version in the MAF.
 
         Returns
         -------
@@ -1858,10 +1965,24 @@ class MAF(pd.DataFrame):
         mutations_data : list[dict]
             List of dicts with keys ``"position"``, ``"type"``, and
             ``"count"`` describing nonsynonymous mutations.
-        """
 
+        Raises
+        ------
+        ValueError
+            If the gene is on several transcripts and none can be chosen, if
+            ``transcript`` is not among them, if the chosen rows disagree on
+            the protein length, or if the MAF has no amino-acid positions.
+        """
+        AA_length, mutations_data, _ = self._protein_info(gene, transcript)
+        return AA_length, mutations_data
+
+    def _protein_info(
+        self, gene: str, transcript: str | None
+    ) -> tuple[int | None, list[dict], str | None]:
+        """:meth:`get_protein_info` plus the ID of the transcript used."""
         maf = self.filter_maf(self.nonsynonymous_types)
-        gene_rows = maf.loc[maf["Hugo_Symbol"] == gene]
+        gene_rows = pd.DataFrame(maf.loc[maf["Hugo_Symbol"] == gene])
+        gene_rows = gene_rows.reset_index(drop=True)
 
         # Position source, best first: VEP/GDC/cBioPortal Protein_position,
         # then HGVSp_Short (vcf2maf/cBioPortal), then Protein_Change
@@ -1883,36 +2004,54 @@ class MAF(pd.DataFrame):
                 "Protein_position, HGVSp_Short or Protein_Change."
             )
 
-        sub_df = pd.DataFrame(
-            {
-                "AA_Position": pd.to_numeric(positions, errors="coerce"),
-                "Variant_Classification": gene_rows["Variant_Classification"],
-            }
-        )
-
         # Total AA length from "858/1210" -> 1210. cBioPortal stores bare
         # positions, so the length may be unknown (None).
-        AA_length = None
+        lengths = None
         if "Protein_position" in gene_rows.columns:
             lengths = gene_rows["Protein_position"].map(maf_io.protein_length)
-            lengths = lengths.dropna()
-            if not lengths.empty:
-                AA_length = int(lengths.iloc[0])
+        canonical = False
+        if "CANONICAL" in gene_rows.columns:
+            canonical = gene_rows["CANONICAL"].eq("YES")
+        mutations = pd.DataFrame(
+            {
+                "position": pd.to_numeric(positions, errors="coerce"),
+                "type": gene_rows["Variant_Classification"],
+                "length": pd.to_numeric(lengths, errors="coerce"),
+                "transcript_id": maf_io.transcript_ids(gene_rows),
+                "canonical": canonical,
+            },
+            index=gene_rows.index,
+        )
+        mutations, transcript = _select_transcript(mutations, gene, transcript)
+
+        length_counts = mutations["length"].dropna().astype(int).value_counts()
+        if len(length_counts) > 1:
+            by_count = sorted(length_counts.items(), key=lambda item: (-item[1], item))
+            on_transcript = f" on transcript {transcript}" if transcript else ""
+            argument = f", transcript={transcript!r}" if transcript else ""
+            raise ValueError(
+                f"{gene} has mutations{on_transcript} with different protein lengths ("
+                + ", ".join(
+                    f"{size} aa: {count} mutation(s)" for size, count in by_count
+                )
+                + "), whose amino-acid positions cannot be combined. Keep one length, "
+                f"e.g. maf[maf['Protein_position'].str.endswith('/{by_count[0][0]}', "
+                f"na=False)].plot.lollipop({gene!r}{argument})"
+                + ("." if transcript else ", or add a Transcript_ID column.")
+            )
+        AA_length = int(length_counts.index[0]) if len(length_counts) else None
 
         # count mutations and to dict
         mutations_data = (
-            sub_df.dropna(subset=["AA_Position", "Variant_Classification"])
-            .astype({"AA_Position": int})
-            .groupby(["AA_Position", "Variant_Classification"])
+            mutations.dropna(subset=["position", "type"])
+            .astype({"position": int})
+            .groupby(["position", "type"])
             .size()
             .reset_index(name="count")
-            .rename(
-                columns={"AA_Position": "position", "Variant_Classification": "type"}
-            )
             .to_dict(orient="records")
         )
 
-        return AA_length, mutations_data
+        return AA_length, mutations_data, transcript
 
     @staticmethod
     def infer_protein_length(

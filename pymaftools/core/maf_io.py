@@ -75,6 +75,10 @@ BLANK_GENE_VALUES = frozenset(
 UNASSIGNED_GENE_VALUES = frozenset({"Unknown"})
 """Placeholder gene names written by vcf2maf/Funcotator for intergenic events."""
 
+TRANSCRIPT_COLUMNS = ("Transcript_ID", "Annotation_Transcript", "RefSeq")
+"""Columns naming the annotated transcript, best first: VEP/GDC/cBioPortal,
+Funcotator, and MAFs that only carry RefSeq accessions."""
+
 PLACEHOLDER_SAMPLE_IDS = frozenset({"TUMOR", "Unknown", "NORMAL"})
 """Tumor_Sample_Barcode values written when a caller was not given sample IDs."""
 
@@ -479,6 +483,7 @@ def summarize_issues(report: IngestReport, *, deduplicate: bool) -> None:
 _FIRST_INT = re.compile(r"(\d+)")
 _LENGTH = re.compile(r"/\s*(\d+)\s*$")
 _HGVSP_POS = re.compile(r"p\.\(?[A-Za-z*]*?(\d+)")
+_TRANSCRIPT_VERSION = re.compile(r"\b(ENS[A-Z]*T\d+|[NX][MR]_\d+)\.\d+")
 
 
 def protein_start(value: object) -> int | None:
@@ -510,3 +515,29 @@ def hgvsp_start(value: object) -> int | None:
         return None
     match = _HGVSP_POS.search(str(value))
     return int(match.group(1)) if match else None
+
+
+def transcript_ids(rows: pd.DataFrame) -> pd.Series:
+    """Return each row's transcript ID, ``None`` where it is blank.
+
+    Taken from the first of :data:`TRANSCRIPT_COLUMNS` that names any transcript
+    in ``rows``; all ``None`` when no column does.
+    """
+
+    def label(value: object) -> str | None:
+        text = "" if pd.isna(value) else str(value).strip()
+        return None if text in BLANK_GENE_VALUES or text == "-" else text
+
+    ids = pd.Series(None, index=rows.index, dtype=object)
+    for column in TRANSCRIPT_COLUMNS:
+        if column in rows.columns and ids.isna().all():
+            labels = [label(value) for value in rows[column]]
+            ids = pd.Series(labels, index=rows.index, dtype=object)
+    return ids
+
+
+def unversioned_transcript(transcript_id: str | None) -> str | None:
+    """Drop Ensembl/RefSeq versions: ``ENST00000320301.6`` -> ``ENST00000320301``."""
+    if transcript_id is None:
+        return None
+    return _TRANSCRIPT_VERSION.sub(r"\1", transcript_id)

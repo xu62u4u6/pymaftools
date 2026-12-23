@@ -109,7 +109,7 @@ class MafPlot:
 
         return plot_top_genes(self.maf, **kwargs)
 
-    def lollipop(self, gene, *, protein_domains_path=None, **kwargs):
+    def lollipop(self, gene, *, transcript=None, protein_domains_path=None, **kwargs):
         """Build a :class:`~pymaftools.plot.LollipopPlot.LollipopPlot` for one gene.
 
         One-call entry point that wires the MAF's ``get_protein_info`` (mutation
@@ -120,6 +120,11 @@ class MafPlot:
         ----------
         gene : str
             Hugo gene symbol to plot.
+        transcript : str, optional
+            Transcript to draw when the gene is annotated on several, e.g.
+            ``"ENST00000320301"``. See
+            :meth:`~pymaftools.core.MAF.MAF.get_protein_info` for the choice
+            made without it. The ID used is shown on the x-axis.
         protein_domains_path : str, os.PathLike, or None, default None
             Path to a protein domains CSV; ``None`` uses the bundled dataset.
         **kwargs
@@ -129,15 +134,18 @@ class MafPlot:
         Raises
         ------
         ValueError
-            If the MAF has no usable ``Protein_position`` data for ``gene``.
+            If the MAF has no usable ``Protein_position`` data for ``gene``, or
+            the gene is on several transcripts and none can be chosen (the
+            message lists them).
 
         Examples
         --------
         >>> maf.plot.lollipop("TP53").plot()
+        >>> maf.plot.lollipop("PCDH15", transcript="ENST00000320301").plot()
         """
         from .LollipopPlot import LollipopPlot, resolve_lollipop_domains
 
-        AA_length, mutations_data = self.maf.get_protein_info(gene)
+        AA_length, mutations_data, transcript = self.maf._protein_info(gene, transcript)
         if AA_length is None and mutations_data:
             # cBioPortal / HGVSp-only inputs carry positions but no protein
             # length; take it from the domain table instead.
@@ -167,5 +175,6 @@ class MafPlot:
             protein_length=AA_length,
             domains=domains,
             mutations=mutations_data,
+            transcript=transcript,
             **kwargs,
         )

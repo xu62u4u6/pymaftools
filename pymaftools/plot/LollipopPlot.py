@@ -98,6 +98,7 @@ class LollipopPlot(BasePlot):
         config=None,
         domain_label_map=None,
         mutation_label_map=None,
+        transcript=None,
     ):
         """
         Initialize a new LollipopPlot object.
@@ -120,12 +121,16 @@ class LollipopPlot(BasePlot):
         mutation_label_map : dict, optional
             Dictionary to map original mutation types to custom display names.
             Example: ``{"Missense_Mutation": "Missense", "Nonsense_Mutation": "Nonsense"}``.
+        transcript : str, optional
+            ID of the transcript the positions refer to; shown on the x-axis and
+            in :meth:`summary`.
         """
         # Initialize BasePlot
         super().__init__()
 
         self.protein_name = protein_name
         self.protein_length = protein_length
+        self.transcript = transcript
         self.domains = list(domains)
         self.mutations = list(mutations)
 
@@ -226,7 +231,10 @@ class LollipopPlot(BasePlot):
             + self.config["max_additional_scaled_height"]
             + 0.1,
         )
-        self.ax_main.set_xlabel("Amino Acid Position", fontsize=12)
+        position_label = "Amino Acid Position"
+        if self.transcript:
+            position_label += f" ({self.transcript})"
+        self.ax_main.set_xlabel(position_label, fontsize=12)
         self.ax_main.set_title(
             f"Protein Domains and Mutations for {self.protein_name}",
             fontsize=16,
@@ -421,6 +429,14 @@ class LollipopPlot(BasePlot):
                     print(f"Warning: Default tight_layout also failed. Error: {e2}")
 
         return self
+
+    def _plot_summary(self, dpi):
+        """Protein and transcript whose amino-acid positions are drawn."""
+        return {
+            "protein_name": self.protein_name,
+            "protein_length": self.protein_length,
+            "transcript": self.transcript,
+        }
 
     def show(self):
         """
