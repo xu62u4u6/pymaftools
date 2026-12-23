@@ -11,6 +11,7 @@ Python package for handling and analyzing Mutation Annotation Format (MAF) files
    quickstart
    pivottable
    oncoplot
+   burden_confounding
    structured_output
    ecosystem
    ai_assistants
