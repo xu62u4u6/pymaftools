@@ -2713,7 +2713,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.15.21" },
     { name = "scikit-learn", specifier = ">=1.4.2,<2.0" },
     { name = "scipy", specifier = ">=1.13,<2.0" },
-    { name = "seaborn", specifier = ">=0.12,<1.0" },
+    { name = "seaborn", specifier = ">=0.13,<1.0" },
     { name = "sphinx", marker = "extra == 'docs'", specifier = ">=7.0,<10.0" },
     { name = "sphinx-autodoc-typehints", marker = "extra == 'docs'", specifier = ">=2.0,<4.0" },
     { name = "sphinx-llms-txt", marker = "extra == 'docs'", specifier = ">=0.7,<1.0" },

@@ -12,9 +12,11 @@ producer-aware MAF input, and errors that say how to fix the call.
 
 * **NumPy 2 is now required** (`numpy>=2.0`). The bundled example HDF5 table
   stores NumPy-2 pickles, and the compatible stack raises the other floors:
-  pandas ≥ 2.2.2, matplotlib ≥ 3.8.4, SciPy ≥ 1.13, scikit-learn ≥ 1.4.2,
-  statsmodels ≥ 0.14.2, PyTables ≥ 3.10, typing-extensions ≥ 4.7. CI tests
-  these floors directly.
+  pandas ≥ 2.2.2, matplotlib ≥ 3.8.4, seaborn ≥ 0.13, SciPy ≥ 1.13,
+  scikit-learn ≥ 1.4.2, statsmodels ≥ 0.14.2, PyTables ≥ 3.10,
+  typing-extensions ≥ 4.7. CI tests these floors directly. seaborn 0.12 with
+  this matplotlib drew only some of the numbers on annotated heatmaps, such as
+  the frequency strip.
 * **Strict MAF validation:** blank `Hugo_Symbol`, duplicate events,
   mixed genome builds or `chr1`/`1` naming and the legacy allele layout raise
   `MAFValidationError` by default; `validate="warn"`/`"off"` and
