@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
@@ -12,6 +12,23 @@ from matplotlib.figure import Figure
 
 from .ColorManager import ColorManager
 from .LegendManager import LegendManager
+
+
+def raise_accessor_not_callable(accessor: object, owner: str) -> NoReturn:
+    """Explain ``table.plot(...)``: ``.plot`` is a namespace here, unlike pandas."""
+    shared = set(dir(BasePlot))
+    methods = [
+        name
+        for name in dir(type(accessor))
+        if not name.startswith("_")
+        and name not in shared
+        and "deprecated" not in (getattr(type(accessor), name).__doc__ or "").lower()
+    ]
+    raise TypeError(
+        f"{owner}.plot is a namespace of plots, not the pandas plot() function. "
+        f"Call one of its methods: {', '.join(methods)}. For a pandas plot use "
+        f"pd.DataFrame({owner}).plot(...)."
+    )
 
 
 class BasePlot:

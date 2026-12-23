@@ -8,6 +8,7 @@ Specifically designed for mutation analysis and genomic data visualization.
 from __future__ import annotations
 
 import warnings
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
@@ -948,7 +949,19 @@ class PivotTable(pd.DataFrame):
                 missing_str = ", ".join(map(str, missing[:10]))
                 if len(missing) > 10:
                     missing_str += ", ..."
-                raise KeyError(f"Unknown {axis_name} labels: {missing_str}")
+                candidates = [str(label) for label in available]
+                close = [
+                    match
+                    for label in missing[:3]
+                    for match in get_close_matches(str(label), candidates)
+                ]
+                hint = f" Did you mean: {', '.join(close)}?" if close else ""
+                axis_attribute = "index" if axis_name == "feature" else "columns"
+                raise KeyError(
+                    f"Unknown {axis_name} labels: {missing_str}.{hint} See "
+                    f"table.{axis_attribute} for valid labels, or pass "
+                    "errors='ignore' to skip unknown ones."
+                )
             return labels
 
         if features is None:

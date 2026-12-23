@@ -9,8 +9,9 @@ summary. Plots with no faithful conversion raise with the call to use instead.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
+from .BasePlot import raise_accessor_not_callable
 from .PivotStatsPlot import PivotStatsPlot
 
 if TYPE_CHECKING:
@@ -31,6 +32,9 @@ class VariantClassCountPlot:
 
     def __init__(self, table: "VariantClassCountTable") -> None:
         self.table = table
+
+    def __call__(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise_accessor_not_callable(self, "table")
 
     def oncoplot(self, **kwargs: Any):
         """OncoPlot of the decoded summary table (same figure as the legacy

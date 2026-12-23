@@ -348,3 +348,33 @@ def test_class_count_codes_refuse_numeric_use_and_name_the_fix():
     assert "table.to_binary_table().sum(" in message  # the fixing call
     # The suggested call works and gives the per-gene mutated-sample count.
     assert codes.to_binary_table().sum(axis=1).max() >= 1
+
+
+# --- pandas habits and typos -----------------------------------------------
+
+
+def test_calling_plot_like_pandas_names_methods_and_alternative(table):
+    maf = load_example_maf()
+    codes = maf.filter_maf(MAF.nonsynonymous_types).to_variant_class_counts()
+    for owner, obj, method in [
+        ("table", table, "oncoplot"),
+        ("table", codes, "oncoplot"),
+        ("maf", maf, "rainfall"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            obj.plot(kind="bar")
+        message = str(info.value)
+        assert method in message
+        assert f"pd.DataFrame({owner}).plot(" in message
+        # Never steer users to deprecated aliases.
+        assert "plot_pca_samples" not in message
+        assert "compare_cohorts" not in message
+
+
+def test_unknown_labels_suggest_close_matches():
+    example = load_example_table()
+    with pytest.raises(KeyError, match="Did you mean: .*TP53.*table.index"):
+        example.subset(features=["TP35"])
+    with pytest.raises(KeyError, match="table.columns"):
+        example.subset(samples=["zzz"])
+    assert example.subset(features=["TP53", "TP35"], errors="ignore").shape[0] == 1
