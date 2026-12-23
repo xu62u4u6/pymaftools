@@ -174,6 +174,24 @@ class MainMatrixTrack(Track):
         self.show_all_categories = show_all_categories
         mask = getattr(table, "observation_mask", None)
         self.observed = None if mask is None else mask.to_frame()
+        self._warn_collapsed_without_colour()
+
+    def _warn_collapsed_without_colour(self) -> None:
+        """Warn when a ``collapse_classes()`` table is drawn with a colour map
+        made for raw classes: its cells would look like wild type."""
+        groups = (
+            ColorManager.COLLAPSED_CMAP.keys() & ColorManager.FUNCTIONAL_CMAP.keys()
+        )
+        present = set(pd.unique(self.table.to_numpy().ravel()))
+        uncoloured = sorted((groups & present) - self.cmap_dict.keys())
+        if uncoloured:
+            warnings.warn(
+                f"The colour map has no colour for {uncoloured}, so these mutated "
+                "cells are drawn white, like wild type. For a table from "
+                "collapse_classes() pass cmap='collapsed' to oncoplot().",
+                UserWarning,
+                stacklevel=4,
+            )
 
     def render(self, ax: Axes) -> Axes:
         _fig, ax, _legend_info = draw_categorical_heatmap(

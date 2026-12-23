@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from .PivotTable import PivotTable
+from .PivotTable import PivotTable, _carry_inputs_attr
 
 if TYPE_CHECKING:
     from ..plot.SmallVariationTablePlot import SmallVariationTablePlot
@@ -139,3 +140,99 @@ class SmallVariationTable(PivotTable):
             )
         result._validate_metadata()
         return result
+
+    def collapse_classes(
+        self, mapping: dict[str, str] | None = None
+    ) -> "SmallVariationTable":
+        """
+        Relabel variant classes as a few coarse groups.
+
+        By default cells become ``Missense``, ``Truncating`` (nonsense,
+        frameshift, ``Splice_Site``, ``Nonstop_Mutation``,
+        ``Translation_Start_Site``) or ``In-frame``. Draw the result with
+        ``table.plot.oncoplot(cmap="collapsed")``.
+
+        Only labels change: wild-type cells stay as they are and every mutated
+        cell stays mutated, so mutation frequencies are identical before and
+        after. Three labels exist outside ``mapping``:
+
+        - ``Multi_Hit`` is kept. It does not say which classes it holds; count
+          them with ``maf.to_variant_class_counts()``.
+        - ``Unknown`` (a mutation without a class) is kept.
+        - Any other class, e.g. ``Silent`` or ``Splice_Region``, becomes
+          ``Other``.
+
+        Cells labelled ``Unknown`` or ``Other`` are reported in a warning with
+        the count per class.
+
+        Parameters
+        ----------
+        mapping : dict of str to str, optional
+            ``{variant class: group}``, used instead of the default
+            ``pymaftools.core.class_counts.COLLAPSED_GROUP``. Groups the
+            ``"collapsed"`` colour map does not name need their own colour:
+            ``oncoplot(cmap=ColorManager.COLLAPSED_CMAP | {group: colour})``.
+
+        Returns
+        -------
+        SmallVariationTable
+            New table with the same rows, columns, metadata, observation mask
+            and sample manifest.
+
+        Raises
+        ------
+        ValueError
+            If a group is not a non-empty name; a mutated cell cannot be turned
+            into wild type here.
+
+        Examples
+        --------
+        >>> collapsed = table.collapse_classes()
+        >>> collapsed.plot.oncoplot(cmap="collapsed").main().render()
+
+        >>> from pymaftools.core.class_counts import COLLAPSED_GROUP
+        >>> table.collapse_classes(COLLAPSED_GROUP | {"Splice_Region": "Truncating"})
+        """
+        from .class_counts import COLLAPSED_GROUP
+
+        mapping = COLLAPSED_GROUP if mapping is None else mapping
+        unnamed = {
+            variant_class: group
+            for variant_class, group in mapping.items()
+            if not isinstance(group, str) or group in ("", "False")
+        }
+        if unnamed:
+            raise ValueError(
+                f"mapping must give every class a group name, got {unnamed}. "
+                "collapse_classes() cannot turn a mutation into wild type; to "
+                "leave classes out, drop them before building the table with "
+                "maf.filter_maf([...classes to keep]).to_gene_table()."
+            )
+
+        cells = pd.DataFrame(self).to_numpy(dtype=object, copy=True)
+        mutated = self.to_binary_table().to_numpy()
+        classes = pd.Series(cells[mutated], dtype=object)
+        outside = classes[~classes.isin([*mapping, "Multi_Hit"])]
+        if len(outside):
+            warnings.warn(
+                f"collapse_classes(): {len(outside)} mutated cell(s) have a class "
+                f"outside the mapping: {outside.value_counts().to_dict()}. They "
+                "stay mutated, labelled 'Other' ('Unknown' is kept). Add the "
+                "classes to mapping=, or drop them before building the table "
+                "with maf.filter_maf(maf.nonsynonymous_types).",
+                UserWarning,
+                stacklevel=2,
+            )
+        kept = {"Multi_Hit": "Multi_Hit", "Unknown": "Unknown"}
+        groups = classes.map(kept | mapping)
+        cells[mutated] = groups.where(groups.notna(), "Other").to_numpy()
+
+        collapsed = self._from_dataframe(
+            pd.DataFrame(cells, index=self.index, columns=self.columns),
+            self.feature_metadata,
+            self.sample_metadata,
+            observation_mask=self.observation_mask,
+            sample_manifest=self.sample_manifest,
+        )
+        _carry_inputs_attr(self, collapsed)
+        return collapsed

@@ -92,12 +92,23 @@ class ColorManager:
         "Other": "#BBBBCC",  # muted non-coding
     }
 
+    # Labels written by SmallVariationTable.collapse_classes().
+    COLLAPSED_CMAP = {
+        "Missense": FUNCTIONAL_CMAP["Missense"],
+        "Truncating": FUNCTIONAL_CMAP["Truncating"],
+        "In-frame": FUNCTIONAL_CMAP["In-frame"],
+        "Multi_Hit": NONSYNONYMOUS_CMAP["Multi_Hit"],
+        "Other": FUNCTIONAL_CMAP["Other"],
+        "Unknown": "#117A65",  # Dark teal (mutated, class missing)
+    }
+
     predefined_cmaps = {
         "all_mutation": ALL_MUTATION_CMAP,
         "nonsynonymous": NONSYNONYMOUS_CMAP,
         "cnv": CNV_CMAP,
         "titv": TITV_CMAP,
         "functional": FUNCTIONAL_CMAP,
+        "collapsed": COLLAPSED_CMAP,
     }
 
     def __init__(self):
