@@ -166,7 +166,8 @@ def test_collapsed_colours_reuse_the_existing_maps():
     assert cmap == ColorManager.COLLAPSED_CMAP
     for group in ("Missense", "Truncating", "In-frame", "Other"):
         assert cmap[group] == ColorManager.FUNCTIONAL_CMAP[group]
-    assert cmap["Multi_Hit"] == ColorManager.NONSYNONYMOUS_CMAP["Multi_Hit"]
+    for label in ("Multi_Hit", "Unknown"):
+        assert cmap[label] == ColorManager.NONSYNONYMOUS_CMAP[label]
 
 
 def test_oncoplot_legend_lists_the_collapsed_groups():
@@ -178,10 +179,45 @@ def test_oncoplot_legend_lists_the_collapsed_groups():
     plt.close("all")
 
 
-def test_default_colour_map_on_a_collapsed_table_warns(recwarn):
-    """Raw-class colours would draw every collapsed cell white (wild type)."""
-    table = _table([["Missense_Mutation", "Splice_Site", False]])
-    table.plot.oncoplot().main()
-    assert not list(recwarn)
-    with pytest.warns(UserWarning, match=r"Missense.*Truncating.*cmap='collapsed'"):
-        table.collapse_classes().plot.oncoplot().main()
+def _drawn(table, **oncoplot_options):
+    """``{label: cell colour}`` and the legend of a rendered one-gene oncoplot."""
+    op = table.plot.oncoplot(figsize=(6, 3), **oncoplot_options).main().render()
+    op.fig.canvas.draw()
+    faces = op.ax_heatmap.collections[0].get_facecolors()
+    colours = dict(zip(_labels(table)[0], map(to_hex, faces)))
+    plt.close("all")
+    return colours, op.legend_manager.legend_dict["Mutation"]
+
+
+@pytest.mark.filterwarnings("ignore:collapse_classes")
+@pytest.mark.parametrize("cmap", ["collapsed", "nonsynonymous", {"Truncating": "red"}])
+@pytest.mark.parametrize(
+    "mapping", [None, {"Nonsense_Mutation": "LoF", "Missense_Mutation": "Changed"}]
+)
+def test_every_collapsed_group_is_drawn_and_listed_in_the_legend(mapping, cmap):
+    """A colour map without the group would show a mutated cell as wild type."""
+    raw = _table(
+        [["Missense_Mutation", "Nonsense_Mutation", "Silent", "Fusion", "Unknown"]]
+        + [["Multi_Hit", False, False, False, False]]
+    )
+    # Same chain as a real figure: the table is a copy of a copy by then.
+    table = raw.collapse_classes(mapping).add_freq().sort_features(by="freq")
+    colours, legend = _drawn(table.subset(features=["G0"]), cmap=cmap)
+    assert len(colours) == 4  # Silent and Fusion are both "Other"
+    assert "#ffffff" not in colours.values()
+    assert {label: to_hex(colour) for label, colour in legend.items()} == colours
+
+
+@pytest.mark.filterwarnings("ignore:collapse_classes")
+def test_collapsed_table_reloaded_from_hdf5_is_still_coloured(tmp_path):
+    path = str(tmp_path / "collapsed.h5")
+    _table([["Missense_Mutation", "Fusion", False]]).collapse_classes().to_h5(path)
+    colours, _ = _drawn(SmallVariationTable.read_h5(path))
+    assert colours["Missense"] == ColorManager.COLLAPSED_CMAP["Missense"].lower()
+    assert colours["Other"] == ColorManager.COLLAPSED_CMAP["Other"].lower()
+
+
+def test_raw_tables_keep_their_colour_map():
+    table = _table([["Missense_Mutation", "Fusion", "Silent", False]])
+    op = table.plot.oncoplot().main()
+    assert op.tracks[-1].cmap_dict == ColorManager.NONSYNONYMOUS_CMAP

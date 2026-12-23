@@ -100,7 +100,7 @@ class ColorManager:
         "In-frame": FUNCTIONAL_CMAP["In-frame"],
         "Multi_Hit": NONSYNONYMOUS_CMAP["Multi_Hit"],
         "Other": FUNCTIONAL_CMAP["Other"],
-        "Unknown": "#117A65",  # Dark teal (mutated, class missing)
+        "Unknown": NONSYNONYMOUS_CMAP["Unknown"],
     }
 
     predefined_cmaps = {
