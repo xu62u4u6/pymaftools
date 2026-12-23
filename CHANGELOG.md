@@ -214,6 +214,9 @@ look different for another reason, see *Plot fixes*.
 * `BarTrack(value_format=...)` sets the text of `bar_value=True` labels. Labels
   of bars that grow to the left are now written past the bar's end instead of
   on top of it.
+* **`OncoPlot.render(legend_ncols=...)`** lays legends out in several columns
+  (#78); `"auto"` opens a new column when one is full. The figure gets wider, so
+  the matrix keeps its size. The default stays one column.
 
 ### 🧭 Error messages
 
@@ -523,6 +526,9 @@ rendered PNG bytes verified identical to the previous `dev`).
   cohort or group.
 * **Rainfall plot (#94):** chromosome labels no longer touch; crowded ones move to
   a lower row.
+* **OncoPlot titles (#94):** group names, bar labels and long figure titles no
+  longer overlap or leave the page. Long names break into lines or move to a line
+  of their own; bar labels get a free row when something is next to them.
 
 ### 🤖 Reusable AI assets
 

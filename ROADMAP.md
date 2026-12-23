@@ -164,6 +164,21 @@ global threshold until low-coverage, high-risk modules improve.
   a legend entry, for raw and collapsed tables alike. Only the copy-number map
   (`cmap="cnv"`) may leave labels white: it omits the neutral state on purpose.
 
+### One variant, several annotation rows (0.6.0)
+
+- A variant annotated to several genes marks every gene in gene-level results and
+  counts once in totals that ignore genes. `core.MAF.repeated_variants()` is the
+  only definition of a repeat; new counting code must use it. maftools keeps one
+  row per variant instead, so the other gene loses its mutation and the survivor
+  depends on file order.
+- When rows disagree on the class, the most damaging one wins: nonsynonymous
+  classes first, then the functional group order. `vcf2maf` also ranks annotations
+  by severity.
+- A lollipop draws one transcript. Without `transcript=` it is the canonical one,
+  even if it holds few of the mutations; the figure then says how many it leaves
+  out. The most mutated transcript was not chosen as the default, because it
+  would differ between cohorts.
+
 ## Shipped in 0.5.0
 
 The full list is in `CHANGELOG.md`. The main roadmap milestones delivered were:
