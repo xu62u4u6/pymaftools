@@ -1,6 +1,6 @@
 # pymaftools Roadmap
 
-> Last reviewed: 2026-11-20
+> Last reviewed: 2026-12-23
 
 This file describes work that is still relevant after 0.6.0. Completed release
 details belong in `CHANGELOG.md`; release operations and risks belong in
@@ -14,11 +14,11 @@ the **Backlog** require a real use case or design decision before implementation
 | Area | Current state | Near-term target |
 | --- | --- | --- |
 | Release | 0.6.0 release candidate on `dev`; 0.5.0 on PyPI | Validate package metadata, merge, tag, and archive 0.6.0 |
-| Test coverage | 70%; CI fails below 60%; `dev` suite has 409 passing tests (2026-11-19, after #21-#25) | Raise coverage in high-risk modules before raising the gate |
+| Test coverage | CI fails below 60% | Raise coverage in high-risk modules before raising the gate |
 | Python | 3.10-3.12 required; 3.13-3.14 experimental | Review experimental failures on every PR |
 | Persistence | HDF5 canonical; SQLite deprecated | Preserve SQLite read compatibility during the deprecation period |
 | Documentation | Warning-free Sphinx build deployed to GitHub Pages | Add contributor and architecture guidance |
-| Largest module | `core/PivotTable.py`, 2,227 lines | Reduce responsibilities with tested extractions |
+| Largest module | `core/PivotTable.py` | Reduce responsibilities with tested extractions |
 | Bundled data | `protein_domains.csv`, about 24 MB | Decide whether network-independent lookup justifies the package cost |
 
 The 2026-08-28 full public-repository suite measured `MAF.py` 86%,
@@ -49,6 +49,9 @@ global threshold until low-coverage, high-risk modules improve.
 - Machine-readable results: `to_json`, provenance (parameters, input SHA-256,
   sample universe), `session_info()`, figure-summary JSON sidecars, and a small
   `pymaftools` CLI (`inspect`, `oncoplot`, `interactions`, `session-info`).
+- Analyses and data access: burden- and subtype-stratified somatic interactions,
+  kataegis detection, `VariantClassCountTable`, `Cohort.gene()`, selective
+  `Cohort.read_h5(tables=)` and `ObservationMask.from_panels()`.
 
 ### Structured-output decisions (0.6.0)
 
@@ -92,7 +95,8 @@ global threshold until low-coverage, high-risk modules improve.
 - Decided (2026-11-19): the bundled HDF5 example stores NumPy-2 pickles, so the
   floor is `numpy>=2.0` (with the matching pandas/matplotlib/SciPy/sklearn/
   statsmodels/PyTables floors) rather than re-saving the file for NumPy 1.x.
-- Open: panel-aware denominators (GENIE-style targeted panels) are not modelled.
+- Panel coverage can be declared per sample with `ObservationMask.from_panels()`
+  (gene lists). Reading GENIE-style panel BED files is not implemented.
 
 ### Ecosystem decisions (0.6.0)
 
@@ -225,7 +229,6 @@ a global percentage.
       warnings and documented case/alias normalization policy are still needed.
 - [ ] Add confidence intervals and an explicit pseudo-count policy to the cohort
       forest plot instead of relying only on capped display odds ratios.
-- [ ] Add chromosome ticks/boundaries to rainfall plots.
 - [ ] Add optional outlier handling and a raw Ti/Tv inset to the MAF overview.
 - [ ] Encoding-aware OncoPlot for `VariantClassCountTable`: split multi-class
       cells and mark two-hit (e.g. `hit_count(TRUNCATING_CLASSES) >= 2`)
@@ -259,15 +262,14 @@ a global percentage.
 ## Bioinformatics Gap Analysis (2026-11-20)
 
 Reviewed from a cancer-genomics user's point of view, not from the current
-code. Decision: 0.6.0 adds no new analyses (paper release); these are the
-targets after it. Driver calling (dN/dS, OncodriveCLUSTL, MutSigCV), clinical
+code. These are targets after 0.6.0. Driver calling (dN/dS, OncodriveCLUSTL, MutSigCV), clinical
 actionability (OncoKB, CIViC), liftover (CrossMap) and germline calling stay
 with dedicated tools: pymaftools reads their outputs.
 
 | Theme | Gap | Target |
 |---|---|---|
 | Input | cBioPortal study directory (mutations, CNA, clinical, mRNA, SV) in one call | 0.7 |
-| Input | Annotated VCF (VEP `CSQ`, SnpEff `ANN`) to gene/consequence; Strelka2 | 0.7 |
+| Input | Annotated VCF (VEP `CSQ`, SnpEff `ANN`) to gene/consequence | 0.7 |
 | Input | Generic segment files (CNVkit, FACETS, PURPLE, Sequenza) with purity/ploidy | 0.7 |
 | Data model | HGNC symbol/alias harmonisation when merging cohorts | 0.7 |
 | Mutational processes | SBS96/DBS/ID matrices (reference FASTA) and COSMIC signature fitting | 0.7 |
@@ -289,7 +291,7 @@ public API proposal before implementation.
 
 - [ ] Parquet export with an explicit strategy for sample/feature metadata.
 - [ ] Excel export for small review tables, with documented sheet and size limits.
-- [ ] Caller adapters for Strelka2, DRAGEN, DeepVariant, or Sentieon when real
+- [ ] Caller adapters for DeepVariant or Sentieon when real
       fixtures and expected harmonization behavior are available.
 - [ ] Export a gene list together with its assay-covered background gene set
       for EnrichRAG / gseapy (see Ecosystem decisions).
@@ -310,7 +312,8 @@ public API proposal before implementation.
 
 ### User Experience
 
-- [ ] A CLI for repeatable, non-interactive conversion and validation tasks.
+- [ ] CLI subcommands for format conversion (`inspect`, `oncoplot` and
+      `interactions` shipped in 0.6.0).
 - [ ] Structured logging for long-running IO; retain progress bars only where a
       measurable loop exists.
 - [ ] Optional interactive plots only after a concrete notebook workflow shows

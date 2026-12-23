@@ -3,7 +3,9 @@
 [![Documentation](https://img.shields.io/badge/docs-dionic.xyz%2Fpymaftools-blue)](https://dionic.xyz/pymaftools/)
 [![PyPI](https://img.shields.io/pypi/v/pymaftools)](https://pypi.org/project/pymaftools/)
 
-`pymaftools` is a Python package for handling and analyzing MAF (Mutation Annotation Format) files and multi-omics cancer genomics data. It provides classes for data manipulation, statistical analysis, machine learning, and visualization.
+`pymaftools` is a Python alternative to R's [maftools](https://bioconductor.org/packages/maftools) for common MAF analyses.
+
+It is a package for handling and analyzing MAF (Mutation Annotation Format) files and multi-omics cancer genomics data. It provides classes for data manipulation, statistical analysis, machine learning, and visualization.
 
 <p align="center">
   <img src="img/pymaftools_overview.svg" alt="pymaftools overview" />
@@ -33,6 +35,8 @@
 - **CancerCellFractionTable** — Cancer cell fraction (CCF) data from PyClone
 - **SmallVariationTable** — Specialized PivotTable for SNV/INDEL data
 - **SimilarityMatrix** — Pairwise similarity analysis (Jaccard, cosine, etc.)
+- **VariantClassCountTable** — Per-class event counts for each gene and sample (0, 1, 2, 3 or more)
+- **SampleManifest / ObservationMask** — Declare the sample universe and which cells were observed
 
 ### Filtering & Statistical Analysis
 - **filter_by_freq** — Filter features by mutation frequency
@@ -40,7 +44,9 @@
 - **filter_by_statistical_test** — Filter by statistical test (t-test, Mann-Whitney, Kruskal-Wallis, ANOVA) with FDR correction
 - **Chi-squared / Fisher's exact test** — Association testing between features and groups
 - **Somatic interactions** — Undirected co-occurrence/mutual-exclusivity tests with
-  one BH-FDR hypothesis per unique gene pair
+  one BH-FDR hypothesis per unique gene pair, optionally stratified by mutation
+  burden and sample metadata
+- **Kataegis detection** — `maf.detect_kataegis()`, also marked on rainfall plots
 - **Auditable TMB** — explicit event filters and sample-specific callable territory
 
 ### Visualization
@@ -278,10 +284,10 @@ All frequency strips share one comparable 0–1 colour scale.
 # Per-group frequencies straight from a sample_metadata column (no manual dict):
 table = table.add_freq(group_col="subtype")   # adds LUAD_freq, ASC_freq, ... and freq
 
-# Annotate each gene with its canonical-transcript exon size from Ensembl BioMart,
+# Annotate each gene with its transcript size from the bundled Ensembl table,
 # then bucket genes by size so large mutation-prone genes (TTN, MUC16) group apart
-# from compact drivers. NOTE: add_exon_size / get_exon_size hit Ensembl BioMart and
-# require network access.
+# from compact drivers. Symbols missing from the table are NaN with a warning;
+# add_exon_size(force_download=True) queries Ensembl BioMart instead.
 table = table.add_exon_size()                 # writes feature_metadata["exon_size"]
 table.feature_metadata["size_group"] = pd.cut(
     table.feature_metadata["exon_size"],
@@ -299,6 +305,50 @@ op = (table.plot.oncoplot(figsize=(13, 9))
 )
 op.save("size_grouped_oncoplot.png", dpi=300)
 ```
+
+### Controlling burden-driven co-occurrence
+
+Samples with many mutations can make unrelated genes appear to co-occur.
+`burden_strata` splits samples into mutation-burden quantiles and `strata_col`
+adds a `sample_metadata` column; each gene pair is then tested with a
+Mantel-Haenszel test across the strata instead of Fisher's exact test.
+
+```python
+from pymaftools import load_example_table
+
+table = load_example_table()  # bundled TCGA lung table with a "subtype" column
+stats = table.somatic_interactions(top=15, burden_strata=4, strata_col="subtype")
+print(stats[["gene1", "gene2", "odds_ratio", "adjusted_p_value",
+             "interaction", "test_method", "n_strata"]].head())
+```
+
+Stratification adjusts only for the strata supplied; confounding within a
+stratum can remain. See the
+[task page](https://dionic.xyz/pymaftools/burden_confounding.html).
+
+### Per-class counts, gene lookup and panel coverage
+
+```python
+from pymaftools import MAF, Cohort, load_example_maf
+
+maf = load_example_maf("multisample").filter_maf(MAF.nonsynonymous_types)
+
+# Each cell keeps per-class event counts: 0, 1, 2, or 3 (meaning 3 or more).
+counts = maf.to_variant_class_counts()
+truncating_hits = counts.hit_count(counts.TRUNCATING_CLASSES)
+
+cohort = Cohort("demo")
+cohort.add_table(maf.to_gene_table(), "mutations")
+cohort.add_table(truncating_hits, "truncating_hits")
+print(cohort.gene("BRINP3"))  # one column per table, one row per sample
+
+cohort.to_h5("cohort.h5")
+mutations_only = Cohort.read_h5("cohort.h5", tables="mutations")
+```
+
+For targeted panels, `ObservationMask.from_panels()` marks which genes each
+sample's panel covered; see the
+[PivotTable guide](https://dionic.xyz/pymaftools/pivottable.html).
 
 ### Lollipop Plot
 
@@ -431,6 +481,8 @@ consensus = VCF.merge_callers([mutect2, muse], min_callers=2)
 
 Multi-allelic records are expanded to one row per alternate allele, with the
 matching AD and AF values retained for each row.
+`caller="auto"` detects the caller from the VCF header, and
+`pymaftools.io.vcf.list_caller_adapters()` lists the registered callers.
 
 ## Development and Testing
 

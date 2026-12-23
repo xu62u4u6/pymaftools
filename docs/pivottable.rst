@@ -224,6 +224,90 @@ sample is reported with ``tested=False``, missing ``odds_ratio`` / ``p_value``,
 and ``interaction="Not tested"``; it is excluded from the BH family, whose size
 is recorded in ``tested_family_size``, and left blank in the heatmap.
 
+See :doc:`burden_confounding` to stratify these tests by mutation burden or a
+sample annotation.
+
+Gene length and FLAGS annotation
+--------------------------------
+
+Both use bundled data, so they run offline:
+
+.. code-block:: python
+
+   from pymaftools import load_example_table
+
+   table = load_example_table().add_flags_annotation()   # "is_flag_gene"
+   table = table.add_mutation_density()                  # "mutation_density_per_kb"
+   table.feature_metadata[["is_flag_gene", "mutation_density_per_kb"]].head()
+
+FLAGS marks genes frequently mutated in public exomes (Shyr et al., 2014).
+Mutation density is mutated-sample frequency per kb of coding sequence; genes
+without a size in the bundled table are ``NaN``.
+
+Per-class variant counts
+------------------------
+
+``to_gene_table`` labels every cell with two or more events ``Multi_Hit``.
+``MAF.to_variant_class_counts()`` instead returns a
+:class:`~pymaftools.core.VariantClassCountTable.VariantClassCountTable` that
+keeps the number of events of each variant class: 0, 1, 2, or 3 meaning 3 or
+more.
+
+.. code-block:: python
+
+   from pymaftools import MAF, load_example_maf
+
+   maf = load_example_maf("multisample").filter_maf(MAF.nonsynonymous_types)
+   counts = maf.to_variant_class_counts()
+
+   counts.decode_cell("BRINP3", counts.columns[0])    # {class: count}
+   counts.class_count("Missense_Mutation")            # one class
+   truncating = counts.hit_count(counts.TRUNCATING_CLASSES)
+   two_hit = truncating >= 2     # candidates only: a MAF has no phasing
+   counts.to_summary_table()     # back to class names and Multi_Hit
+
+Cells are encoded values, so sums, means, PCA and similarity on the table raise
+and name the conversion to use.
+
+Targeted panels
+---------------
+
+``ObservationMask.from_panels()`` marks a gene as observed in a sample only when
+that sample's panel covers it, so uncovered cells are not counted as wild type.
+Events in cells marked unobserved fail validation.
+
+.. code-block:: python
+
+   import pandas as pd
+   from pymaftools import ObservationMask, PivotTable
+
+   # Illustrative data and panel names
+   table = PivotTable(
+       pd.DataFrame(
+           {"S1": ["Missense_Mutation", False], "S2": [False, False]},
+           index=["EGFR", "KEAP1"],
+       )
+   )
+   mask = ObservationMask.from_panels(
+       features=table.index,
+       sample_to_panel={"S1": "large", "S2": "small"},
+       panel_to_genes={"large": ["EGFR", "KEAP1"], "small": ["EGFR"]},
+   )
+   table = table.with_scientific_context(observation_mask=mask)
+   table.calculate_feature_frequency()
+
+Kataegis
+--------
+
+``MAF.detect_kataegis()`` returns clusters of closely spaced mutations, and
+``maf.plot.rainfall()`` marks them for one sample.
+
+.. code-block:: python
+
+   maf = load_example_maf("multisample")
+   clusters = maf.detect_kataegis()    # empty DataFrame when none are found
+   figure = maf.plot.rainfall(sample=maf["sample_ID"].iloc[0])
+
 Exploratory plots and cohort comparison
 ---------------------------------------
 
@@ -266,5 +350,26 @@ Stack several omics layers that share samples into a ``Cohort``:
    cohort.add_table(cnv_table, "cnv")
 
    cohort = cohort.subset(samples=shared_samples)  # align to shared samples
+
+``Cohort.gene()`` pulls one gene across tables, and ``read_h5(tables=)`` loads
+only the tables you name:
+
+.. code-block:: python
+
+   from pymaftools import MAF, Cohort, load_example_maf
+
+   maf = load_example_maf("multisample").filter_maf(MAF.nonsynonymous_types)
+   counts = maf.to_variant_class_counts()
+
+   cohort = Cohort("demo")
+   cohort.add_table(maf.to_gene_table(), "mutations")
+   cohort.add_table(counts.hit_count(), "hit_counts")
+   cohort.gene("BRINP3")     # one column per table, one row per sample
+
+   cohort.to_h5("cohort.h5")
+   mutations_only = Cohort.read_h5("cohort.h5", tables="mutations")
+
+A symbol is matched against each table's index first, then
+``feature_metadata["gene_name"]``.
 
 For full method signatures, see the :doc:`API Reference <api/core>`.
