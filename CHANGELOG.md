@@ -148,6 +148,23 @@ removal release.
   (burden quartiles) and 3/105 (plus LUAD/LUSC). Default calls are unchanged;
   results gain `test_method` and `n_strata` columns.
 
+### 🧩 Cohort access and per-class counts
+
+* **`Cohort.gene(symbol, tables=...)`** returns one gene across tables as a
+  sample-aligned DataFrame, matching the table index first and then
+  `feature_metadata["gene_name"]` (#76).
+* **`Cohort.read_h5(path, tables=...)`** loads only the requested tables;
+  unknown names raise and list the tables in the file (#76).
+* **`ObservationMask.from_panels()`** builds a gene-by-sample observation mask
+  from each sample's panel gene list (#76).
+* `pickle.load` and `copy.deepcopy` of a `Cohort` no longer recurse
+  indefinitely (#76).
+* **`VariantClassCountTable`** (`MAF.to_variant_class_counts()`) records, per
+  gene and sample, how many events of each variant class occurred: 0, 1, 2, or
+  3 meaning 3 or more. Numeric operations on the encoded cells raise with the
+  explicit conversion to use; oncoplots and somatic interactions decode first;
+  HDF5 stores and checks the encoding, and SQLite is not supported (#77).
+
 ### 📥 MAF input compatibility
 
 * **Producer-aware `read_maf()`:** GDC, cBioPortal, vcf2maf, Funcotator/Oncotator

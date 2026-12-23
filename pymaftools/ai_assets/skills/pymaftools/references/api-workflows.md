@@ -118,6 +118,44 @@ this is an intentional semantic difference from the matrix-cell correction in
 `maftools::somaticInteractions`, so adjusted p-values are not expected to be
 numerically identical between the two tools.
 
+To compare genes among samples with similar mutation burden, stratify the test
+(Mantel-Haenszel instead of Fisher). It adjusts only for the strata supplied:
+
+```python
+stats = table.somatic_interactions(top=25, burden_strata=4, strata_col="subtype")
+```
+
+## Per-class counts, panels and kataegis
+
+`maf.to_variant_class_counts()` returns a `VariantClassCountTable`: per gene and
+sample, the number of events of each variant class (0, 1, 2, or 3 meaning 3 or
+more). Filter to nonsynonymous events first and pass `samples=` as for
+`to_gene_table()`. Cells are encoded; extract numbers before numeric work:
+
+```python
+counts = maf.filter_maf(MAF.nonsynonymous_types).to_variant_class_counts(
+    samples=samples
+)
+truncating = counts.hit_count(counts.TRUNCATING_CLASSES)
+two_hit = truncating >= 2  # candidates only: a MAF has no phasing
+legacy = counts.to_summary_table()  # class names and Multi_Hit
+```
+
+For targeted panels, build the observation mask from per-sample panel gene
+lists, then attach it. Events in unobserved cells fail validation:
+
+```python
+mask = ObservationMask.from_panels(
+    features=table.index,
+    sample_to_panel=sample_to_panel,  # {sample_id: panel_name}
+    panel_to_genes=panel_to_genes,  # {panel_name: [gene, ...]}
+)
+table = table.with_scientific_context(observation_mask=mask)
+```
+
+`maf.detect_kataegis()` returns clusters of closely spaced mutations (empty when
+none); `maf.plot.rainfall(sample=...)` marks them.
+
 ## Machine-readable results and CLI
 
 Serialise results instead of printing them; the JSON keeps provenance
@@ -206,6 +244,14 @@ cohort.to_h5("cohort.h5")
 Set cohort sample metadata before adding omics tables. New high-dimensional
 workflows should use HDF5; SQLite compatibility is retained only for legacy
 reads during its deprecation window.
+
+```python
+frame = cohort.gene("BRINP3")  # sample-aligned column per table with the gene
+subset = Cohort.read_h5("cohort.h5", tables=["mutations"])
+```
+
+`Cohort.gene()` matches each table's index first, then
+`feature_metadata["gene_name"]`; an ambiguous symbol raises.
 
 ## TCGA/GDC inputs
 
