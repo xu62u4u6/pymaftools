@@ -64,6 +64,67 @@ def _chromosome_sort_key(chromosome: object) -> tuple[int, str]:
     return (special.get(normalized, 99), normalized)
 
 
+_VARIANT_KEY = [
+    "sample_ID",
+    "Chromosome",
+    "Start_Position",
+    "Reference_Allele",
+    "Tumor_Seq_Allele2",
+]
+"""Columns that identify one variant in one sample, whatever gene annotates it."""
+
+
+def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
+    """Return the index of rows repeating a variant already represented.
+
+    One row is retained per :data:`_VARIANT_KEY`; the choice depends only on
+    row content, never on row order (see :meth:`MAF.calculate_tmb_audit`).
+    """
+
+    def chromosome_name(label: object) -> object:
+        rank, name = _chromosome_sort_key(label)
+        return name if rank == 99 else rank
+
+    missing_columns = [c for c in _VARIANT_KEY if c not in events.columns]
+    if missing_columns:
+        raise ValueError(
+            f"MAF is missing column(s) {missing_columns} needed to recognise "
+            f"repeated variants for TMB. Required: {_VARIANT_KEY}. Add them, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    key = pd.DataFrame(events[_VARIANT_KEY])
+    incomplete = key.isna()
+    if incomplete.any().any():
+        raise ValueError(
+            f"{int(incomplete.any(axis=1).sum())} event(s) counted for TMB have "
+            "missing values in "
+            f"{incomplete.columns[incomplete.any()].tolist()}, so repeated variants "
+            "cannot be recognised. Fill or drop those rows, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    chromosomes = key["Chromosome"].astype(object)
+    key["Chromosome"] = chromosomes.map(
+        {label: chromosome_name(label) for label in chromosomes.unique()}
+    )
+
+    key = key[key.duplicated(keep=False)]
+    # Most damaging class first, then every column as text to break ties.
+    leading = [
+        column
+        for column in ("Variant_Classification", "Hugo_Symbol")
+        if column in events.columns
+    ]
+    others = sorted(set(events.columns) - set(leading), key=str)
+    text = events.loc[key.index, [*leading, *others]].astype(str)
+    ranking = [text[column] for column in text.columns]
+    if "Variant_Classification" in leading:
+        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        ranking.insert(0, group.map(FUNCTIONAL_ORDER.index))
+    ranked = pd.concat(ranking, axis=1, ignore_index=True)
+    ranked = ranked.sort_values(list(ranked.columns), kind="stable").index
+    return ranked[key.loc[ranked].duplicated(keep="first")]
+
+
 class MAF(pd.DataFrame):
     """
     A pandas DataFrame subclass for Mutation Annotation Format (MAF) files.
@@ -705,13 +766,35 @@ class MAF(pd.DataFrame):
             Explicit column names for ``min_vaf``, ``min_depth``, and
             ``max_gnomad_af``.
         deduplicate : bool, default True
-            After all event filters, exclude repeated
-            sample/coordinate/allele events from the numerator.
+            Count each variant once per sample. Rows with the same
+            ``sample_ID``, ``Chromosome``, ``Start_Position``,
+            ``Reference_Allele`` and ``Tumor_Seq_Allele2`` are one variant,
+            whichever genes or transcripts annotate it; ``chr1`` and ``1`` are
+            the same chromosome. ``False`` counts every row that passes the
+            filters.
 
         Returns
         -------
         TMBAudit
             Event ledger and per-sample TMB summary.
+
+        Raises
+        ------
+        ValueError
+            With ``deduplicate=True``, if one of the identity columns is absent
+            or is missing for an event that passes the filters.
+
+        Notes
+        -----
+        Duplicates are removed after all event filters, so a variant counts
+        when *any* of its annotation rows passes: a variant that is missense in
+        one gene and silent in an overlapping gene is one nonsynonymous
+        mutation. Among passing rows the ledger retains the most damaging
+        functional group (``variant_groups.FUNCTIONAL_ORDER``), then the
+        alphabetically first ``Variant_Classification`` and ``Hugo_Symbol``,
+        then the remaining columns compared as text. The others are marked
+        ``"duplicate_event"``. Neither the count nor the retained row depends
+        on input row order.
         """
         from .SampleManifest import SampleManifest
         from .TMBAudit import TMBAudit
@@ -794,16 +877,9 @@ class MAF(pd.DataFrame):
             exclude(pop_af.notna() & (pop_af > max_gnomad_af), "population_af")
 
         if deduplicate:
-            dedup_columns = ["sample_ID", *self.index_col]
-            missing_dedup = [c for c in dedup_columns if c not in events.columns]
-            if missing_dedup:
-                raise ValueError(
-                    f"MAF is missing TMB deduplication column(s): {missing_dedup}."
-                )
-            duplicate = pd.Series(False, index=events.index)
-            included_index = events.index[events["included"]]
-            duplicate.loc[included_index] = events.loc[included_index].duplicated(
-                subset=dedup_columns, keep="first"
+            included = events.loc[events["included"], self.columns]
+            duplicate = pd.Series(
+                events.index.isin(_repeated_variant_rows(included)), index=events.index
             )
             exclude(duplicate, "duplicate_event")
 

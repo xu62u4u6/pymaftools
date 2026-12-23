@@ -267,6 +267,13 @@ removal release.
 * MAF-to-gene-table conversion scales without repeated frame concatenation.
 * TMB duplicate removal occurs after scientific event filters, making results
   independent of input-row order.
+* **Audited TMB identifies a variant by sample, chromosome, position and
+  alleles, not by gene.** `MAF.calculate_tmb_audit()` counted a variant twice
+  when it was annotated to two genes, and merged variants on different
+  chromosomes that shared gene, coordinates and alleles. `chr1` and `1` now
+  match; the retained annotation (most damaging first) does not depend on row
+  order. A missing `Chromosome` column or missing identity values raise unless
+  `deduplicate=False`.
 * Plot saving accepts `str` and `os.PathLike` destinations.
 * Complete sample universes are enforced before patient-level enrichment.
 * Somatic interaction FDR has an explicit undirected hypothesis family: each
