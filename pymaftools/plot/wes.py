@@ -1346,6 +1346,81 @@ def _warn_interaction_pitfalls(
             )
 
 
+def _unbroken(phrase: str) -> str:
+    """Use non-breaking spaces, so wrapping keeps a number next to its noun."""
+    return phrase.replace(" ", "\u00a0")
+
+
+def _interaction_caption(stats, unit_count: int, alpha: float) -> str:
+    """Describe the test, strata, unit and marks of the interaction heatmap."""
+    parameters = get_provenance(stats)["parameters"]
+    strata = []
+    if parameters.get("burden_strata") is not None:
+        bin_count = parameters["burden_strata_actual"]
+        bins = "1 bin" if bin_count == 1 else f"{bin_count} bins"
+        strata.append(f"mutation burden ({_unbroken(bins)})")
+    if parameters.get("strata_col") is not None:
+        strata.append(str(parameters["strata_col"]))
+    if strata:
+        test = "Mantel-Haenszel test stratified by " + " and ".join(strata)
+    else:
+        test = "Fisher's exact test"
+
+    unit = parameters.get("analysis_unit", "sample")
+    # A pair uses only units observed for both genes, so n is then a maximum.
+    partly_observed = stats["jointly_observed"].lt(unit_count).any()
+    units = f"n {'up to' if partly_observed else '='} {unit_count} {unit}s"
+    if unit == "patient" and parameters["sample_count"] > unit_count:
+        units += f" ({parameters['sample_count']} samples)"
+    return f"{test}; {_unbroken(units)}\n* FDR < {alpha:.2g}; grey = not tested"
+
+
+def _add_interaction_title(ax, caption: str) -> None:
+    """Title the heatmap with ``caption`` below in small type, wrapped to fit."""
+    import textwrap
+
+    from . import style
+
+    font_size = 8
+    # The heatmap is not centred in the figure: use 85% of the width, at an
+    # average glyph width of 0.56 em.
+    usable_points = 0.85 * ax.figure.get_figwidth() * 72
+    characters = max(int(usable_points / (0.56 * font_size)), 1)
+    lines = [
+        line
+        for paragraph in caption.split("\n")
+        for line in textwrap.wrap(paragraph, characters)
+    ]
+    ax.annotate(
+        "\n".join(lines),
+        xy=(0.5, 1),
+        xycoords="axes fraction",
+        xytext=(0, 6),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=font_size,
+        color=style.TEXT_COLOR,
+        parse_math=False,
+    )
+    ax.set_title("Somatic interactions", pad=10 + 1.3 * font_size * len(lines))
+
+
+def _separate_tick_labels(ax) -> None:
+    """Turn gene labels upright (x) or level (y) if neighbours nearly touch.
+
+    seaborn checks this too, but before the title and the layout shrink the cells.
+    """
+    ax.figure.draw_without_rendering()
+    minimum_gap = 3 * ax.figure.dpi / 72
+    x_boxes = [label.get_window_extent() for label in ax.get_xticklabels()]
+    y_boxes = [label.get_window_extent() for label in ax.get_yticklabels()]
+    if any(b.x0 - a.x1 < minimum_gap for a, b in zip(x_boxes, x_boxes[1:])):
+        ax.tick_params(axis="x", rotation=90)
+    if any(a.y0 - b.y1 < minimum_gap for a, b in zip(y_boxes, y_boxes[1:])):
+        ax.tick_params(axis="y", rotation=0)
+
+
 def plot_somatic_interactions(
     table,
     top: int = 25,
@@ -1367,14 +1442,16 @@ def plot_somatic_interactions(
     ``*`` marks FDR < ``alpha``; grey cells were not tested (no jointly
     observed sample). Odds ratios themselves are in the returned statistics.
     ``burden_strata``, ``strata_col`` and ``analysis_unit`` select the test as in
-    :func:`somatic_interactions`.
+    :func:`somatic_interactions`. The caption under the title names the test, its
+    strata and the number of samples or patients.
 
     Returns
     -------
     tuple of (matplotlib.figure.Figure, pandas.DataFrame)
         The figure and the statistics from :func:`somatic_interactions`. The
         figure's :func:`~pymaftools.plot.summary.figure_summary` includes
-        ``n_tested``, ``n_significant`` and ``n_infinite_or_zero_odds_ratio``.
+        ``n_tested``, ``n_significant``, ``n_infinite_or_zero_odds_ratio``,
+        ``test_method`` and ``analysis_unit``.
     """
     import matplotlib.pyplot as plt
     import seaborn as sns
@@ -1446,7 +1523,8 @@ def plot_somatic_interactions(
             linecolor="white",
             cbar=False,
         )
-    ax.set_title("Somatic interactions  (* FDR < %.2g; grey = not tested)" % alpha)
+    unit_count = present.shape[1]
+    _add_interaction_title(ax, _interaction_caption(stats, unit_count, alpha))
     ax.tick_params(length=0)
     style.add_vertical_colorbar(
         ax,
@@ -1456,15 +1534,28 @@ def plot_somatic_interactions(
         label="signed -log10(FDR)\n(+ co-occurrence / - exclusivity)",
     )
     fig.tight_layout()
-    fig.pymaftools_summary = _interaction_figure_summary(stats, alpha)
+    _separate_tick_labels(ax)
+    fig.tight_layout()
+    fig.pymaftools_summary = _interaction_figure_summary(stats, alpha, unit_count)
     return fig, stats
 
 
-def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
+def _interaction_figure_summary(
+    stats: pd.DataFrame, alpha: float, unit_count: int
+) -> dict:
     """Domain facts for ``figure_summary`` of the interaction heatmap."""
+    parameters = get_provenance(stats)["parameters"]
+    test = {
+        "test_method": parameters.get("test_method", "fisher"),
+        "burden_strata_actual": parameters.get("burden_strata_actual"),
+        "strata_col": parameters.get("strata_col"),
+        "analysis_unit": parameters.get("analysis_unit", "sample"),
+        "n_units": unit_count,
+    }
     if stats.empty:
         return {
             "plot_type": "somatic_interactions",
+            **test,
             "n_pairs": 0,
             "warnings": ["no gene pairs to test: the heatmap is empty"],
         }
@@ -1474,6 +1565,7 @@ def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
     significant = tested[tested["is_significant"]]
     record = {
         "plot_type": "somatic_interactions",
+        **test,
         "color_scale": "sign(log odds ratio) * -log10(BH FDR)",
         "alpha": alpha,
         "n_pairs": int(len(stats)),
@@ -1497,6 +1589,11 @@ def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
         ],
     }
     warnings_list = []
+    if test["analysis_unit"] == "sample" and "patient_count" in parameters:
+        warnings_list.append(
+            "several samples of one patient are tested as independent; "
+            'analysis_unit="patient" merges them'
+        )
     if record["n_significant"] == 0:
         warnings_list.append(
             f"no gene pair reaches FDR < {alpha:g}; colours show weak evidence only"

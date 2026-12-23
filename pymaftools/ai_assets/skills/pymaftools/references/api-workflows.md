@@ -105,7 +105,8 @@ figure, stats = table.plot.somatic_interactions(top=25)
 
 The heatmap colours `sign(log OR) × −log10(FDR)` (evidence, not effect size),
 so pairs with OR 0/∞ from sparse counts stay pale unless significant; read
-`pm.figure_summary(fig)` for `n_significant` and warnings.
+`pm.figure_summary(fig)` for `n_significant`, `test_method`, `analysis_unit`
+and warnings. The caption under the title names the test, its strata and n.
 
 Each unordered gene pair is tested once and the BH-FDR correction covers only
 that unique pair family. With an attached `ObservationMask`, each pair's 2x2
