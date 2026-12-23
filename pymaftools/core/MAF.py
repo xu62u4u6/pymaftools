@@ -138,17 +138,24 @@ def _less_damaging_copies(events: pd.DataFrame, key: pd.DataFrame) -> pd.Index:
     return ranked[key.loc[ranked].duplicated(keep="first")]
 
 
+def _unify_chromosome_names(key: pd.DataFrame) -> pd.DataFrame:
+    """Return ``key`` with one spelling per chromosome (``chr1`` and ``1``)."""
+
+    def chromosome_name(label: object) -> object:
+        rank, name = _chromosome_sort_key(label)
+        return name if rank == 99 else rank
+
+    chromosomes = key["Chromosome"].astype(object)
+    names = {label: chromosome_name(label) for label in chromosomes.unique()}
+    return pd.DataFrame(key).assign(Chromosome=chromosomes.map(names))
+
+
 def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
     """Return the index of rows repeating a variant already represented.
 
     One row is retained per :data:`_VARIANT_KEY`; the choice depends only on
     row content, never on row order (see :meth:`MAF.calculate_tmb_audit`).
     """
-
-    def chromosome_name(label: object) -> object:
-        rank, name = _chromosome_sort_key(label)
-        return name if rank == 99 else rank
-
     missing_columns = [c for c in _VARIANT_KEY if c not in events.columns]
     if missing_columns:
         raise ValueError(
@@ -156,7 +163,7 @@ def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
             f"repeated variants for TMB. Required: {_VARIANT_KEY}. Add them, or pass "
             "deduplicate=False if every row is already a distinct variant."
         )
-    key = pd.DataFrame(events[_VARIANT_KEY])
+    key = events[_VARIANT_KEY]
     incomplete = key.isna()
     if incomplete.any().any():
         raise ValueError(
@@ -166,11 +173,29 @@ def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
             "cannot be recognised. Fill or drop those rows, or pass "
             "deduplicate=False if every row is already a distinct variant."
         )
-    chromosomes = key["Chromosome"].astype(object)
-    key["Chromosome"] = chromosomes.map(
-        {label: chromosome_name(label) for label in chromosomes.unique()}
-    )
-    return _less_damaging_copies(events, key)
+    return _less_damaging_copies(events, _unify_chromosome_names(key))
+
+
+def repeated_variants(events: pd.DataFrame) -> np.ndarray:
+    """Flag rows repeating a variant that another row of the sample represents.
+
+    A variant annotated to several genes or transcripts has several rows. To
+    count variants regardless of gene, count ``events[~repeated_variants(events)]``;
+    gene-level results use every row.
+
+    Identity and retained row are those of :meth:`MAF.calculate_tmb_audit`.
+    Samples come from ``sample_ID``, else ``Tumor_Sample_Barcode``. A row
+    without a complete identity cannot be recognised as a repeat and is not
+    flagged; no row is when an identity column is absent.
+    """
+    sample_col = "sample_ID" if "sample_ID" in events else "Tumor_Sample_Barcode"
+    columns = [sample_col, *_VARIANT_KEY[1:]]
+    if not set(columns).issubset(events.columns):
+        return np.zeros(len(events), dtype=bool)
+    numbered = pd.DataFrame(events).copy(deep=False)
+    numbered.index = pd.RangeIndex(len(numbered))
+    key = _unify_chromosome_names(numbered[columns].dropna())
+    return numbered.index.isin(_less_damaging_copies(numbered, key))
 
 
 def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
@@ -1612,24 +1637,6 @@ class MAF(pd.DataFrame):
         maf.index = _composite_index(maf, index_col)
         return maf
 
-    def _events_counted_once(self) -> pd.DataFrame:
-        """Rows behind the per-sample totals: one per variant and sample.
-
-        Repeats are the ones :meth:`calculate_tmb_audit` recognises. A row
-        without a complete variant identity cannot be recognised as a repeat
-        and is kept.
-        """
-        columns = [
-            column
-            for column in (*_VARIANT_KEY, "Variant_Classification")
-            if column in self.columns
-        ]
-        events = pd.DataFrame(self)[columns].reset_index(drop=True)
-        if not set(_VARIANT_KEY).issubset(columns):
-            return events
-        identified = events.dropna(subset=_VARIANT_KEY)
-        return events.drop(index=_repeated_variant_rows(identified))
-
     @property
     def mutations_count(self) -> pd.Series:
         """
@@ -1647,7 +1654,8 @@ class MAF(pd.DataFrame):
         pd.Series
             Series indexed by sample ID with mutation counts as values.
         """
-        return self._events_counted_once().groupby("sample_ID").size()
+        samples = pd.DataFrame(self)[["sample_ID"]]
+        return samples[~repeated_variants(self)].groupby("sample_ID").size()
 
     # Prefix for the per-functional-group mutation-count columns stored in sample_metadata.
     TMB_PREFIX = "tmb_"
@@ -1675,7 +1683,8 @@ class MAF(pd.DataFrame):
             (``Truncating``, ``Splice``, ``Missense``, ``In-frame``, ``Silent``,
             ``Other``), integer counts.
         """
-        events = self._events_counted_once()
+        events = pd.DataFrame(self)[["sample_ID", "Variant_Classification"]]
+        events = events[~repeated_variants(self)]
         groups = events["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
         return pd.crosstab(events["sample_ID"], groups).reindex(
             columns=FUNCTIONAL_ORDER, fill_value=0
@@ -1885,7 +1894,8 @@ class MAF(pd.DataFrame):
         """
         Build a base-change pivot table with transition/transversion stats.
 
-        Only SNPs are considered.  The returned PivotTable has base-change
+        Only SNPs are considered, and a variant annotated to several genes
+        counts once per sample.  The returned PivotTable has base-change
         categories as rows and samples as columns, with ``ti``, ``tv``, and
         ``ti/tv`` ratio stored in ``sample_metadata``.
 
@@ -1895,8 +1905,9 @@ class MAF(pd.DataFrame):
             Pivot table of base-change counts with ti/tv metadata.
         """
         maf = self.copy()
-        base_change = maf.loc[
-            maf.Variant_Type == "SNP",
+        snp = maf.loc[maf.Variant_Type == "SNP"]
+        base_change = snp.loc[
+            ~repeated_variants(snp),
             ["Reference_Allele", "Tumor_Seq_Allele2", "sample_ID"],
         ]
         base_change["Base_Change"] = (
@@ -2179,7 +2190,9 @@ class MAF(pd.DataFrame):
         Convert and write the MAF in SigProfilerMatrixGenerator format.
 
         Renames columns to match the SigProfilerMatrixGenerator standard and
-        filters to rows whose ``Variant_Type`` is SNP, INS, or DEL.
+        filters to rows whose ``Variant_Type`` is SNP, INS, or DEL. A variant
+        annotated to several genes is written once per sample, so mutation
+        matrices built from the file count it once.
 
         Parameters
         ----------
@@ -2198,6 +2211,7 @@ class MAF(pd.DataFrame):
         maf = self.copy().rename(columns=rename_dict)
 
         maf = maf[maf["Variant_Type"].isin(["SNP", "INS", "DEL"])]
+        maf = maf[~repeated_variants(maf)]
         maf.to_csv(output_path, sep="\t", index=False)
 
     def select_samples(self, sample_IDs: list[str]) -> MAF:
@@ -2221,7 +2235,8 @@ class MAF(pd.DataFrame):
 
         Computes sample count, mutated gene count, variant count, median
         variants per sample, missense fraction, and (when columns permit)
-        SNV fraction and Ti/Tv ratio directly on the current MAF rows.
+        SNV fraction and Ti/Tv ratio on the current MAF. A variant annotated to
+        several genes counts once per sample, as in :attr:`mutations_count`.
 
         Returns
         -------

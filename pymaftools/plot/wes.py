@@ -11,6 +11,7 @@ import pandas as pd
 from scipy.stats import fisher_exact
 from statsmodels.stats.multitest import multipletests
 
+from ..core.MAF import repeated_variants
 from ..core.maf_io import label_missing_classes
 from ..provenance import (
     Provenance,
@@ -59,9 +60,13 @@ def _require_columns(df: pd.DataFrame, cols: list[str]) -> None:
 
 
 def mutation_burden_by_class(maf: pd.DataFrame) -> pd.DataFrame:
-    """Return sample x variant-class mutation counts."""
+    """Return sample x variant-class mutation counts.
+
+    A variant annotated to several genes counts once, in its most damaging class.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     classes = label_missing_classes(maf["Variant_Classification"])
     return pd.crosstab(maf[sample_col], classes)
 
@@ -80,12 +85,16 @@ def top_mutated_genes(maf: pd.DataFrame, top: int = 20) -> pd.Series:
 
 
 def summarize_titv(maf: pd.DataFrame) -> pd.DataFrame:
-    """Return per-sample six-class substitution counts in pyrimidine context."""
+    """Return per-sample six-class substitution counts in pyrimidine context.
+
+    A variant annotated to several genes counts once.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(
         maf, [sample_col, "Variant_Type", "Reference_Allele", "Tumor_Seq_Allele2"]
     )
-    snp = maf.loc[maf["Variant_Type"].eq("SNP")].copy()
+    snp = maf.loc[maf["Variant_Type"].eq("SNP")]
+    snp = snp[~repeated_variants(snp)].copy()
 
     def normalize(row):
         return _canonical_substitution(
@@ -219,6 +228,10 @@ def detect_kataegis(
     than ``max_mean_distance`` are trimmed so distant unrelated variants are
     not absorbed into a dense core.
 
+    A variant annotated to several genes is one variant: its rows would
+    otherwise be 0 bp apart and could form a cluster by themselves. All its
+    genes are listed in the ``genes`` column.
+
     Parameters
     ----------
     maf : pandas.DataFrame
@@ -288,6 +301,7 @@ def detect_kataegis(
 
     data["Start_Position"] = pd.to_numeric(data["Start_Position"], errors="coerce")
     data = data.dropna(subset=[sample_col, "Chromosome", "Start_Position"])
+    data["_repeated"] = repeated_variants(data)
 
     has_alleles = {"Reference_Allele", "Tumor_Seq_Allele2"}.issubset(data.columns)
     if has_alleles and not data.empty:
@@ -309,9 +323,10 @@ def detect_kataegis(
             kind="mergesort",
         )
         cluster_idx = 0
-        for (sample_id, chrom), grp in data.groupby(
+        for (sample_id, chrom), annotations in data.groupby(
             ["_sample_str", "Chromosome"], sort=False
         ):
+            grp = annotations[~annotations["_repeated"]]
             positions = grp["Start_Position"].to_numpy(dtype=np.int64)
             intervals = _find_kataegis_intervals(
                 positions,
@@ -341,9 +356,14 @@ def detect_kataegis(
 
                 genes_str = ""
                 if has_gene:
+                    in_cluster = annotations["Start_Position"].between(
+                        pos_slice[0], pos_slice[-1]
+                    )
                     genes = [
                         str(g)
-                        for g in pd.unique(sub_grp["Hugo_Symbol"].dropna())
+                        for g in pd.unique(
+                            annotations.loc[in_cluster, "Hugo_Symbol"].dropna()
+                        )
                         if str(g).strip()
                     ]
                     genes_str = ",".join(genes)
@@ -421,7 +441,8 @@ def plot_rainfall(
     Designed to surface localized hypermutation (**kataegis**) clusters —
     sudden downward plumes of consecutive mutations with short inter-mutation
     distances (typically ``<= 1 kb``) and characteristic SBS-6 substitution
-    enrichment (e.g. APOBEC-driven ``C>T`` / ``C>G``).
+    enrichment (e.g. APOBEC-driven ``C>T`` / ``C>G``). A variant annotated to
+    several genes is drawn once.
 
     Parameters
     ----------
@@ -482,7 +503,8 @@ default "substitution"
         raise ValueError("No variants available for rainfall plot.")
 
     if color_by == "substitution":
-        data = data.loc[data["Variant_Type"].eq("SNP")].copy()
+        data = data.loc[data["Variant_Type"].eq("SNP")]
+        data = data[~repeated_variants(data)].copy()
         data["_rainfall_class"] = data.apply(
             lambda row: _canonical_substitution(
                 row["Reference_Allele"], row["Tumor_Seq_Allele2"]
@@ -498,6 +520,7 @@ default "substitution"
                 "check Variant_Type, Reference_Allele, and Tumor_Seq_Allele2."
             )
     else:
+        data = data[~repeated_variants(data)].copy()
         data["_rainfall_class"] = label_missing_classes(data["Variant_Classification"])
         color_map = ColorManager.ALL_MUTATION_CMAP
         legend_title = "Mutation"
@@ -781,7 +804,12 @@ def plot_vaf(
     by: str | None = None,
     figsize=(8, 5),
 ):
-    """Draw VAF distribution, optionally grouped by a MAF column."""
+    """Draw VAF distribution, optionally grouped by a MAF column.
+
+    A variant annotated to several genes counts once. With ``by``, it counts
+    once in each group it belongs to, so ``by="Hugo_Symbol"`` shows it for
+    every gene.
+    """
     import matplotlib.pyplot as plt
 
     from . import style
@@ -794,10 +822,12 @@ def plot_vaf(
     fig, ax = plt.subplots(figsize=figsize)
     if by and by in data.columns:
         for label, sub in data.groupby(by):
+            sub = sub[~repeated_variants(sub)]
             ax.hist(sub["VAF"], bins=30, alpha=0.5, label=str(label), density=True)
         ax.legend(title=by, frameon=False)
         ax.set_ylabel("Density")
     else:
+        data = data[~repeated_variants(data)]
         ax.hist(data["VAF"], bins=30, color=style.ACCENT, alpha=0.9)
         ax.set_ylabel("Variants")
     ax.set_title("Variant Allele Frequency")
@@ -1941,20 +1971,25 @@ def _functional_order(present) -> list[str]:
 
 
 def summary_stats(maf: pd.DataFrame) -> dict:
-    """Cohort-level summary numbers for the overview header (no plotting)."""
+    """Cohort-level summary numbers for the overview header (no plotting).
+
+    A variant annotated to several genes counts once, except in
+    ``genes_mutated``, which counts every gene.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Hugo_Symbol", "Variant_Classification"])
-    per_sample = maf.groupby(sample_col).size()
-    func = _functional_series(maf)
+    variants = maf[~repeated_variants(maf)]
+    per_sample = variants.groupby(sample_col).size()
+    func = _functional_series(variants)
     stats = {
         "samples": int(maf[sample_col].nunique()),
         "genes_mutated": int(maf["Hugo_Symbol"].nunique()),
-        "variants": int(len(maf)),
+        "variants": int(len(variants)),
         "median_per_sample": float(per_sample.median()) if len(per_sample) else 0.0,
         "missense_fraction": float((func == "Missense").mean()) if len(func) else 0.0,
     }
     if "Variant_Type" in maf.columns:
-        stats["snv_fraction"] = float(maf["Variant_Type"].eq("SNP").mean())
+        stats["snv_fraction"] = float(variants["Variant_Type"].eq("SNP").mean())
     try:
         titv = summarize_titv(maf).sum()
         ti = titv.get("C>T", 0) + titv.get("T>C", 0)
@@ -1969,12 +2004,14 @@ def plot_sample_burden(
     maf: pd.DataFrame, ax=None, figsize=(12, 4), show_sample_labels: bool | None = None
 ):
     """Per-sample mutation burden, stacked by functional consequence and sorted
-    by total burden, with a median line."""
+    by total burden, with a median line. A variant annotated to several genes
+    counts once."""
     from .ColorManager import ColorManager
     from . import style
 
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     func = _functional_series(maf)
     burden = pd.crosstab(maf[sample_col], func)
     order = _functional_order(burden.columns)
@@ -2021,11 +2058,13 @@ def plot_sample_burden(
 
 def plot_mutation_composition(maf: pd.DataFrame, ax=None, figsize=(8, 4)):
     """Nested composition: one bar per ``Variant_Type`` (SNP/DEL/INS), stacked by
-    functional consequence — variant level + consequence level in one panel."""
+    functional consequence — variant level + consequence level in one panel. A
+    variant annotated to several genes counts once."""
     from .ColorManager import ColorManager
     from . import style
 
     _require_columns(maf, ["Variant_Type", "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     func = _functional_series(maf)
     comp = pd.crosstab(maf["Variant_Type"], func)
     order = _functional_order(comp.columns)

@@ -79,7 +79,9 @@ Inspecting the structure
 ``mutations_count`` and the per-group ``tmb_*`` columns count each variant of a
 sample once. A variant annotated to two overlapping genes marks both genes as
 mutated in the table, adds one to the sample total, and is counted in the group
-of its most damaging annotation.
+of its most damaging annotation. ``MAF.summary_stats()``, the overview, burden,
+substitution, VAF and rainfall plots and ``MAF.detect_kataegis()`` count variants
+the same way; gene-level results such as top genes keep every gene.
 
 Persistence
 -----------
