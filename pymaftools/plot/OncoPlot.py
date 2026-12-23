@@ -23,7 +23,7 @@ from .Track import (
 )
 
 # Type checking imports to avoid circular dependencies
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from ..core.PivotTable import PivotTable
@@ -793,7 +793,8 @@ class OncoPlot(BasePlot):
         *,
         main_width: float | None = None,
         main_height: float | None = None,
-        legend_width: float = 3,
+        legend_width: float | None = None,
+        legend_ncols: int | Literal["auto"] = 1,
         legend_pad: float = 1,
         colorbar_width: float = 0.55,
         wspace: float | None = None,
@@ -823,8 +824,15 @@ class OncoPlot(BasePlot):
         main_width, main_height : float, optional
             Relative size of the main matrix column / row. Default to
             ``width_ratios[0]`` / ``height_ratios[-1]`` from ``set_config``.
-        legend_width : float, default 3
-            Relative width of the legend column.
+        legend_width : float, optional
+            Relative width of the legend area. By default it is 3 for one legend
+            column, and as wide as the text needs for several columns: the
+            figure then gets wider, so that the matrix keeps its size. The
+            figure is never widened if you set this or pass your own ``fig``.
+        legend_ncols : int or "auto", default 1
+            Number of legend columns. ``"auto"`` opens a new column whenever the
+            current one is full; use it when many annotation tracks or
+            categories make the legend taller than the matrix.
         legend_pad : float, default 1
             Relative width of an explicit empty spacer column inserted between the
             right-side tracks and the legend. Use 0 to remove the spacer.
@@ -858,9 +866,13 @@ class OncoPlot(BasePlot):
 
         main_w = self.width_ratios[0] if main_width is None else main_width
         main_h = self.height_ratios[-1] if main_height is None else main_height
-        if fig is None:
+        owns_figure = fig is None
+        if owns_figure:
             fig = plt.figure(figsize=self.figsize)
         self.fig = fig
+        may_widen_figure = owns_figure and legend_width is None
+        if legend_width is None:
+            legend_width = self._LEGEND_COLUMN_WIDTH
         wspace = self.wspace if wspace is None else wspace
         hspace = self.hspace if hspace is None else hspace
 
@@ -981,8 +993,52 @@ class OncoPlot(BasePlot):
                 lm.add_numeric_legend(
                     "value", main_track.cmap, main_track._vmin, main_track._vmax
                 )
-            self.plot_all_legends(colorbar_width=colorbar_width)
+            column_width = self._LEGEND_COLUMN_WIDTH
+            self.plot_all_legends(
+                legend_ncols=legend_ncols,
+                column_width=column_width / max(column_width, legend_width),
+                colorbar_width=colorbar_width,
+            )
+            self._make_room_for_legend_columns(may_widen_figure)
         return self
+
+    # Relative width of one legend column; longer texts widen a column.
+    _LEGEND_COLUMN_WIDTH = 3
+
+    def _make_room_for_legend_columns(self, may_widen_figure: bool) -> None:
+        """Widen the legend area, and the figure with it, to the drawn columns.
+
+        Everything left of the legend keeps its size in inches. If the figure
+        must stay as it is, warn when a column runs past its right edge.
+        """
+        fig = self.fig
+        needed_width = self.legend_manager.drawn_width  # in the axis' x units
+        legend_width = self.ax_legend.get_xlim()[1]
+        ratios = self.gs.get_width_ratios()
+        needed_ratio = ratios[-1] * needed_width / legend_width
+        if needed_ratio <= ratios[-1]:
+            return
+        if not may_widen_figure:
+            legend_end_px, _ = self.ax_legend.transData.transform((needed_width, 0))
+            if legend_end_px > fig.bbox.x1 + 1:
+                warnings.warn(
+                    "The legend columns run past the right edge of the figure. "
+                    "Leave out legend_width= and fig= so that render() widens the "
+                    "figure, or use a wider figure or fewer legend columns.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            return
+        margins, figure_width = fig.subplotpars, fig.get_figwidth()
+        left = margins.left * figure_width
+        right = (1 - margins.right) * figure_width
+        grid = figure_width - left - right
+        grid *= 1 + (needed_ratio - ratios[-1]) / sum(ratios)
+        new_width = left + grid + right
+        self.gs.set_width_ratios([*ratios[:-1], needed_ratio])
+        fig.set_figwidth(new_width)
+        fig.subplots_adjust(left=left / new_width, right=1 - right / new_width)
+        self.ax_legend.set_xlim(0, needed_width)
 
     _SUMMARY_TOP_FEATURES = 20
 

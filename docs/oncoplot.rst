@@ -112,6 +112,15 @@ track with a colorbar, categorical columns a discrete colour strip.
        .add_feature_annotation(["log2OR"], side="right",
                                cmap_dict={"log2OR": "coolwarm"}, annotate=True)
 
+**Many legends.** Every categorical strip adds a legend. When they no longer fit
+beside the matrix, ``render()`` warns; let it open more columns::
+
+    .render(legend_ncols="auto")    # or a number, e.g. legend_ncols=2
+
+The figure gets wider by the space the extra columns need, so the matrix keeps
+its size. To keep the figure width instead, set ``legend_width`` (the default is
+3); the matrix then gives up the room.
+
 Compare bars side by side
 -------------------------
 
