@@ -145,3 +145,64 @@ def test_frequency_bars_are_listed_in_the_summary():
     op = table.plot.oncoplot().main().add_freq(style="bar").render()
     record = op.summary()["tracks"][-1]
     assert (record["type"], record["column"]) == ("BarTrack", "freq")
+
+
+# --- group_samples(show_n=True) --------------------------------------------- #
+
+
+def _group_titles(op):
+    """Bold section titles, left to right."""
+    titles = [
+        text
+        for ax in op.fig.axes
+        for text in ax.texts
+        if text.get_fontweight() == "bold" and ax is not op.ax_legend
+    ]
+    return sorted(titles, key=lambda text: text.get_window_extent().x0)
+
+
+def _grouped(table, figsize=(14, 6), **group_options):
+    return (
+        table.plot.oncoplot(figsize=figsize)
+        .main()
+        .add_bar("mutations_count")
+        .group_samples("cohort", **group_options)
+        .render()
+    )
+
+
+def test_group_titles_are_the_plain_group_names_by_default():
+    op = _grouped(_cohort({"LUAD": 20, "LUSC": 30}))
+    assert [title.get_text() for title in _group_titles(op)] == ["LUAD", "LUSC"]
+
+
+def test_show_n_counts_the_samples_drawn_not_the_whole_cohort():
+    table = _cohort({"LUAD": 40, "LUSC": 50})
+    drawn = table.subset(samples=[*table.columns[:25], *table.columns[-31:]])
+    titles = [t.get_text() for t in _group_titles(_grouped(drawn, show_n=True))]
+    assert titles == ["LUAD (n=25)", "LUSC (n=31)"]
+    assert sum(drawn.sample_metadata["cohort"] == "LUAD") == 25
+
+
+def test_show_n_leaves_group_lookups_and_summary_on_the_raw_name():
+    """Per-section strips find ``LUAD_freq`` by group name, not by title."""
+    op = _grouped(_cohort({"LUAD": 20, "LUSC": 30}), show_n=True, freq=True)
+    strips = [t.get_text() for ax in op.fig.axes for t in ax.get_xticklabels()]
+    assert {"LUAD_freq", "LUSC_freq"} <= set(strips)
+    assert op.summary()["sample_groups"] == ["LUAD", "LUSC"]
+
+
+@pytest.mark.parametrize("first_group_size", [4, 8, 15, 25])
+def test_counted_titles_stay_clear_of_each_other_and_of_the_bar_label(
+    first_group_size,
+):
+    table = _cohort({"LUAD": first_group_size, "LUSC": 50 - first_group_size})
+    op = _grouped(table, figsize=(12, 6), show_n=True)
+    op.fig.canvas.draw()
+    first, second = _group_titles(op)
+    assert "(n=" in first.get_text() and "(n=" in second.get_text()
+    bar_label = _axes_with_title(op, "mutations_count").title
+    boxes = [text.get_window_extent() for text in (first, second, bar_label)]
+    assert not boxes[0].overlaps(boxes[1])
+    assert not boxes[0].overlaps(boxes[2])
+    assert not boxes[1].overlaps(boxes[2])

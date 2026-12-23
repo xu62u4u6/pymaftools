@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
 from matplotlib.gridspec import GridSpec
 from matplotlib.textpath import TextPath
+from matplotlib.transforms import offset_copy
 from .BasePlot import BasePlot
 from .style import ACCENT
 from .Track import (
@@ -695,6 +696,7 @@ class OncoPlot(BasePlot):
         show_titles: bool = True,
         title_fontsize: int = 11,
         title_align: str = "start",
+        show_n: bool = False,
         freq: bool = False,
         freq_suffix: str = "_freq",
         freq_size: float = 1.0,
@@ -719,6 +721,10 @@ class OncoPlot(BasePlot):
 
         Parameters
         ----------
+        show_n : bool, default False
+            Add the number of samples drawn in each section to its title, e.g.
+            ``LUAD (n=424)``. If a section is too narrow for that, every title
+            puts the count on a second line.
         freq : bool, default False
             Draw a per-section frequency strip right of each sample section.
         freq_suffix : str, default "_freq"
@@ -734,6 +740,7 @@ class OncoPlot(BasePlot):
             "show_titles": show_titles,
             "title_fontsize": title_fontsize,
             "title_align": title_align,
+            "show_n": show_n,
             "freq": freq,
             "freq_suffix": freq_suffix,
             "freq_size": freq_size,
@@ -1257,6 +1264,30 @@ class OncoPlot(BasePlot):
         req_pt = max_lines * fs * 1.3 + 8.0
         return cls._pts_to_width_ratio(req_pt, fig, other_width_sum, min_ratio=0.8)
 
+    @classmethod
+    def _titles_with_n(
+        cls, sections: list[tuple], axes: list, top: list[Track], fontsize: float
+    ) -> tuple[list[str], float]:
+        """Group titles with sample counts, and how far to lift them (points).
+
+        ``LUAD (n=424)`` when it fits every section. Otherwise all counts go on
+        a second line, lifted above the label of a bar track right below, which
+        is centred over the first section at the height of the titles."""
+        counts = [(str(label), f"(n={len(pos)})") for label, pos in sections]
+        room = [ax.get_position().width * ax.figure.get_figwidth() * 72 for ax in axes]
+        lift = 0.0
+        if top and isinstance(top[0], BarTrack) and top[0].label:
+            label_size = top[0].ylabel_size
+            room[0] = (room[0] - cls._text_width_pt(top[0].label, label_size)) / 2
+            lift = 1.5 * label_size
+        one_line = [f"{label} {count}" for label, count in counts]
+        if all(
+            cls._text_width_pt(title, fontsize, fontweight="bold") <= available
+            for title, available in zip(one_line, room)
+        ):
+            return one_line, 0.0
+        return [f"{label}\n{count}" for label, count in counts], lift
+
     def _render_simple(
         self,
         fig,
@@ -1633,13 +1664,19 @@ class OncoPlot(BasePlot):
                 "center": (0.5, "center"),
                 "end": (1.0, "right"),
             }[scfg["title_align"]]
-            for si, (slbl, _spos) in enumerate(ssecs):
-                ax = fig.add_subplot(self.gs[stitle_row, samp_cols[si]])
+            title_axes = [fig.add_subplot(self.gs[stitle_row, c]) for c in samp_cols]
+            titles, lift = [str(slbl) for slbl, _spos in ssecs], 0.0
+            if scfg["show_n"]:
+                titles, lift = self._titles_with_n(
+                    ssecs, title_axes, top, scfg["title_fontsize"]
+                )
+            for ax, title in zip(title_axes, titles):
                 ax.axis("off")
                 ax.text(
                     x,
                     0.0,
-                    str(slbl),
+                    title,
+                    transform=offset_copy(ax.transData, fig, y=lift, units="points"),
                     ha=ha,
                     va="bottom",
                     fontsize=scfg["title_fontsize"],
