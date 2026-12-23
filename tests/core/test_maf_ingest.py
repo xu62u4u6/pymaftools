@@ -172,6 +172,96 @@ def test_duplicate_events_raise_or_are_dropped(tmp_path):
     ).values.sum()
 
 
+def _conflicting_duplicates() -> pd.DataFrame:
+    """Three variants of one gene, each listed twice with different annotations."""
+    base = {
+        "Hugo_Symbol": "GENE1",
+        "Chromosome": "1",
+        "End_Position": "",
+        "Reference_Allele": "C",
+        "Tumor_Seq_Allele1": "C",
+        "Tumor_Seq_Allele2": "T",
+        "Tumor_Sample_Barcode": "S1",
+    }
+    rows = [
+        # Different class: the most damaging one is kept.
+        ("100", "Splice_Region", "T1"),
+        ("100", "Missense_Mutation", "T2"),
+        # Missing class: any annotated class is kept, even outside the ranking.
+        ("200", "", "T1"),
+        ("200", "Unknown", "T2"),
+        ("200", "regulatory_region", "T3"),
+        # Same class: the remaining columns decide.
+        ("300", "Silent", "T2"),
+        ("300", "Silent", "T1"),
+    ]
+    return pd.DataFrame(
+        [
+            {
+                **base,
+                "Start_Position": position,
+                "Variant_Classification": label,
+                "Transcript_ID": transcript,
+            }
+            for position, label, transcript in rows
+        ]
+    )
+
+
+def test_deduplicate_keeps_the_most_damaging_row_in_any_order(tmp_path):
+    frame = _conflicting_duplicates()
+    kept = {}
+    for name, rows in {"file": frame, "reversed": frame.iloc[::-1]}.items():
+        maf = MAF.read_maf(_write(rows, tmp_path / f"{name}.maf"), deduplicate=True)
+        kept[name] = list(
+            zip(
+                maf["Start_Position"],
+                maf["Variant_Classification"],
+                maf["Transcript_ID"],
+            )
+        )
+        report = maf.ingest_report
+        assert report.dropped_duplicate_rows == 4
+        assert report.dropped_conflicting_class_rows == 3
+        assert report.to_dict()["dropped_conflicting_class_rows"] == 3
+        assert (
+            "dropped 4 duplicate event row(s) (same sample, gene, position and "
+            "alleles); 3 had a different Variant_Classification from the row kept, "
+            "which is the most damaging one" in report.notes
+        )
+    assert kept["file"] == [
+        (100, "Missense_Mutation", "T2"),
+        (200, "regulatory_region", "T3"),
+        (300, "Silent", "T1"),
+    ]
+    # Same rows, still in the order of their own file.
+    assert kept["reversed"] == kept["file"][::-1]
+
+
+def test_deduplicate_leaves_non_conflicting_files_unchanged(tmp_path):
+    frame = _cbio_frame()
+    path = _write(pd.concat([frame, frame.head(5)]), tmp_path / "dup.maf")
+
+    maf = MAF.read_maf(path, deduplicate=True)
+
+    pd.testing.assert_frame_equal(pd.DataFrame(maf), pd.DataFrame(MAF.read_maf(CBIO)))
+    assert maf.ingest_report.dropped_conflicting_class_rows == 0
+    assert maf.ingest_report.notes[0] == (
+        "dropped 5 duplicate event row(s) (same sample, gene, position and alleles)"
+    )
+
+
+def test_deduplicate_keeps_one_row_for_each_gene(tmp_path):
+    frame = _conflicting_duplicates().head(2)
+    frame["Hugo_Symbol"] = ["GENE1", "GENE2"]
+    path = _write(frame, tmp_path / "two_genes.maf")
+
+    maf = MAF.read_maf(path, deduplicate=True)
+
+    assert maf["Hugo_Symbol"].tolist() == ["GENE1", "GENE2"]
+    assert maf.ingest_report.dropped_duplicate_rows == 0
+
+
 def test_mixed_builds_and_chromosome_naming_raise(tmp_path):
     frame = _cbio_frame()
     frame.loc[frame.index[:5], "NCBI_Build"] = "GRCh38"

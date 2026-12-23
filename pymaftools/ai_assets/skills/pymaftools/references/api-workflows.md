@@ -42,7 +42,10 @@ fig = cohort_a.plot.forest(diff, top=20)
 
 `maf.plot` also provides `overview()` (summary header plus sample, variant,
 nucleotide and gene panels) and `lollipop(gene)`, which accepts GDC
-`HGVSp_Short`, cBioPortal bare positions and VEP `?-12/393` ranges.
+`HGVSp_Short`, cBioPortal bare positions and VEP `?-12/393` ranges. A lollipop
+draws one transcript: for a gene annotated on several it takes the only
+`CANONICAL == "YES"` one (warning with the mutations left out) or raises with
+the list; choose with `lollipop(gene, transcript="ENST...")`.
 
 For exploratory matrix-level statistics and plots on a `PivotTable`:
 
@@ -105,7 +108,8 @@ figure, stats = table.plot.somatic_interactions(top=25)
 
 The heatmap colours `sign(log OR) × −log10(FDR)` (evidence, not effect size),
 so pairs with OR 0/∞ from sparse counts stay pale unless significant; read
-`pm.figure_summary(fig)` for `n_significant` and warnings.
+`pm.figure_summary(fig)` for `n_significant`, `test_method`, `analysis_unit`
+and warnings. The caption under the title names the test, its strata and n.
 
 Each unordered gene pair is tested once and the BH-FDR correction covers only
 that unique pair family. With an attached `ObservationMask`, each pair's 2x2
@@ -123,6 +127,16 @@ To compare genes among samples with similar mutation burden, stratify the test
 
 ```python
 stats = table.somatic_interactions(top=25, burden_strata=4, strata_col="subtype")
+```
+
+Every sample counts as independent by default; the function warns when several
+samples belong to one patient. Merge them before testing with
+`analysis_unit="patient"`, which takes the IDs from the attached
+`SampleManifest` or from `sample_metadata["patient_id"]`:
+
+```python
+table.sample_metadata["patient_id"] = patient_ids  # one ID per sample
+stats = table.somatic_interactions(top=25, analysis_unit="patient")
 ```
 
 ## Per-class counts, panels and kataegis

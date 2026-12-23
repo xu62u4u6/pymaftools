@@ -150,24 +150,25 @@ def _top_genes(table, top: int) -> list[dict[str, Any]]:
 
 
 def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
-    from .core.MAF import MAF
+    from .core.MAF import MAF, repeated_variants
     from .core.maf_io import label_missing_classes
     from .provenance import session_info
 
     full = MAF.read_maf(args.maf, validate=args.validate)
     report = full.ingest_report
-    classes = label_missing_classes(full["Variant_Classification"]).value_counts()
+    variants = full[~repeated_variants(full)]
+    classes = label_missing_classes(variants["Variant_Classification"]).value_counts()
     nonsynonymous = full.filter_maf(MAF.nonsynonymous_types)
     table = _gene_table(nonsynonymous, args)
     return {
         "command": "inspect",
         "ingest_report": report.to_dict() if report is not None else None,
-        "n_events": int(len(full)),
+        "n_events": int(len(variants)),
         "n_samples_with_events": int(full["sample_ID"].nunique()),
         "n_samples": int(table.shape[1]),
         "sample_universe_source": "samples_file" if args.samples else "maf_events",
         "n_genes": int(full["Hugo_Symbol"].nunique()),
-        "n_nonsynonymous_events": int(len(nonsynonymous)),
+        "n_nonsynonymous_events": int((~repeated_variants(nonsynonymous)).sum()),
         "variant_classification_counts": {
             str(name): int(count) for name, count in classes.items()
         },

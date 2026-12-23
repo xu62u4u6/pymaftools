@@ -76,6 +76,13 @@ Inspecting the structure
    table.sample_metadata.head()      # per-sample annotations (TMB, subtype, ...)
    table.sample_metadata["mutations_count"]   # added by to_gene_table
 
+``mutations_count`` and the per-group ``tmb_*`` columns count each variant of a
+sample once. A variant annotated to two overlapping genes marks both genes as
+mutated in the table, adds one to the sample total, and is counted in the group
+of its most damaging annotation. ``MAF.summary_stats()``, the overview, burden,
+substitution, VAF and rainfall plots and ``MAF.detect_kataegis()`` count variants
+the same way; gene-level results such as top genes keep every gene.
+
 Persistence
 -----------
 
@@ -224,6 +231,34 @@ sample is reported with ``tested=False``, missing ``odds_ratio`` / ``p_value``,
 and ``interaction="Not tested"``; it is excluded from the BH family, whose size
 is recorded in ``tested_family_size``, and left blank in the heatmap.
 
+Several samples from one patient
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every sample counts as independent by default. If a patient contributes several
+samples, their shared mutations are counted repeatedly and p-values are usually
+too small. ``somatic_interactions`` warns about this and leaves the numbers
+unchanged. To test patients instead, merge the samples of each patient first:
+
+.. code-block:: python
+
+   table.sample_metadata["patient_id"] = patient_ids  # one ID per sample
+   stats = table.somatic_interactions(top=25, analysis_unit="patient")
+
+* A gene is mutated in a patient if any of the patient's samples carries it, and
+  observed if any of them was observed for it. Genes are ranked for ``top`` by
+  patient counts, and all count columns are numbers of patients.
+* Patient IDs come from the attached ``SampleManifest``, otherwise from
+  ``sample_metadata["patient_id"]``. TCGA barcodes are recognised for the
+  warning, but never used to merge samples.
+* With ``burden_strata``, a patient's burden is the highest ``mutations_count``
+  of its samples, because a sum would count shared variants repeatedly. Without
+  that column, it is the number of mutated features after merging.
+* With ``strata_col``, all samples of a patient must have the same value.
+
+The provenance record of the result holds ``analysis_unit``,
+``patient_id_source``, ``sample_count`` and ``patient_count`` when patients are
+the unit or have several samples.
+
 See :doc:`burden_confounding` to stratify these tests by mutation burden or a
 sample annotation.
 
@@ -334,6 +369,12 @@ comparisons live directly on :class:`~pymaftools.core.MAF.MAF`:
        maf_lusc, cohort1_name="LUAD", cohort2_name="LUSC"
    )
    fig = maf_luad.plot.forest(comparison, top=20)
+
+In ``comparison``, ``odds_ratio`` is the odds of a sample being mutated in the
+calling cohort (here LUAD) divided by the odds in ``other`` (LUSC): above 1 the
+gene is mutated more often in LUAD, below 1 in LUSC. The forest plot names each
+side of the 1.0 line. ``PivotTable.mutation_enrichment_test()`` uses the same
+direction: an ``odds_ratio`` above 1 favours ``group1`` over ``group2``.
 
 Multi-omics integration
 ------------------------

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import warnings
 from itertools import combinations
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 from scipy.stats import fisher_exact
 from statsmodels.stats.multitest import multipletests
 
+from ..core.MAF import repeated_variants
 from ..core.maf_io import label_missing_classes
 from ..provenance import (
     Provenance,
     attach_provenance,
+    get_provenance,
     provenance_for_table,
     sample_universe,
     table_inputs,
@@ -56,9 +60,13 @@ def _require_columns(df: pd.DataFrame, cols: list[str]) -> None:
 
 
 def mutation_burden_by_class(maf: pd.DataFrame) -> pd.DataFrame:
-    """Return sample x variant-class mutation counts."""
+    """Return sample x variant-class mutation counts.
+
+    A variant annotated to several genes counts once, in its most damaging class.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     classes = label_missing_classes(maf["Variant_Classification"])
     return pd.crosstab(maf[sample_col], classes)
 
@@ -77,12 +85,16 @@ def top_mutated_genes(maf: pd.DataFrame, top: int = 20) -> pd.Series:
 
 
 def summarize_titv(maf: pd.DataFrame) -> pd.DataFrame:
-    """Return per-sample six-class substitution counts in pyrimidine context."""
+    """Return per-sample six-class substitution counts in pyrimidine context.
+
+    A variant annotated to several genes counts once.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(
         maf, [sample_col, "Variant_Type", "Reference_Allele", "Tumor_Seq_Allele2"]
     )
-    snp = maf.loc[maf["Variant_Type"].eq("SNP")].copy()
+    snp = maf.loc[maf["Variant_Type"].eq("SNP")]
+    snp = snp[~repeated_variants(snp)].copy()
 
     def normalize(row):
         return _canonical_substitution(
@@ -216,6 +228,10 @@ def detect_kataegis(
     than ``max_mean_distance`` are trimmed so distant unrelated variants are
     not absorbed into a dense core.
 
+    A variant annotated to several genes is one variant: its rows would
+    otherwise be 0 bp apart and could form a cluster by themselves. All its
+    genes are listed in the ``genes`` column.
+
     Parameters
     ----------
     maf : pandas.DataFrame
@@ -285,6 +301,7 @@ def detect_kataegis(
 
     data["Start_Position"] = pd.to_numeric(data["Start_Position"], errors="coerce")
     data = data.dropna(subset=[sample_col, "Chromosome", "Start_Position"])
+    data["_repeated"] = repeated_variants(data)
 
     has_alleles = {"Reference_Allele", "Tumor_Seq_Allele2"}.issubset(data.columns)
     if has_alleles and not data.empty:
@@ -306,9 +323,10 @@ def detect_kataegis(
             kind="mergesort",
         )
         cluster_idx = 0
-        for (sample_id, chrom), grp in data.groupby(
+        for (sample_id, chrom), annotations in data.groupby(
             ["_sample_str", "Chromosome"], sort=False
         ):
+            grp = annotations[~annotations["_repeated"]]
             positions = grp["Start_Position"].to_numpy(dtype=np.int64)
             intervals = _find_kataegis_intervals(
                 positions,
@@ -338,9 +356,14 @@ def detect_kataegis(
 
                 genes_str = ""
                 if has_gene:
+                    in_cluster = annotations["Start_Position"].between(
+                        pos_slice[0], pos_slice[-1]
+                    )
                     genes = [
                         str(g)
-                        for g in pd.unique(sub_grp["Hugo_Symbol"].dropna())
+                        for g in pd.unique(
+                            annotations.loc[in_cluster, "Hugo_Symbol"].dropna()
+                        )
                         if str(g).strip()
                     ]
                     genes_str = ",".join(genes)
@@ -378,6 +401,28 @@ def detect_kataegis(
     return attach_provenance(result, provenance)
 
 
+def _stagger_xticklabels(fig, ax) -> None:
+    """Move x tick labels that would touch their left neighbour to a lower row.
+
+    Label sizes are only known once rendered, so the figure layout must be final
+    in width before calling this.
+    """
+    fig.draw_without_rendering()
+    min_gap = 2.0 * fig.dpi / 72.0  # 2 pt
+    row_right_edges: list[float] = []
+    for tick, label in zip(ax.xaxis.get_major_ticks(), ax.get_xticklabels()):
+        box = label.get_window_extent()
+        row = 0
+        while row < len(row_right_edges) and box.x0 < row_right_edges[row] + min_gap:
+            row += 1
+        if row == len(row_right_edges):
+            row_right_edges.append(box.x1)
+        else:
+            row_right_edges[row] = box.x1
+        if row:
+            tick.set_pad(tick.get_pad() + row * 1.2 * label.get_fontsize())
+
+
 def plot_rainfall(
     maf: pd.DataFrame,
     sample: str | None = None,
@@ -396,7 +441,8 @@ def plot_rainfall(
     Designed to surface localized hypermutation (**kataegis**) clusters —
     sudden downward plumes of consecutive mutations with short inter-mutation
     distances (typically ``<= 1 kb``) and characteristic SBS-6 substitution
-    enrichment (e.g. APOBEC-driven ``C>T`` / ``C>G``).
+    enrichment (e.g. APOBEC-driven ``C>T`` / ``C>G``). A variant annotated to
+    several genes is drawn once.
 
     Parameters
     ----------
@@ -457,7 +503,8 @@ default "substitution"
         raise ValueError("No variants available for rainfall plot.")
 
     if color_by == "substitution":
-        data = data.loc[data["Variant_Type"].eq("SNP")].copy()
+        data = data.loc[data["Variant_Type"].eq("SNP")]
+        data = data[~repeated_variants(data)].copy()
         data["_rainfall_class"] = data.apply(
             lambda row: _canonical_substitution(
                 row["Reference_Allele"], row["Tumor_Seq_Allele2"]
@@ -473,6 +520,7 @@ default "substitution"
                 "check Variant_Type, Reference_Allele, and Tumor_Seq_Allele2."
             )
     else:
+        data = data[~repeated_variants(data)].copy()
         data["_rainfall_class"] = label_missing_classes(data["Variant_Classification"])
         color_map = ColorManager.ALL_MUTATION_CMAP
         legend_title = "Mutation"
@@ -685,6 +733,9 @@ default "substitution"
     style.style_axes(ax)
     style.draw_legend_cards(legend_ax, {legend_title: present})
     fig.tight_layout()
+    if len(chrom_spans) > 1:
+        _stagger_xticklabels(fig, ax)
+        fig.tight_layout()  # make room for the lower label rows
     fig.kataegis_clusters = clusters
     fig.pymaftools_summary = {
         "plot_type": "rainfall",
@@ -753,7 +804,12 @@ def plot_vaf(
     by: str | None = None,
     figsize=(8, 5),
 ):
-    """Draw VAF distribution, optionally grouped by a MAF column."""
+    """Draw VAF distribution, optionally grouped by a MAF column.
+
+    A variant annotated to several genes counts once. With ``by``, it counts
+    once in each group it belongs to, so ``by="Hugo_Symbol"`` shows it for
+    every gene.
+    """
     import matplotlib.pyplot as plt
 
     from . import style
@@ -766,10 +822,12 @@ def plot_vaf(
     fig, ax = plt.subplots(figsize=figsize)
     if by and by in data.columns:
         for label, sub in data.groupby(by):
+            sub = sub[~repeated_variants(sub)]
             ax.hist(sub["VAF"], bins=30, alpha=0.5, label=str(label), density=True)
         ax.legend(title=by, frameon=False)
         ax.set_ylabel("Density")
     else:
+        data = data[~repeated_variants(data)]
         ax.hist(data["VAF"], bins=30, color=style.ACCENT, alpha=0.9)
         ax.set_ylabel("Variants")
     ax.set_title("Variant Allele Frequency")
@@ -794,6 +852,75 @@ def _interaction_observation_frame(binary) -> pd.DataFrame:
     return observation_mask.to_frame().astype(bool)
 
 
+def _patient_ids(table) -> tuple[pd.Series | None, str | None]:
+    """Return ``(patient ID per sample, ID source)``, or ``(None, None)``.
+
+    The attached :class:`~pymaftools.core.SampleManifest` is the declared source;
+    ``sample_metadata["patient_id"]`` is used without one. Blank IDs are missing.
+    """
+    if table.sample_manifest is not None:
+        declared = table.sample_manifest.to_frame()["patient_id"]
+        source = "sample_manifest"
+    elif "patient_id" in table.sample_metadata.columns:
+        declared = table.sample_metadata["patient_id"]
+        source = "sample_metadata.patient_id"
+    else:
+        return None, None
+    declared = declared.reindex(table.columns)
+    # Plain text also stops categorical IDs from adding patients without samples.
+    text = declared.astype(str)
+    return text.where(declared.notna() & text.str.strip().ne("")), source
+
+
+def _patient_ids_from_barcodes(samples: pd.Index) -> pd.Series | None:
+    """Guess patients when every sample is a TCGA barcode (for a warning only)."""
+    names = samples.to_series().astype(str)
+    if not names.str.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(-.+)?").all():
+        return None
+    return names.str[:12]
+
+
+def _required_patient_ids(table) -> tuple[pd.Series, str]:
+    """Return :func:`_patient_ids`, raising when a sample has no patient."""
+    patient_ids, source = _patient_ids(table)
+    if patient_ids is None:
+        raise ValueError(
+            'analysis_unit="patient" needs patient IDs, but the table has neither a '
+            "SampleManifest nor a 'patient_id' column in sample_metadata. Set "
+            'table.sample_metadata["patient_id"] = [...] (one ID per sample, in the '
+            "order of table.columns; for TCGA barcodes table.columns.str[:12]), or "
+            "attach table.with_scientific_context(sample_manifest=SampleManifest(...))."
+        )
+    missing = patient_ids.index[patient_ids.isna()].tolist()
+    if missing:
+        raise ValueError(
+            f'analysis_unit="patient" needs a patient ID for every sample, but {source} '
+            f"is missing for {len(missing)} sample(s) (e.g. {missing[:5]}). Fill the "
+            "IDs in or drop these samples with table.subset(samples=[...])."
+        )
+    return patient_ids, source
+
+
+def _interaction_events(table, analysis_unit) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return boolean ``(present, observed)`` frames, features x analysis units.
+
+    With ``analysis_unit="patient"`` a feature is present (or observed) in a
+    patient when it is present (or observed) in any of the patient's samples.
+    """
+    binary = table.to_binary_table().astype(bool)
+    observed = _interaction_observation_frame(binary)
+    present = pd.DataFrame(binary).astype(bool) & observed
+    if analysis_unit == "patient":
+        patient_ids, _ = _required_patient_ids(table)
+        present = present.T.groupby(patient_ids, sort=False).any().T
+        observed = observed.T.groupby(patient_ids, sort=False).any().T
+    return present, observed
+
+
+def _most_mutated_genes(present: pd.DataFrame, top: int) -> pd.Index:
+    return present.sum(axis=1).sort_values(ascending=False).head(top).index
+
+
 _INTERACTION_COLUMNS = [
     "gene1",
     "gene2",
@@ -814,7 +941,9 @@ _INTERACTION_COLUMNS = [
 ]
 
 
-def _interaction_strata(table, present, observed, burden_strata, strata_col):
+def _interaction_strata(
+    table, present, observed, burden_strata, strata_col, *, patient_ids=None
+):
     """Return ``(stratum label per sample, burden source, burden stratum count)``.
 
     All three are ``None`` when unstratified. ``burden_strata`` splits samples at
@@ -826,6 +955,11 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
     otherwise it is the number of mutated (observed) features per sample in the
     table. ``strata_col`` adds a ``sample_metadata`` column (e.g. cancer subtype)
     as a further stratifier.
+
+    With ``patient_ids`` the frames hold patients and so do the labels. A
+    patient's burden is then the maximum ``mutations_count`` of its samples (a
+    sum would count shared variants repeatedly), or the number of mutated
+    features after merging. ``strata_col`` must agree within each patient.
     """
     if burden_strata is None and strata_col is None:
         return None, None, None
@@ -847,7 +981,10 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
             "mutations_count" in metadata.columns
             and metadata["mutations_count"].notna().all()
         ):
-            burden = metadata["mutations_count"].reindex(present.columns).astype(float)
+            burden = metadata["mutations_count"].astype(float)
+            if patient_ids is not None:
+                burden = burden.groupby(patient_ids).max()
+            burden = burden.reindex(present.columns)
             burden_source = "sample_metadata.mutations_count"
         else:
             burden = (present & observed).sum(axis=0)
@@ -864,15 +1001,37 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
                 f"strata_col {strata_col!r} is not a sample_metadata column. "
                 f"Available columns: {sorted(map(str, metadata.columns))}."
             )
-        values = metadata[strata_col].reindex(present.columns)
+        samples = present.columns if patient_ids is None else patient_ids.index
+        values = metadata[strata_col].reindex(samples)
         if values.isna().any():
             missing = values.index[values.isna()].tolist()[:5]
             raise ValueError(
                 f"strata_col {strata_col!r} is missing for {int(values.isna().sum())} "
                 f"sample(s) (e.g. {missing}); fill or drop them before stratifying."
             )
-        labels = labels + "|" + values.astype(str)
+        values = values.astype(str)
+        if patient_ids is not None:
+            values = _patient_stratum(values, patient_ids, strata_col)
+        labels = labels + "|" + values
     return labels, burden_source, burden_strata_actual
+
+
+def _patient_stratum(values: pd.Series, patient_ids: pd.Series, strata_col: str):
+    """Reduce a per-sample stratum to one per patient; raise if samples disagree."""
+    by_patient = values.groupby(patient_ids, sort=False)
+    conflicting = by_patient.unique()[by_patient.nunique() > 1]
+    if not conflicting.empty:
+        examples = {
+            patient: sorted(found) for patient, found in conflicting.iloc[:5].items()
+        }
+        raise ValueError(
+            f"strata_col {strata_col!r} differs between the samples of "
+            f"{len(conflicting)} patient(s) (e.g. {examples}), but "
+            'analysis_unit="patient" needs one value per patient. Correct '
+            f"table.sample_metadata[{strata_col!r}], or keep only the samples to "
+            "analyse with table.subset(samples=[...])."
+        )
+    return by_patient.first()
 
 
 def _stratified_pair_test(gene1_present, gene2_present, jointly_observed, strata):
@@ -915,6 +1074,7 @@ def somatic_interactions(
     *,
     burden_strata: int | None = None,
     strata_col: str | None = None,
+    analysis_unit: Literal["sample", "patient"] = "sample",
     _warning_stacklevel: int = 2,
 ) -> pd.DataFrame:
     """Pairwise Fisher tests for co-occurrence / mutual exclusivity.
@@ -944,6 +1104,22 @@ def somatic_interactions(
     all jointly observed samples; ``test_method`` and ``n_strata`` record the
     test used, and the provenance record holds the requested and actual number of
     burden bins (``burden_strata``, ``burden_strata_actual``).
+
+    Every sample counts as independent by default. When several samples belong to
+    one patient, their shared mutations are counted repeatedly; this warns and
+    leaves the numbers unchanged. ``analysis_unit="patient"`` merges the samples
+    of each patient before testing: a gene is mutated (or observed) in a patient
+    if it is mutated (or observed) in any of the patient's samples, genes are
+    ranked for ``top`` by patient counts, and all count columns are patients. The
+    patient's burden is the highest ``sample_metadata["mutations_count"]`` among
+    its samples (a sum would count shared variants repeatedly), or without that
+    column the number of mutated features after merging; ``strata_col`` must have
+    one value per patient. Patient IDs come from the attached
+    :class:`~pymaftools.core.SampleManifest`, otherwise from
+    ``sample_metadata["patient_id"]``. TCGA barcodes are recognised for the
+    warning only. The provenance records ``analysis_unit``, ``patient_id_source``,
+    ``sample_count`` and ``patient_count`` when patients are the unit or have
+    several samples.
     """
     if isinstance(top, bool) or not isinstance(top, (int, np.integer)) or top < 1:
         raise ValueError(
@@ -961,17 +1137,44 @@ def somatic_interactions(
             f"got {alpha!r}. Pass e.g. alpha=0.05."
         )
     alpha = float(alpha)
+    if analysis_unit not in ("sample", "patient"):
+        raise ValueError(
+            "analysis_unit must be either 'sample' or 'patient', got "
+            f"{analysis_unit!r}."
+        )
 
-    binary = table.to_binary_table().astype(bool)
-    observed = _interaction_observation_frame(binary)
-    present = pd.DataFrame(binary).astype(bool) & observed
-    genes = present.sum(axis=1).sort_values(ascending=False).head(top).index
+    present, observed = _interaction_events(table, analysis_unit)
+    unit_count = present.shape[1]
+    genes = _most_mutated_genes(present, top)
+    if analysis_unit == "patient":
+        patient_ids, patient_id_source = _required_patient_ids(table)
+    else:
+        patient_ids, patient_id_source = _patient_ids(table)
+        if patient_ids is None:
+            patient_ids = _patient_ids_from_barcodes(table.columns)
+            patient_id_source = "tcga_barcode"
+    repeated_patients = _repeated_patients(patient_ids)
+    if analysis_unit == "sample" and not repeated_patients.empty:
+        _warn_repeated_patients(
+            repeated_patients,
+            from_barcodes=patient_id_source == "tcga_barcode",
+            top=top,
+            stacklevel=_warning_stacklevel + 1,
+        )
     strata, burden_source, burden_strata_actual = _interaction_strata(
-        table, present, observed, burden_strata, strata_col
+        table,
+        present,
+        observed,
+        burden_strata,
+        strata_col,
+        patient_ids=patient_ids if analysis_unit == "patient" else None,
     )
     if burden_strata is not None and burden_strata_actual < burden_strata:
         _warn_fewer_burden_strata(
-            burden_strata, burden_strata_actual, stacklevel=_warning_stacklevel + 1
+            burden_strata,
+            burden_strata_actual,
+            unit=analysis_unit,
+            stacklevel=_warning_stacklevel + 1,
         )
     present = present.loc[genes]
     observed = observed.loc[genes]
@@ -1027,6 +1230,15 @@ def somatic_interactions(
         )
     result = pd.DataFrame(rows)
     parameters = {"top": top, "alpha": alpha}
+    if analysis_unit == "patient" or not repeated_patients.empty:
+        parameters.update(
+            {
+                "analysis_unit": analysis_unit,
+                "patient_id_source": patient_id_source,
+                "sample_count": len(patient_ids),
+                "patient_count": int(patient_ids.nunique()),
+            }
+        )
     if strata is not None:
         parameters.update(
             {
@@ -1056,7 +1268,8 @@ def somatic_interactions(
     result["is_significant"] = tested_pairs & (result["adjusted_p_value"] < alpha)
     _warn_interaction_pitfalls(
         result,
-        n_samples=binary.shape[1],
+        unit_count=unit_count,
+        unit=analysis_unit,
         burden_adjusted=burden_strata is not None and burden_strata_actual > 1,
         stacklevel=_warning_stacklevel + 1,
     )
@@ -1064,7 +1277,42 @@ def somatic_interactions(
     return attach_provenance(result, provenance)
 
 
-def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -> None:
+def _repeated_patients(patient_ids: pd.Series | None) -> pd.Series:
+    """Return the sample count of every patient with more than one sample."""
+    if patient_ids is None:
+        return pd.Series(dtype=int)
+    samples_per_patient = patient_ids.value_counts()
+    return samples_per_patient[samples_per_patient > 1]
+
+
+def _warn_repeated_patients(
+    repeated_patients: pd.Series, *, from_barcodes: bool, top: int, stacklevel: int
+) -> None:
+    """Warn that samples of one patient are tested as if they were independent."""
+    import warnings
+
+    count = len(repeated_patients)
+    subject = "1 patient has" if count == 1 else f"{count} patients have"
+    examples = ", ".join(
+        f"{patient}: {samples}" for patient, samples in repeated_patients[:3].items()
+    )
+    fix = f'table.somatic_interactions(top={top}, analysis_unit="patient")'
+    if from_barcodes:
+        examples += "; patients read from the TCGA barcodes"
+        fix = 'table.sample_metadata["patient_id"] = table.columns.str[:12]; ' + fix
+    warnings.warn(
+        f"{subject} several samples in this table ({examples}), but every sample is "
+        "tested as independent: mutations shared by a patient's samples are counted "
+        "repeatedly, which usually makes p-values too small. To merge each patient's "
+        f'samples first, add analysis_unit="patient", e.g. {fix}.',
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _warn_fewer_burden_strata(
+    requested: int, actual: int, *, unit: str, stacklevel: int
+) -> None:
     """Warn that tied burdens left fewer strata than ``burden_strata``."""
     import warnings
 
@@ -1074,7 +1322,7 @@ def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -
         consequence = "the test is not adjusted for mutation burden"
     warnings.warn(
         f"burden_strata={requested} produced only {actual} burden bin(s) "
-        "because many samples share the same mutation burden (samples with equal "
+        f"because many {unit}s share the same mutation burden ({unit}s with equal "
         f"burden are never split); {consequence}. If "
         "this table holds only a few genes, set "
         'sample_metadata["mutations_count"] to the burden over all genes.',
@@ -1085,8 +1333,9 @@ def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -
 
 def _warn_interaction_pitfalls(
     result: pd.DataFrame,
-    n_samples: int,
     *,
+    unit_count: int,
+    unit: str,
     burden_adjusted: bool = False,
     stacklevel: int = 3,
 ) -> None:
@@ -1098,9 +1347,9 @@ def _warn_interaction_pitfalls(
     """
     import warnings
 
-    if n_samples < 10:
+    if unit_count < 10:
         warnings.warn(
-            f"somatic_interactions on only {n_samples} samples: Fisher tests "
+            f"somatic_interactions on only {unit_count} {unit}s: Fisher tests "
             "have almost no power here; treat the table as descriptive.",
             UserWarning,
             stacklevel=stacklevel,
@@ -1112,6 +1361,7 @@ def _warn_interaction_pitfalls(
         cooccur = tested["is_significant"] & tested["interaction"].eq("Co-occurrence")
         share = float(cooccur.mean())
         if share > 0.5:
+            unit_argument = ', analysis_unit="patient"' if unit == "patient" else ""
             warnings.warn(
                 f"{share:.0%} of {n_pairs} gene pairs are significant "
                 "co-occurrences. Such pervasive co-occurrence usually reflects "
@@ -1119,10 +1369,86 @@ def _warn_interaction_pitfalls(
                 "such as TTN/MUC16) rather than gene-gene interaction; consider "
                 "stratifying by TMB or excluding hypermutators before "
                 "interpreting individual pairs, e.g. "
-                "table.somatic_interactions(top=..., burden_strata=4).",
+                "table.somatic_interactions(top=..., burden_strata=4"
+                f"{unit_argument}).",
                 UserWarning,
                 stacklevel=stacklevel,
             )
+
+
+def _unbroken(phrase: str) -> str:
+    """Use non-breaking spaces, so wrapping keeps a number next to its noun."""
+    return phrase.replace(" ", "\u00a0")
+
+
+def _interaction_caption(stats, unit_count: int, alpha: float) -> str:
+    """Describe the test, strata, unit and marks of the interaction heatmap."""
+    parameters = get_provenance(stats)["parameters"]
+    strata = []
+    if parameters.get("burden_strata") is not None:
+        bin_count = parameters["burden_strata_actual"]
+        bins = "1 bin" if bin_count == 1 else f"{bin_count} bins"
+        strata.append(f"mutation burden ({_unbroken(bins)})")
+    if parameters.get("strata_col") is not None:
+        strata.append(str(parameters["strata_col"]))
+    if strata:
+        test = "Mantel-Haenszel test stratified by " + " and ".join(strata)
+    else:
+        test = "Fisher's exact test"
+
+    unit = parameters.get("analysis_unit", "sample")
+    # A pair uses only units observed for both genes, so n is then a maximum.
+    partly_observed = stats["jointly_observed"].lt(unit_count).any()
+    units = f"n {'up to' if partly_observed else '='} {unit_count} {unit}s"
+    if unit == "patient" and parameters["sample_count"] > unit_count:
+        units += f" ({parameters['sample_count']} samples)"
+    return f"{test}; {_unbroken(units)}\n* FDR < {alpha:.2g}; grey = not tested"
+
+
+def _add_interaction_title(ax, caption: str) -> None:
+    """Title the heatmap with ``caption`` below in small type, wrapped to fit."""
+    import textwrap
+
+    from . import style
+
+    font_size = 8
+    # The heatmap is not centred in the figure: use 85% of the width, at an
+    # average glyph width of 0.56 em.
+    usable_points = 0.85 * ax.figure.get_figwidth() * 72
+    characters = max(int(usable_points / (0.56 * font_size)), 1)
+    lines = [
+        line
+        for paragraph in caption.split("\n")
+        for line in textwrap.wrap(paragraph, characters)
+    ]
+    ax.annotate(
+        "\n".join(lines),
+        xy=(0.5, 1),
+        xycoords="axes fraction",
+        xytext=(0, 6),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=font_size,
+        color=style.TEXT_COLOR,
+        parse_math=False,
+    )
+    ax.set_title("Somatic interactions", pad=10 + 1.3 * font_size * len(lines))
+
+
+def _separate_tick_labels(ax) -> None:
+    """Turn gene labels upright (x) or level (y) if neighbours nearly touch.
+
+    seaborn checks this too, but before the title and the layout shrink the cells.
+    """
+    ax.figure.draw_without_rendering()
+    minimum_gap = 3 * ax.figure.dpi / 72
+    x_boxes = [label.get_window_extent() for label in ax.get_xticklabels()]
+    y_boxes = [label.get_window_extent() for label in ax.get_yticklabels()]
+    if any(b.x0 - a.x1 < minimum_gap for a, b in zip(x_boxes, x_boxes[1:])):
+        ax.tick_params(axis="x", rotation=90)
+    if any(a.y0 - b.y1 < minimum_gap for a, b in zip(y_boxes, y_boxes[1:])):
+        ax.tick_params(axis="y", rotation=0)
 
 
 def plot_somatic_interactions(
@@ -1133,6 +1459,7 @@ def plot_somatic_interactions(
     *,
     burden_strata: int | None = None,
     strata_col: str | None = None,
+    analysis_unit: Literal["sample", "patient"] = "sample",
     _warning_stacklevel: int = 2,
 ):
     """Draw a signed -log10(FDR) interaction heatmap.
@@ -1144,13 +1471,17 @@ def plot_somatic_interactions(
     pale instead of looking like the strongest exclusivity in the figure.
     ``*`` marks FDR < ``alpha``; grey cells were not tested (no jointly
     observed sample). Odds ratios themselves are in the returned statistics.
+    ``burden_strata``, ``strata_col`` and ``analysis_unit`` select the test as in
+    :func:`somatic_interactions`. The caption under the title names the test, its
+    strata and the number of samples or patients.
 
     Returns
     -------
     tuple of (matplotlib.figure.Figure, pandas.DataFrame)
         The figure and the statistics from :func:`somatic_interactions`. The
         figure's :func:`~pymaftools.plot.summary.figure_summary` includes
-        ``n_tested``, ``n_significant`` and ``n_infinite_or_zero_odds_ratio``.
+        ``n_tested``, ``n_significant``, ``n_infinite_or_zero_odds_ratio``,
+        ``test_method`` and ``analysis_unit``.
     """
     import matplotlib.pyplot as plt
     import seaborn as sns
@@ -1163,16 +1494,11 @@ def plot_somatic_interactions(
         alpha=alpha,
         burden_strata=burden_strata,
         strata_col=strata_col,
+        analysis_unit=analysis_unit,
         _warning_stacklevel=_warning_stacklevel + 1,
     )
-    binary = table.to_binary_table().astype(bool)
-    genes = (
-        binary.astype(int)
-        .sum(axis=1)
-        .sort_values(ascending=False)
-        .head(top)
-        .index.tolist()
-    )
+    present, _ = _interaction_events(table, analysis_unit)
+    genes = _most_mutated_genes(present, top).tolist()
     mat = pd.DataFrame(np.nan, index=genes, columns=genes)
     untested = pd.DataFrame(False, index=genes, columns=genes)
     for _, row in stats.iterrows():
@@ -1227,7 +1553,8 @@ def plot_somatic_interactions(
             linecolor="white",
             cbar=False,
         )
-    ax.set_title("Somatic interactions  (* FDR < %.2g; grey = not tested)" % alpha)
+    unit_count = present.shape[1]
+    _add_interaction_title(ax, _interaction_caption(stats, unit_count, alpha))
     ax.tick_params(length=0)
     style.add_vertical_colorbar(
         ax,
@@ -1237,15 +1564,28 @@ def plot_somatic_interactions(
         label="signed -log10(FDR)\n(+ co-occurrence / - exclusivity)",
     )
     fig.tight_layout()
-    fig.pymaftools_summary = _interaction_figure_summary(stats, alpha)
+    _separate_tick_labels(ax)
+    fig.tight_layout()
+    fig.pymaftools_summary = _interaction_figure_summary(stats, alpha, unit_count)
     return fig, stats
 
 
-def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
+def _interaction_figure_summary(
+    stats: pd.DataFrame, alpha: float, unit_count: int
+) -> dict:
     """Domain facts for ``figure_summary`` of the interaction heatmap."""
+    parameters = get_provenance(stats)["parameters"]
+    test = {
+        "test_method": parameters.get("test_method", "fisher"),
+        "burden_strata_actual": parameters.get("burden_strata_actual"),
+        "strata_col": parameters.get("strata_col"),
+        "analysis_unit": parameters.get("analysis_unit", "sample"),
+        "n_units": unit_count,
+    }
     if stats.empty:
         return {
             "plot_type": "somatic_interactions",
+            **test,
             "n_pairs": 0,
             "warnings": ["no gene pairs to test: the heatmap is empty"],
         }
@@ -1255,6 +1595,7 @@ def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
     significant = tested[tested["is_significant"]]
     record = {
         "plot_type": "somatic_interactions",
+        **test,
         "color_scale": "sign(log odds ratio) * -log10(BH FDR)",
         "alpha": alpha,
         "n_pairs": int(len(stats)),
@@ -1278,6 +1619,11 @@ def _interaction_figure_summary(stats: pd.DataFrame, alpha: float) -> dict:
         ],
     }
     warnings_list = []
+    if test["analysis_unit"] == "sample" and "patient_count" in parameters:
+        warnings_list.append(
+            "several samples of one patient are tested as independent; "
+            'analysis_unit="patient" merges them'
+        )
     if record["n_significant"] == 0:
         warnings_list.append(
             f"no gene pair reaches FDR < {alpha:g}; colours show weak evidence only"
@@ -1308,7 +1654,13 @@ def compare_cohorts(
     name1: str | None = None,
     name2: str | None = None,
 ) -> pd.DataFrame:
-    """Compare gene mutation frequencies between two MAF cohorts."""
+    """Compare gene mutation frequencies between two MAF cohorts.
+
+    ``odds_ratio`` is the odds of a sample being mutated in ``cohort1_maf``
+    divided by the odds in ``cohort2_maf``: above 1 the gene is mutated more
+    often in the first cohort, below 1 in the second. ``0`` and ``inf`` are
+    reported as such (no continuity correction).
+    """
     if cohort1_name is not None and name1 is not None:
         raise ValueError(
             f"Cannot pass both cohort1_name={cohort1_name!r} and legacy alias "
@@ -1430,12 +1782,84 @@ def compare_cohorts(
     return attach_provenance(result, provenance)
 
 
+def _compared_cohort_names(compare_result: pd.DataFrame) -> tuple[str, str] | None:
+    """``(cohort1, cohort2)`` from the provenance record, if there is one.
+
+    Column names are not used: a reordered table would swap the two sides.
+    """
+    record = get_provenance(compare_result)
+    if not record or record["analysis"] != "compare_cohorts":
+        return None
+    parameters = record["parameters"]
+    return parameters["cohort1_name"], parameters["cohort2_name"]
+
+
+def _label_odds_ratio_sides(fig, ax, cohort1_name: str, cohort2_name: str) -> None:
+    """Name the favoured cohort on each side of the OR = 1 line.
+
+    Widens the log x axis where needed so both names fit inside it. Names wider
+    than the axes are left out, with a warning that states the direction.
+    """
+    offset_points = 4
+    labels = [
+        ax.annotate(
+            text,
+            xy=(1, 1),
+            xycoords=ax.get_xaxis_transform(),
+            xytext=(direction * offset_points, 3),
+            textcoords="offset points",
+            ha=alignment,
+            va="bottom",
+            fontsize=8,
+            annotation_clip=False,
+        )
+        for text, direction, alignment in (
+            (f"\u2190 higher in {cohort2_name}", -1, "right"),
+            (f"higher in {cohort1_name} \u2192", 1, "left"),
+        )
+    ]
+    for label in labels:
+        label.set_in_layout(False)
+    fig.draw_without_rendering()
+    axes_width = ax.get_window_extent().width
+    offset_pixels = offset_points * fig.dpi / 72.0
+    left_share, right_share = (
+        (label.get_window_extent().width + offset_pixels) / axes_width
+        for label in labels
+    )
+    if left_share + right_share >= 1:
+        for label in labels:
+            label.remove()
+        warnings.warn(
+            "Cohort names do not fit above the plot, so the sides of OR = 1 are "
+            f"not labelled: an odds ratio above 1 favours {cohort1_name!r} (right "
+            f"of the line), below 1 favours {cohort2_name!r} (left). Pass a wider "
+            "figsize, e.g. figsize=(12, 6), or shorter cohort1_name/cohort2_name "
+            "to compare_cohorts().",
+            UserWarning,
+            stacklevel=3,
+        )
+        return
+    ax.set_title(ax.get_title(), pad=18)  # room for the names under the title
+    fig.tight_layout()
+    low, high = np.log10(ax.get_xlim())
+    span = max(high - low, high / (1 - left_share), -low / (1 - right_share))
+    ax.set_xlim(10 ** min(low, -left_share * span), 10 ** max(high, right_share * span))
+
+
 def plot_cohort_comparison_forest(
     compare_result: pd.DataFrame,
     top: int = 20,
     figsize=(7, 6),
 ):
-    """Draw cohort-comparison odds ratios as a forest-style plot."""
+    """Draw cohort-comparison odds ratios as a forest-style plot.
+
+    An odds ratio above 1 (right of the dashed line) means the gene is mutated
+    more often in the first cohort of :func:`compare_cohorts`, below 1 in the
+    second; both sides are labelled with the cohort names. Without a
+    provenance record, or when the names are too long for ``figsize``, the plot
+    is drawn without those labels, with a warning.
+    """
     import matplotlib.pyplot as plt
 
     from . import style
@@ -1464,7 +1888,6 @@ def plot_cohort_comparison_forest(
     )
     data.loc[data["plot_odds_ratio"].eq(0), "plot_odds_ratio"] = lower_cap
     data = data.iloc[::-1]
-    capped = data["odds_ratio"].apply(lambda v: not np.isfinite(v) or v == 0)
     fdr = -np.log10(data["adjusted_p_value"].clip(lower=np.finfo(float).tiny))
     fdr_max = float(fdr.max()) if len(fdr) else 1.0
     fdr_max = max(fdr_max, 1e-6)
@@ -1481,28 +1904,45 @@ def plot_cohort_comparison_forest(
         linewidths=0.5,
         zorder=3,
     )
-    # Mark genes whose odds ratio was infinite/zero (capped to the axis edge).
-    if capped.any():
-        ax.scatter(
-            data.loc[capped, "plot_odds_ratio"],
-            data.loc[capped, "gene"],
-            marker=">",
-            color=style.ACCENT_2,
-            s=55,
-            zorder=4,
-            label="OR = inf/0 (capped)",
-        )
+    # Mark genes whose odds ratio was zero/infinite (capped to the axis edge),
+    # pointing the way the true value lies.
+    for capped, marker, label in (
+        (data["odds_ratio"].eq(0), "<", "OR = 0 (capped)"),
+        (np.isinf(data["odds_ratio"]), ">", "OR = inf (capped)"),
+    ):
+        if capped.any():
+            ax.scatter(
+                data.loc[capped, "plot_odds_ratio"],
+                data.loc[capped, "gene"],
+                marker=marker,
+                color=style.ACCENT_2,
+                s=55,
+                zorder=4,
+                label=label,
+            )
+    if ax.get_legend_handles_labels()[0]:
         ax.legend(loc="lower right", fontsize=8, frameon=False)
     ax.axvline(1, color=style.SPINE_COLOR, linestyle="--", linewidth=1, zorder=1)
     ax.set_xscale("log")
     ax.set_xlabel("Odds ratio")
     ax.set_ylabel("Gene")
+    cohort_names = _compared_cohort_names(compare_result)
     ax.set_title("Differentially Mutated Genes")
     style.style_axes(ax)
     style.add_vertical_colorbar(
         ax, style.SEQUENTIAL_CMAP, 0.0, fdr_max, label="-log10 FDR"
     )
     fig.tight_layout()
+    if cohort_names:
+        _label_odds_ratio_sides(fig, ax, *cohort_names)
+    else:
+        warnings.warn(
+            "compare_result records no cohort names, so the sides of OR = 1 are "
+            "not labelled. Pass the DataFrame returned by "
+            "maf.compare_cohorts(other, cohort1_name=..., cohort2_name=...).",
+            UserWarning,
+            stacklevel=2,
+        )
     return fig
 
 
@@ -1531,20 +1971,25 @@ def _functional_order(present) -> list[str]:
 
 
 def summary_stats(maf: pd.DataFrame) -> dict:
-    """Cohort-level summary numbers for the overview header (no plotting)."""
+    """Cohort-level summary numbers for the overview header (no plotting).
+
+    A variant annotated to several genes counts once, except in
+    ``genes_mutated``, which counts every gene.
+    """
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Hugo_Symbol", "Variant_Classification"])
-    per_sample = maf.groupby(sample_col).size()
-    func = _functional_series(maf)
+    variants = maf[~repeated_variants(maf)]
+    per_sample = variants.groupby(sample_col).size()
+    func = _functional_series(variants)
     stats = {
         "samples": int(maf[sample_col].nunique()),
         "genes_mutated": int(maf["Hugo_Symbol"].nunique()),
-        "variants": int(len(maf)),
+        "variants": int(len(variants)),
         "median_per_sample": float(per_sample.median()) if len(per_sample) else 0.0,
         "missense_fraction": float((func == "Missense").mean()) if len(func) else 0.0,
     }
     if "Variant_Type" in maf.columns:
-        stats["snv_fraction"] = float(maf["Variant_Type"].eq("SNP").mean())
+        stats["snv_fraction"] = float(variants["Variant_Type"].eq("SNP").mean())
     try:
         titv = summarize_titv(maf).sum()
         ti = titv.get("C>T", 0) + titv.get("T>C", 0)
@@ -1559,12 +2004,14 @@ def plot_sample_burden(
     maf: pd.DataFrame, ax=None, figsize=(12, 4), show_sample_labels: bool | None = None
 ):
     """Per-sample mutation burden, stacked by functional consequence and sorted
-    by total burden, with a median line."""
+    by total burden, with a median line. A variant annotated to several genes
+    counts once."""
     from .ColorManager import ColorManager
     from . import style
 
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     func = _functional_series(maf)
     burden = pd.crosstab(maf[sample_col], func)
     order = _functional_order(burden.columns)
@@ -1611,11 +2058,13 @@ def plot_sample_burden(
 
 def plot_mutation_composition(maf: pd.DataFrame, ax=None, figsize=(8, 4)):
     """Nested composition: one bar per ``Variant_Type`` (SNP/DEL/INS), stacked by
-    functional consequence — variant level + consequence level in one panel."""
+    functional consequence — variant level + consequence level in one panel. A
+    variant annotated to several genes counts once."""
     from .ColorManager import ColorManager
     from . import style
 
     _require_columns(maf, ["Variant_Type", "Variant_Classification"])
+    maf = maf[~repeated_variants(maf)]
     func = _functional_series(maf)
     comp = pd.crosstab(maf["Variant_Type"], func)
     order = _functional_order(comp.columns)

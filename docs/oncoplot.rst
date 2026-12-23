@@ -112,6 +112,15 @@ track with a colorbar, categorical columns a discrete colour strip.
        .add_feature_annotation(["log2OR"], side="right",
                                cmap_dict={"log2OR": "coolwarm"}, annotate=True)
 
+**Many legends.** Every categorical strip adds a legend. When they no longer fit
+beside the matrix, ``render()`` warns; let it open more columns::
+
+    .render(legend_ncols="auto")    # or a number, e.g. legend_ncols=2
+
+The figure gets wider by the space the extra columns need, so the matrix keeps
+its size. To keep the figure width instead, set ``legend_width`` (the default is
+3); the matrix then gives up the room.
+
 Compare bars side by side
 -------------------------
 
@@ -246,6 +255,16 @@ as the heat strip, with the same rounding. All columns share one percent scale.
 **Group sizes.** ``show_n=True`` counts the samples drawn in each section. The
 count moves to a second line when a section is too narrow.
 
+**Long titles.** A group name wider than its section breaks into lines, or moves
+to a line of its own above the others; text is never cut or made smaller. A
+figure title is broken into lines too::
+
+    op.render()
+    op.fig.suptitle("Somatic mutations in lung adenocarcinoma and squamous cell carcinoma")
+
+There is room for two lines of figure title above the group names. If it needs
+more, or the matrix gets too low, use a larger ``figsize``.
+
 **Log axis.** ``scale="log"`` draws ``log(1 + value)`` with ticks in original
 units, and adds ``(log)`` to the label. Zero is the labelled baseline, where a
 plain log axis would have no place for it. Negative values and stacked bars
@@ -280,7 +299,8 @@ recurrent genes, give the rows **meaningful groups** (here, exon-size bands), an
 let ``render()`` **auto-hide** the per-sample labels once there are too many to
 read. The refined capstone bins genes by **exon size** into row sections, splits
 columns by subtype with per-section frequency strips, adds an overall frequency
-bar, and a diverging ``log2OR`` strip ranking genes by LUAD-vs-LUSC enrichment.
+bar, and a diverging ``log2OR`` strip ranking genes by LUSC-vs-LUAD enrichment
+(positive values are enriched in LUSC).
 Grouping by size separates the huge "mutated-because-they're-long" passenger
 genes (TTN, MUC16, SYNE1) from compact recurrent drivers (TP53).
 

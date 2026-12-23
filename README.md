@@ -367,6 +367,10 @@ plot = LollipopPlot(
 plot.plot()
 ```
 
+A lollipop shows one transcript. If the gene is annotated on several, pass
+`maf.get_protein_info(gene, transcript="ENST...")`. `maf.plot.lollipop(gene).plot()`
+wraps these steps and takes the same `transcript=`.
+
 ![image](img/DEMO_lollipop_plot.png)
 
 ### Multi-Omics with Cohort

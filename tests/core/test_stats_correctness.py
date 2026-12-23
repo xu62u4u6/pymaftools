@@ -391,3 +391,18 @@ def test_large_masked_cooccurrence_keeps_denominators_and_prints():
 
     assert "G79" in repr(frequency)
     assert (frequency.copy().jointly_observed == 2).all().all()
+
+
+@pytest.mark.parametrize(
+    "group1, group2, expected", [("A", "B", 16.0), ("B", "A", 1 / 16)]
+)
+def test_enrichment_odds_ratio_above_one_favours_group1(group1, group2, expected):
+    # A: 8/10 mutated, B: 2/10 mutated; (8 / 2) / (2 / 8) = 16.
+    table = PivotTable(
+        [[True] * 8 + [False] * 2 + [True] * 2 + [False] * 8],
+        index=["G"],
+        columns=[f"s{i}" for i in range(20)],
+    )
+    table.sample_metadata["group"] = ["A"] * 10 + ["B"] * 10
+    result = table.mutation_enrichment_test("group", group1, group2)
+    assert result.loc["G", "odds_ratio"] == pytest.approx(expected)

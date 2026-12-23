@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
@@ -80,6 +80,7 @@ class BasePlot:
         title_fontsize: int = 10,
         legend_spacing: float = 0.08,
         item_spacing: float = 0.02,
+        legend_ncols: int | Literal["auto"] = 1,
         **kwargs: Any,
     ) -> BasePlot:
         """
@@ -97,6 +98,9 @@ class BasePlot:
             Spacing between different legends.
         item_spacing : float, optional
             Spacing between items within the same legend.
+        legend_ncols : int or "auto", default 1
+            Number of legend columns; ``"auto"`` opens a new column when the
+            current one is full. See :meth:`LegendManager.plot_legends`.
 
         Returns
         -------
@@ -116,6 +120,7 @@ class BasePlot:
             title_fontsize=title_fontsize,
             legend_spacing=legend_spacing,
             item_spacing=item_spacing,
+            ncols=legend_ncols,
             **kwargs,
         )
         return self

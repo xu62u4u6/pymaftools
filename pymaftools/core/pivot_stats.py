@@ -23,6 +23,11 @@ def mutation_enrichment_test(
 ) -> pd.DataFrame:
     """Perform denominator-aware mutation enrichment between two groups.
 
+    ``odds_ratio`` is the odds of being mutated in ``group1`` divided by the
+    odds in ``group2``: above 1 (``log2_odds_ratio`` above 0) the feature is
+    enriched in ``group1``, below 1 in ``group2``. ``ci_low`` and ``ci_high``
+    refer to the same ratio.
+
     Each feature receives a ``tested`` flag and a ``not_tested_reason``:
 
     * ``"below_minimum_mutations"`` -- fewer than ``minimum_mutations`` events
