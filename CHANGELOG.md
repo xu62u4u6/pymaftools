@@ -152,6 +152,12 @@ removal release.
   genes are significant with Fisher's test, 10 with burden quartiles, and none
   with burden quartiles plus LUAD/LUSC (lowest FDR 0.0501). Default calls are
   unchanged; results gain `test_method` and `n_strata` columns.
+* **Patients with several samples (#93):** `somatic_interactions()` warns when
+  several samples belong to one patient, because their shared mutations are
+  counted repeatedly; the numbers do not change. The new
+  `analysis_unit="patient"` (also on `table.plot.somatic_interactions()`) merges
+  each patient's samples before testing, so all counts are patients. Patient IDs
+  come from the `SampleManifest` or `sample_metadata["patient_id"]`.
 
 ### 🧩 Cohort access and per-class counts
 
@@ -484,6 +490,16 @@ rendered PNG bytes verified identical to the previous `dev`).
   spacing at the physical text height, so legend titles no longer overlap the
   first entry on short figures; a `UserWarning` is raised when legends overflow
   the legend axis.
+* **Interaction heatmap (#94):** a caption under the title names the test, its
+  strata and the number of samples or patients; the title used to be the same for
+  every test. `figure_summary()` reports the same facts.
+* **Cohort comparison forest plot (#94):** each side of OR = 1 names the cohort it
+  favours, and an odds ratio of zero is marked with a left-pointing triangle
+  instead of a right-pointing one. The docs of `compare_cohorts()` and
+  `mutation_enrichment_test()` state that `odds_ratio` above 1 favours the first
+  cohort or group.
+* **Rainfall plot (#94):** chromosome labels no longer touch; crowded ones move to
+  a lower row.
 
 ### 🤖 Reusable AI assets
 
@@ -503,8 +519,8 @@ rendered PNG bytes verified identical to the previous `dev`).
 
 ### ✅ Validation
 
-* The `dev` suite after merging #21-#25 passes 409 tests (7 skipped, 10
-  deselected), on the declared minimum and the latest dependency versions.
+* The test suite passes on Python 3.10 to 3.14, and with both the declared
+  minimum and the latest dependency versions.
 * Warning-free Sphinx, Ruff, and wheel/sdist metadata checks are release gates.
 
 ---

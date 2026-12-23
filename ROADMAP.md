@@ -191,10 +191,11 @@ The full list is in `CHANGELOG.md`. The main roadmap milestones delivered were:
       table. Unify the mutation-key schema and provide a public label formatter.
 - [ ] Add feature set/group operations for shared and private events with clear
       missing-value semantics on pandas 2.2+.
-- [ ] Check patient independence in `somatic_interactions` (target 0.6.1).
+- [x] Check patient independence in `somatic_interactions` (0.6.0, #93).
       Decision: several samples from one patient warn by default and never
-      change the numbers; `analysis_unit="patient"` raises, as the enrichment
-      test already does.
+      change the numbers; `analysis_unit="patient"` merges each patient's
+      samples before testing. The enrichment test still raises for repeated
+      patients.
 - [ ] Define and test the SQLite removal window. Reading existing files must
       remain possible until the documented removal release.
 
