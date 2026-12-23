@@ -255,6 +255,16 @@ as the heat strip, with the same rounding. All columns share one percent scale.
 **Group sizes.** ``show_n=True`` counts the samples drawn in each section. The
 count moves to a second line when a section is too narrow.
 
+**Long titles.** A group name wider than its section breaks into lines, or moves
+to a line of its own above the others; text is never cut or made smaller. A
+figure title is broken into lines too::
+
+    op.render()
+    op.fig.suptitle("Somatic mutations in lung adenocarcinoma and squamous cell carcinoma")
+
+There is room for two lines of figure title above the group names. If it needs
+more, or the matrix gets too low, use a larger ``figsize``.
+
 **Log axis.** ``scale="log"`` draws ``log(1 + value)`` with ticks in original
 units, and adds ``(log)`` to the label. Zero is the labelled baseline, where a
 plain log axis would have no place for it. Negative values and stacked bars
