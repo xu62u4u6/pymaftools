@@ -813,18 +813,21 @@ _INTERACTION_COLUMNS = [
 
 
 def _interaction_strata(table, present, observed, burden_strata, strata_col):
-    """Return ``(stratum label per sample, burden source)``; labels are ``None`` unstratified.
+    """Return ``(stratum label per sample, burden source, burden stratum count)``.
 
-    ``burden_strata`` splits samples into quantile bins of mutation burden. The
-    burden is ``sample_metadata["mutations_count"]`` when present (set by
+    All three are ``None`` when unstratified. ``burden_strata`` splits samples at
+    the quantiles of mutation burden. Samples with equal burden always share a
+    stratum, so labels do not depend on sample order and tied quantiles give
+    fewer strata than requested (one if every burden is equal). The burden is ``sample_metadata["mutations_count"]`` when present (set by
     ``MAF.to_gene_table()`` from all events, so it survives feature subsetting);
     otherwise it is the number of mutated (observed) features per sample in the
     table. ``strata_col`` adds a ``sample_metadata`` column (e.g. cancer subtype)
     as a further stratifier.
     """
     if burden_strata is None and strata_col is None:
-        return None, None
+        return None, None, None
     burden_source = None
+    burden_strata_actual = None
     labels = pd.Series("all", index=present.columns, dtype=object)
     if burden_strata is not None:
         if (
@@ -846,7 +849,10 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
         else:
             burden = (present & observed).sum(axis=0)
             burden_source = "mutated_features_in_table"
-        bins = pd.qcut(burden.rank(method="first"), int(burden_strata), labels=False)
+        bins = pd.qcut(burden, int(burden_strata), labels=False, duplicates="drop")
+        # With one distinct burden qcut has no interval and returns only NaN.
+        bins = bins.fillna(0)
+        burden_strata_actual = int(bins.nunique())
         labels = labels + "|burden_q" + bins.astype(int).astype(str)
     if strata_col is not None:
         metadata = table.sample_metadata
@@ -863,7 +869,7 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
                 f"sample(s) (e.g. {missing}); fill or drop them before stratifying."
             )
         labels = labels + "|" + values.astype(str)
-    return labels, burden_source
+    return labels, burden_source, burden_strata_actual
 
 
 def _stratified_pair_test(gene1_present, gene2_present, jointly_observed, strata):
@@ -924,7 +930,8 @@ def somatic_interactions(
     ``tested_family_size`` records the number of pairs in that family.
 
     By default each pair uses Fisher's exact test. Passing ``burden_strata``
-    (number of mutation-burden quantile bins) and/or ``strata_col`` (a
+    (number of mutation-burden quantile bins; samples with equal burden share a
+    bin, and a warning is issued when ties leave fewer bins) and/or ``strata_col`` (a
     ``sample_metadata`` column such as subtype) switches to a stratified
     Mantel-Haenszel test: the pooled odds ratio and the Cochran-Mantel-Haenszel
     p-value are computed over strata whose 2 x 2 table is informative. This
@@ -932,7 +939,8 @@ def somatic_interactions(
     more mutations in every gene, or exclusivity that arises only because two
     genes are specific to different subtypes. Count columns stay pooled over
     all jointly observed samples; ``test_method`` and ``n_strata`` record the
-    test used.
+    test used, and the provenance record holds the requested and actual number of
+    burden bins (``burden_strata``, ``burden_strata_actual``).
     """
     if isinstance(top, bool) or not isinstance(top, (int, np.integer)) or top < 1:
         raise ValueError(
@@ -955,9 +963,13 @@ def somatic_interactions(
     observed = _interaction_observation_frame(binary)
     present = pd.DataFrame(binary).astype(bool) & observed
     genes = present.sum(axis=1).sort_values(ascending=False).head(top).index
-    strata, burden_source = _interaction_strata(
+    strata, burden_source, burden_strata_actual = _interaction_strata(
         table, present, observed, burden_strata, strata_col
     )
+    if burden_strata is not None and burden_strata_actual < burden_strata:
+        _warn_fewer_burden_strata(
+            burden_strata, burden_strata_actual, stacklevel=_warning_stacklevel + 1
+        )
     present = present.loc[genes]
     observed = observed.loc[genes]
     test_method = "fisher" if strata is None else "mantel_haenszel"
@@ -1016,6 +1028,7 @@ def somatic_interactions(
         parameters.update(
             {
                 "burden_strata": burden_strata,
+                "burden_strata_actual": burden_strata_actual,
                 "strata_col": strata_col,
                 "burden_source": burden_source,
                 "test_method": test_method,
@@ -1041,11 +1054,30 @@ def somatic_interactions(
     _warn_interaction_pitfalls(
         result,
         n_samples=binary.shape[1],
-        burden_adjusted=burden_strata is not None,
+        burden_adjusted=burden_strata is not None and burden_strata_actual > 1,
         stacklevel=_warning_stacklevel + 1,
     )
     result = result.sort_values("adjusted_p_value", na_position="last")
     return attach_provenance(result, provenance)
+
+
+def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -> None:
+    """Warn that tied burdens left fewer strata than ``burden_strata``."""
+    import warnings
+
+    if actual > 1:
+        consequence = "the burden adjustment is coarser than requested"
+    else:
+        consequence = "the test is not adjusted for mutation burden"
+    warnings.warn(
+        f"burden_strata={requested} produced only {actual} burden bin(s) "
+        "because many samples share the same mutation burden (samples with equal "
+        f"burden are never split); {consequence}. If "
+        "this table holds only a few genes, set "
+        'sample_metadata["mutations_count"] to the burden over all genes.',
+        UserWarning,
+        stacklevel=stacklevel,
+    )
 
 
 def _warn_interaction_pitfalls(

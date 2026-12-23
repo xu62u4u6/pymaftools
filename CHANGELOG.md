@@ -143,10 +143,13 @@ removal release.
   (and `table.plot.somatic_interactions(...)`) replaces Fisher's exact test
   with a Mantel-Haenszel test over mutation-burden quantiles and/or a
   `sample_metadata` column. Burden is `sample_metadata["mutations_count"]` when
-  present, so it survives feature subsetting. On 846 TCGA lung samples the top
-  15 genes go from 102/105 significant co-occurrences (Fisher) to 10/105
-  (burden quartiles) and 3/105 (plus LUAD/LUSC). Default calls are unchanged;
-  results gain `test_method` and `n_strata` columns.
+  present, so it survives feature subsetting. Samples with equal burden always
+  share a stratum, so results do not depend on sample order; when ties leave
+  fewer strata than requested, a warning is issued and provenance records both
+  numbers. On 846 TCGA lung samples the top 15 genes go from 102/105
+  significant co-occurrences (Fisher) to 10/105 (burden quartiles) and 3/105
+  (plus LUAD/LUSC). Default calls are unchanged; results gain `test_method`
+  and `n_strata` columns.
 
 ### 📥 MAF input compatibility
 

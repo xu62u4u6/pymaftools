@@ -2196,7 +2196,9 @@ class PivotTable(pd.DataFrame):
             Stratify by this many quantile bins of per-sample mutation burden
             (mutated features per sample across the whole table) and use a
             Mantel-Haenszel test instead of Fisher's exact test. Removes
-            co-occurrence driven only by hypermutated samples.
+            co-occurrence driven only by hypermutated samples. Samples with
+            equal burden share a bin; if ties leave fewer bins than requested, a
+            warning is issued and the provenance records both numbers.
         strata_col : str or None, default None
             ``sample_metadata`` column (e.g. subtype) to stratify by, alone or
             combined with ``burden_strata``.
