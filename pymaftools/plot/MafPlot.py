@@ -37,6 +37,9 @@ class MafPlot:
     def compare_cohorts(self, other, **kwargs):
         """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.compare_cohorts`.
 
+        ``odds_ratio`` above 1 means the gene is mutated more often in this
+        cohort than in ``other``.
+
         .. deprecated:: 0.6.0
             Use :meth:`MAF.compare_cohorts`.
         """
@@ -46,7 +49,12 @@ class MafPlot:
         return self.maf.compare_cohorts(other, **kwargs)
 
     def forest(self, compare_result, **kwargs):
-        """Draw a forest-style plot from ``compare_cohorts`` output."""
+        """Draw a forest-style plot from ``compare_cohorts`` output.
+
+        ``odds_ratio`` above 1 (right of the dashed line) favours the first
+        cohort, i.e. the MAF ``compare_cohorts`` was called on; below 1 the
+        other. Both sides are labelled with the cohort names.
+        """
         from .wes import plot_cohort_comparison_forest
 
         return plot_cohort_comparison_forest(compare_result, **kwargs)

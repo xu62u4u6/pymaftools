@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from itertools import combinations
 
 import numpy as np
@@ -13,6 +14,7 @@ from ..core.maf_io import label_missing_classes
 from ..provenance import (
     Provenance,
     attach_provenance,
+    get_provenance,
     provenance_for_table,
     sample_universe,
     table_inputs,
@@ -1333,7 +1335,13 @@ def compare_cohorts(
     name1: str | None = None,
     name2: str | None = None,
 ) -> pd.DataFrame:
-    """Compare gene mutation frequencies between two MAF cohorts."""
+    """Compare gene mutation frequencies between two MAF cohorts.
+
+    ``odds_ratio`` is the odds of a sample being mutated in ``cohort1_maf``
+    divided by the odds in ``cohort2_maf``: above 1 the gene is mutated more
+    often in the first cohort, below 1 in the second. ``0`` and ``inf`` are
+    reported as such (no continuity correction).
+    """
     if cohort1_name is not None and name1 is not None:
         raise ValueError(
             f"Cannot pass both cohort1_name={cohort1_name!r} and legacy alias "
@@ -1455,12 +1463,84 @@ def compare_cohorts(
     return attach_provenance(result, provenance)
 
 
+def _compared_cohort_names(compare_result: pd.DataFrame) -> tuple[str, str] | None:
+    """``(cohort1, cohort2)`` from the provenance record, if there is one.
+
+    Column names are not used: a reordered table would swap the two sides.
+    """
+    record = get_provenance(compare_result)
+    if not record or record["analysis"] != "compare_cohorts":
+        return None
+    parameters = record["parameters"]
+    return parameters["cohort1_name"], parameters["cohort2_name"]
+
+
+def _label_odds_ratio_sides(fig, ax, cohort1_name: str, cohort2_name: str) -> None:
+    """Name the favoured cohort on each side of the OR = 1 line.
+
+    Widens the log x axis where needed so both names fit inside it. Names wider
+    than the axes are left out, with a warning that states the direction.
+    """
+    offset_points = 4
+    labels = [
+        ax.annotate(
+            text,
+            xy=(1, 1),
+            xycoords=ax.get_xaxis_transform(),
+            xytext=(direction * offset_points, 3),
+            textcoords="offset points",
+            ha=alignment,
+            va="bottom",
+            fontsize=8,
+            annotation_clip=False,
+        )
+        for text, direction, alignment in (
+            (f"\u2190 higher in {cohort2_name}", -1, "right"),
+            (f"higher in {cohort1_name} \u2192", 1, "left"),
+        )
+    ]
+    for label in labels:
+        label.set_in_layout(False)
+    fig.draw_without_rendering()
+    axes_width = ax.get_window_extent().width
+    offset_pixels = offset_points * fig.dpi / 72.0
+    left_share, right_share = (
+        (label.get_window_extent().width + offset_pixels) / axes_width
+        for label in labels
+    )
+    if left_share + right_share >= 1:
+        for label in labels:
+            label.remove()
+        warnings.warn(
+            "Cohort names do not fit above the plot, so the sides of OR = 1 are "
+            f"not labelled: an odds ratio above 1 favours {cohort1_name!r} (right "
+            f"of the line), below 1 favours {cohort2_name!r} (left). Pass a wider "
+            "figsize, e.g. figsize=(12, 6), or shorter cohort1_name/cohort2_name "
+            "to compare_cohorts().",
+            UserWarning,
+            stacklevel=3,
+        )
+        return
+    ax.set_title(ax.get_title(), pad=18)  # room for the names under the title
+    fig.tight_layout()
+    low, high = np.log10(ax.get_xlim())
+    span = max(high - low, high / (1 - left_share), -low / (1 - right_share))
+    ax.set_xlim(10 ** min(low, -left_share * span), 10 ** max(high, right_share * span))
+
+
 def plot_cohort_comparison_forest(
     compare_result: pd.DataFrame,
     top: int = 20,
     figsize=(7, 6),
 ):
-    """Draw cohort-comparison odds ratios as a forest-style plot."""
+    """Draw cohort-comparison odds ratios as a forest-style plot.
+
+    An odds ratio above 1 (right of the dashed line) means the gene is mutated
+    more often in the first cohort of :func:`compare_cohorts`, below 1 in the
+    second; both sides are labelled with the cohort names. Without a
+    provenance record, or when the names are too long for ``figsize``, the plot
+    is drawn without those labels, with a warning.
+    """
     import matplotlib.pyplot as plt
 
     from . import style
@@ -1489,7 +1569,6 @@ def plot_cohort_comparison_forest(
     )
     data.loc[data["plot_odds_ratio"].eq(0), "plot_odds_ratio"] = lower_cap
     data = data.iloc[::-1]
-    capped = data["odds_ratio"].apply(lambda v: not np.isfinite(v) or v == 0)
     fdr = -np.log10(data["adjusted_p_value"].clip(lower=np.finfo(float).tiny))
     fdr_max = float(fdr.max()) if len(fdr) else 1.0
     fdr_max = max(fdr_max, 1e-6)
@@ -1506,28 +1585,45 @@ def plot_cohort_comparison_forest(
         linewidths=0.5,
         zorder=3,
     )
-    # Mark genes whose odds ratio was infinite/zero (capped to the axis edge).
-    if capped.any():
-        ax.scatter(
-            data.loc[capped, "plot_odds_ratio"],
-            data.loc[capped, "gene"],
-            marker=">",
-            color=style.ACCENT_2,
-            s=55,
-            zorder=4,
-            label="OR = inf/0 (capped)",
-        )
+    # Mark genes whose odds ratio was zero/infinite (capped to the axis edge),
+    # pointing the way the true value lies.
+    for capped, marker, label in (
+        (data["odds_ratio"].eq(0), "<", "OR = 0 (capped)"),
+        (np.isinf(data["odds_ratio"]), ">", "OR = inf (capped)"),
+    ):
+        if capped.any():
+            ax.scatter(
+                data.loc[capped, "plot_odds_ratio"],
+                data.loc[capped, "gene"],
+                marker=marker,
+                color=style.ACCENT_2,
+                s=55,
+                zorder=4,
+                label=label,
+            )
+    if ax.get_legend_handles_labels()[0]:
         ax.legend(loc="lower right", fontsize=8, frameon=False)
     ax.axvline(1, color=style.SPINE_COLOR, linestyle="--", linewidth=1, zorder=1)
     ax.set_xscale("log")
     ax.set_xlabel("Odds ratio")
     ax.set_ylabel("Gene")
+    cohort_names = _compared_cohort_names(compare_result)
     ax.set_title("Differentially Mutated Genes")
     style.style_axes(ax)
     style.add_vertical_colorbar(
         ax, style.SEQUENTIAL_CMAP, 0.0, fdr_max, label="-log10 FDR"
     )
     fig.tight_layout()
+    if cohort_names:
+        _label_odds_ratio_sides(fig, ax, *cohort_names)
+    else:
+        warnings.warn(
+            "compare_result records no cohort names, so the sides of OR = 1 are "
+            "not labelled. Pass the DataFrame returned by "
+            "maf.compare_cohorts(other, cohort1_name=..., cohort2_name=...).",
+            UserWarning,
+            stacklevel=2,
+        )
     return fig
 
 

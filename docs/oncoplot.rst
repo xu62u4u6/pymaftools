@@ -280,7 +280,8 @@ recurrent genes, give the rows **meaningful groups** (here, exon-size bands), an
 let ``render()`` **auto-hide** the per-sample labels once there are too many to
 read. The refined capstone bins genes by **exon size** into row sections, splits
 columns by subtype with per-section frequency strips, adds an overall frequency
-bar, and a diverging ``log2OR`` strip ranking genes by LUAD-vs-LUSC enrichment.
+bar, and a diverging ``log2OR`` strip ranking genes by LUSC-vs-LUAD enrichment
+(positive values are enriched in LUSC).
 Grouping by size separates the huge "mutated-because-they're-long" passenger
 genes (TTN, MUC16, SYNE1) from compact recurrent drivers (TP53).
 

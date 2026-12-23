@@ -335,6 +335,12 @@ comparisons live directly on :class:`~pymaftools.core.MAF.MAF`:
    )
    fig = maf_luad.plot.forest(comparison, top=20)
 
+In ``comparison``, ``odds_ratio`` is the odds of a sample being mutated in the
+calling cohort (here LUAD) divided by the odds in ``other`` (LUSC): above 1 the
+gene is mutated more often in LUAD, below 1 in LUSC. The forest plot names each
+side of the 1.0 line. ``PivotTable.mutation_enrichment_test()`` uses the same
+direction: an ``odds_ratio`` above 1 favours ``group1`` over ``group2``.
+
 Multi-omics integration
 ------------------------
 

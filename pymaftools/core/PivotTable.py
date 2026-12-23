@@ -2096,6 +2096,10 @@ class PivotTable(pd.DataFrame):
         compared to another using either Chi-squared test or Fisher's exact test.
         Multiple testing correction is applied using the Benjamini-Hochberg method.
 
+        ``odds_ratio`` is the odds of being mutated in ``group1`` divided by the
+        odds in ``group2``: above 1 (``log2_odds_ratio`` above 0) the feature is
+        enriched in ``group1``, below 1 in ``group2``.
+
         Parameters
         ----------
         group_col : str
