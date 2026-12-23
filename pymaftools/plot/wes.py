@@ -9,6 +9,7 @@ import pandas as pd
 from scipy.stats import fisher_exact
 from statsmodels.stats.multitest import multipletests
 
+from ..core.maf_io import label_missing_classes
 from ..provenance import (
     Provenance,
     attach_provenance,
@@ -58,7 +59,8 @@ def mutation_burden_by_class(maf: pd.DataFrame) -> pd.DataFrame:
     """Return sample x variant-class mutation counts."""
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Variant_Classification"])
-    return pd.crosstab(maf[sample_col], maf["Variant_Classification"])
+    classes = label_missing_classes(maf["Variant_Classification"])
+    return pd.crosstab(maf[sample_col], classes)
 
 
 def top_mutated_genes(maf: pd.DataFrame, top: int = 20) -> pd.Series:
@@ -471,7 +473,7 @@ default "substitution"
                 "check Variant_Type, Reference_Allele, and Tumor_Seq_Allele2."
             )
     else:
-        data["_rainfall_class"] = data["Variant_Classification"]
+        data["_rainfall_class"] = label_missing_classes(data["Variant_Classification"])
         color_map = ColorManager.ALL_MUTATION_CMAP
         legend_title = "Mutation"
 

@@ -151,11 +151,12 @@ def _top_genes(table, top: int) -> list[dict[str, Any]]:
 
 def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
     from .core.MAF import MAF
+    from .core.maf_io import label_missing_classes
     from .provenance import session_info
 
     full = MAF.read_maf(args.maf, validate=args.validate)
     report = full.ingest_report
-    classes = full["Variant_Classification"].value_counts()
+    classes = label_missing_classes(full["Variant_Classification"]).value_counts()
     nonsynonymous = full.filter_maf(MAF.nonsynonymous_types)
     table = _gene_table(nonsynonymous, args)
     return {
