@@ -57,8 +57,7 @@ class ModelPlot(BasePlot):
         group_col : str, optional
             Column name for grouping. Default is ``'model'``.
         order : list[str] or None, optional
-            Order of groups. Defaults to
-            ``["SNV", "CNV-gene", "CNV-cluster", "STACK"]``.
+            Order of groups. Defaults to the sorted values of ``group_col``.
         palette : str, optional
             Color palette. Default is ``"Set2"``.
         test : str, optional
@@ -92,8 +91,6 @@ class ModelPlot(BasePlot):
         """
         if metrics is None:
             metrics = ["acc", "f1", "auc"]
-        if order is None:
-            order = ["SNV", "CNV-gene", "CNV-cluster", "STACK"]
 
         # 設定字體大小層次
         if title_fontsize is None:
@@ -111,7 +108,7 @@ class ModelPlot(BasePlot):
             axes = [axes]  # Make it iterable for single metric
 
         if order is None:
-            order = sorted(data[group_col].unique())
+            order = sorted(data[group_col].dropna().unique())
 
         for i, metric in enumerate(metrics):
             ax = axes[i]
@@ -395,6 +392,9 @@ class ModelPlot(BasePlot):
         """
         Convert importance data to PivotTable format.
 
+        Delegates to :func:`pymaftools.model.modelUtils.to_importance_table` so
+        visualisations and tabular summaries share the exact same aggregation.
+
         Parameters
         ----------
         all_importance_df : pd.DataFrame
@@ -405,20 +405,8 @@ class ModelPlot(BasePlot):
         Returns
         -------
         PivotTable
-            Sorted table with mean importance.
+            Sorted table with mean importance and selection frequency.
         """
-        # 選定 omic 資料並 pivot 成 feature × seed matrix
-        pivot_df = (
-            all_importance_df.query(f"model == '{omic}'")
-            .groupby(["seed", "feature"])["importance"]
-            .mean()
-            .unstack("seed")
-        )
+        from ..model.modelUtils import to_importance_table
 
-        # 建立 PivotTable 並計算平均
-        table = PivotTable(pivot_df)
-        table.feature_metadata["mean"] = table.mean(axis=1)
-
-        # 按平均重要性排序
-        sorted_table = table.sort_features(by="mean", ascending=False)
-        return sorted_table
+        return to_importance_table(all_importance_df, omic)

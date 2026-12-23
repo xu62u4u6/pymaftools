@@ -25,7 +25,9 @@ Before opening the release pull request:
 - [ ] `CHANGELOG.md` has a `Version X.Y.Z` section at the top.
 - [ ] Release-note links in that changelog section work outside the repository
       file view; prefer absolute URLs.
-- [ ] `.claude/skills/pymaftools/SKILL.md` reflects public API changes.
+- [ ] `pymaftools/ai_assets/skills/pymaftools/SKILL.md` and its references
+      reflect public API changes.
+- [ ] `pymaftools-ai list` and a project-scoped dry-run succeed.
 - [ ] `README.md` and `docs/` reflect public API changes.
 - [ ] `DATA_SOURCES.md` provenance and checksums cover bundled data changes.
 
@@ -41,6 +43,11 @@ tags whose commit is not reachable from `origin/main`.
 - [ ] Coverage is at least 60%.
 - [ ] Ruff lint and format checks pass.
 - [ ] Sphinx builds with warnings treated as errors.
+- [ ] LLM usability check: in a clean environment, using only `help()` and
+      error messages, an agent can load the example MAF, render and save an
+      oncoplot for the bundled 958-sample table (matrix visibly non-blank), run
+      somatic interactions, and run a two-group enrichment. No step may succeed
+      silently without output; every error must name the fix.
 - [ ] Merge only after all required checks pass.
 
 Optional local equivalents:

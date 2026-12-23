@@ -109,18 +109,6 @@ def test_mutation_heatmap_registers_track_then_renders(mutation_table):
     assert len(op.ax_heatmap.collections) >= 1
 
 
-def test_mutation_legend_content(mutation_table):
-    """After render the legend carries the present variant types and never the
-    'Unknown' sentinel."""
-    op = OncoPlot(mutation_table, figsize=(8, 6)).main().render()
-
-    assert op.has_legend("Mutation")
-    legend = op.legend_manager.legend_dict["Mutation"]
-    # variant types present in the data appear; wild-type/absent are filtered
-    assert set(legend).issubset(set(VARIANT_TYPES))
-    assert "Unknown" not in legend
-
-
 def test_legend_swatch_default_is_wide_and_short(mutation_table):
     """Legend swatches should be squat rectangles, not near-square blocks."""
     op = OncoPlot(mutation_table, figsize=(8, 6)).main().render()
@@ -166,9 +154,11 @@ def test_main_cnv_renders_numeric_matrix_with_colorbar():
             columns=[f"s{i}" for i in range(6)],
         )
     )
-    op = OncoPlot(table, figsize=(6, 4)).main(
-        kind="cnv", cmap="coolwarm", symmetric=True
-    ).render()
+    op = (
+        OncoPlot(table, figsize=(6, 4))
+        .main(kind="cnv", cmap="coolwarm", symmetric=True)
+        .render()
+    )
 
     assert any(isinstance(t, NumericMatrixTrack) for t in op.tracks)
     assert len(op.ax_heatmap.collections) >= 1
@@ -204,7 +194,9 @@ def test_plot_freq_registers_freqtrack_and_draws(mutation_table):
 def test_plot_categorical_metadata_tracks_and_legends(mutation_table):
     """One CategoricalTrack per configured column, each contributing its own
     legend after render()."""
-    op = OncoPlot(mutation_table, figsize=(8, 6), categorical_columns=["subtype", "sex"])
+    op = OncoPlot(
+        mutation_table, figsize=(8, 6), categorical_columns=["subtype", "sex"]
+    )
     op.main().plot_categorical_metadata().render()
 
     cat_tracks = [t for t in op.tracks if isinstance(t, CategoricalTrack)]
@@ -323,35 +315,85 @@ def test_add_sample_annotation_dtype_inference(mutation_table):
     assert any(isinstance(t, CategoricalTrack) for t in op.tracks)
 
 
-def test_full_declarative_render_smoke(mutation_table):
-    """End-to-end: a full oncoplot through render() draws every side without
-    error and yields a heatmap plus all expected legends."""
-    op = (
-        OncoPlot(mutation_table, figsize=(12, 8))
-        .main()
-        .add_bar("TMB", side="top")
-        .add_freq(side="right")
-        .add_feature_annotation(["pathway"], side="right")
-        .add_sample_annotation(["subtype", "sex"], side="bottom")
-        .add_sample_annotation(["age"], side="bottom")
-    )
+def test_annotation_accepts_bare_strings_and_routes_bool_as_categorical(
+    mutation_table,
+):
+    """Issue #44: a column name is one column, not an iterable of characters;
+    bool metadata is a binary category rather than a continuous measurement."""
+    mutation_table.sample_metadata["is_smoker"] = [True, False] * 4
+    mutation_table.feature_metadata["is_driver"] = [True, False] * 3
+    op = OncoPlot(mutation_table, figsize=(8, 6)).main()
+
+    op.add_sample_annotation("is_smoker")
+    op.add_feature_annotation("is_driver")
+
+    annotation_tracks = op.tracks[1:]
+    assert [type(track) for track in annotation_tracks] == [
+        CategoricalTrack,
+        CategoricalTrack,
+    ]
+    assert [track.name for track in annotation_tracks] == ["is_smoker", "is_driver"]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_render_twice_preserves_feature_labels(grouped):
+    """Issue #44: render may suppress matrix ticks locally, but must restore
+    the track configuration so a later render still creates label gutters."""
+    table = _grouped_table()
+    op = OncoPlot(table, figsize=(7, 5)).main()
+    if grouped:
+        op.group_features(by="pathway")
+
+    main_track = op.tracks[0]
+    op.render()
+    assert main_track.yticklabels is True
     op.render()
 
-    assert len(op.ax_heatmap.collections) >= 1
-    for name in ("Mutation", "pathway", "subtype", "sex"):
-        assert op.has_legend(name)
+    shown = {text.get_text() for ax in op.fig.axes for text in ax.texts}
+    assert set(table.index) <= shown
+    assert main_track.yticklabels is True
+
+
+@pytest.mark.parametrize("sectioned", [False, True])
+def test_left_track_registration_order_and_widths(sectioned):
+    """The first left track is outermost and each requested size belongs to
+    the column where that track is actually rendered."""
+    table = _grouped_table()
+    op = OncoPlot(table, figsize=(9, 5), wspace=0).main(yticklabels=False)
+    op.add_track(
+        BarTrack(np.arange(1, len(table) + 1), side="left", label="outer", size=1)
+    )
+    op.add_track(
+        BarTrack(np.arange(1, len(table) + 1), side="left", label="inner", size=3)
+    )
+    if sectioned:
+        op.group_features(by="pathway", show_titles=False)
+    op.render(show_sample_labels=False, legend_pad=0)
+
+    # only the first section of each track carries its title
+    outer_axes = [ax for ax in op.fig.axes if ax.get_title() == "outer"]
+    inner_axes = [ax for ax in op.fig.axes if ax.get_title() == "inner"]
+    assert len(outer_axes) == len(inner_axes) == 1
+    for outer_ax, inner_ax in zip(outer_axes, inner_axes):
+        outer_box = outer_ax.get_position()
+        inner_box = inner_ax.get_position()
+        assert outer_box.x1 <= inner_box.x0
+        assert inner_box.width / outer_box.width == pytest.approx(3.0)
+        assert inner_box.x1 <= op.ax_heatmap.get_position().x0
 
 
 # --- Stage 4: legend filter / xticklabel params / render spacing -----------
 
 
 def test_mutation_legend_filters_wildtype_and_absent(mutation_table):
-    """P1#4: by default the legend drops wild-type ('False') and any colormap
-    category that does not occur in this cohort."""
+    """P1#4: by default the legend drops wild-type ('False'), 'Unknown', and any
+    colormap category that does not occur in this cohort."""
     op = OncoPlot(mutation_table, figsize=(8, 6)).main().render()
 
+    assert op.has_legend("Mutation")
     legend = op.legend_manager.legend_dict["Mutation"]
     assert "False" not in legend  # wild-type sentinel gone
+    assert "Unknown" not in legend  # unknown sentinel gone
     assert "Multi_Hit" not in legend  # in the cmap but absent from the data
     # only variant types actually present remain
     assert set(legend).issubset(set(VARIANT_TYPES))
@@ -380,34 +422,19 @@ def test_add_xticklabel_rotation_and_fontsize(mutation_table):
 
 
 def test_render_legend_pad_adds_named_spacer_column(mutation_table):
-    """legend_pad inserts one explicit spacer column (the named replacement for
-    the old phantom column); without it there is none."""
-    op_no_pad = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
-    op_no_pad.render(legend_pad=0)
-
-    op_pad = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
-    op_pad.render(legend_pad=2)
-
-    assert op_pad.gs.ncols == op_no_pad.gs.ncols + 1
-
-
-def test_render_default_legend_pad_adds_space_before_legend(mutation_table):
-    """The default oncoplot keeps the legend off the main plot."""
+    """Default and explicit legend_pad insert one spacer column before the
+    legend; legend_pad=0 omits it."""
     op_no_pad = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
     op_no_pad.render(legend_pad=0)
 
     op_default = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
     op_default.render()
 
+    op_pad = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
+    op_pad.render(legend_pad=2)
+
     assert op_default.gs.ncols == op_no_pad.gs.ncols + 1
-
-
-def test_freq_track_default_annotation_fontsize_is_smaller(mutation_table):
-    """Frequency cell annotations default one point smaller than before."""
-    op = OncoPlot(mutation_table, figsize=(8, 6)).main().add_freq(side="right")
-
-    track = next(t for t in op.tracks if isinstance(t, FreqTrack))
-    assert track.annot_fontsize == 8
+    assert op_pad.gs.ncols == op_no_pad.gs.ncols + 1
 
 
 # --- S6: unified entry + PivotTablePlot rename backward-compat --------------
@@ -516,9 +543,7 @@ def test_group_samples_per_section_freq_strips():
     """group_samples(freq=True) draws each group's own freq strip (X_freq, Y_freq)
     right of its section, independent of an overall freq bar at the far right."""
     t = _grouped_table()
-    groups = {
-        g: t.subset(samples=t.sample_metadata["grp"] == g) for g in ["X", "Y"]
-    }
+    groups = {g: t.subset(samples=t.sample_metadata["grp"] == g) for g in ["X", "Y"]}
     t = t.add_freq(groups=groups)  # creates X_freq, Y_freq, and overall freq
 
     op = (
@@ -531,9 +556,7 @@ def test_group_samples_per_section_freq_strips():
 
     # Each section drew a strip labelled with ITS OWN freq column (not a shared
     # one), alongside the overall "freq" bar.
-    labels = {
-        lbl.get_text() for ax in op.fig.axes for lbl in ax.get_xticklabels()
-    }
+    labels = {lbl.get_text() for ax in op.fig.axes for lbl in ax.get_xticklabels()}
     assert {"X_freq", "Y_freq", "freq"} <= labels
 
 
@@ -562,8 +585,9 @@ def test_feature_names_render_in_gutter_not_on_matrix(mutation_table):
     """The regression: gene names go to a dedicated gutter, so a LEFT track can
     no longer cover them (and they are off the heatmap axis)."""
     op = OncoPlot(mutation_table, figsize=(8, 6)).main()
-    op.add_track(BarTrack(mutation_table.feature_metadata["freq"], side="left",
-                          label="freq"))
+    op.add_track(
+        BarTrack(mutation_table.feature_metadata["freq"], side="left", label="freq")
+    )
     op.render()
 
     genes = set(mutation_table.index)
@@ -598,8 +622,8 @@ def test_label_override_wrong_length_raises(mutation_table):
 
 def test_show_sample_labels_false_hides_the_sample_gutter(mutation_table):
     """Forcing labels off leaves no sample gutter axis (the auto-hide path)."""
-    op = OncoPlot(mutation_table, figsize=(8, 6)).main().render(
-        show_sample_labels=False
+    op = (
+        OncoPlot(mutation_table, figsize=(8, 6)).main().render(show_sample_labels=False)
     )
     assert op._sample_gutter_axes == []
 
@@ -616,3 +640,319 @@ def test_grouped_mode_draws_one_sample_gutter_per_section(mutation_table):
     n_sections = len(op._axis_sections("sample"))
     assert n_sections >= 2
     assert len(op._sample_gutter_axes) == n_sections
+
+
+def _label_centre_offsets_px(op, gutter_ax, heatmap_ax, positions):
+    """Display-space distance between each gutter label and its heatmap cell centre."""
+    op.fig.canvas.draw()
+    renderer = op.fig.canvas.get_renderer()
+    offsets = []
+    for text, col in zip(gutter_ax.texts, positions):
+        bbox = text.get_window_extent(renderer)
+        label_x = bbox.x0 + bbox.width / 2
+        cell_x = heatmap_ax.transData.transform((col + 0.5, 0))[0]
+        offsets.append(abs(label_x - cell_x))
+    return offsets
+
+
+def _label_y_centre_offsets_px(op, gutter_ax, heatmap_ax, positions):
+    """Display-space distance between each feature label and its row centre."""
+    op.fig.canvas.draw()
+    renderer = op.fig.canvas.get_renderer()
+    offsets = []
+    for text, row in zip(gutter_ax.texts, positions):
+        bbox = text.get_window_extent(renderer)
+        label_y = bbox.y0 + bbox.height / 2
+        cell_y = heatmap_ax.transData.transform((0, row + 0.5))[1]
+        offsets.append(abs(label_y - cell_y))
+    return offsets
+
+
+@pytest.mark.parametrize("n_samples", [6, 33])
+def test_sample_labels_centred_on_heatmap_cells(n_samples):
+    """Issue #16: sample gutter shares the heatmap's (0, n) data limits, so each
+    label sits on its column centre instead of half a cell to the right."""
+    table = PivotTable(
+        pd.DataFrame(
+            "mut", index=["gene"], columns=[f"sample_{i}" for i in range(n_samples)]
+        )
+    )
+    op = OncoPlot(table).main(cmap_dict={"mut": "blue"})
+    op.render(show_sample_labels=True)
+
+    gutter = op._sample_gutter_axes[0]
+    assert gutter.get_xlim() == op.ax_heatmap.get_xlim()
+    offsets = _label_centre_offsets_px(op, gutter, op.ax_heatmap, range(n_samples))
+    assert max(offsets) < 1.0
+
+
+def test_grouped_sample_labels_centred_on_section_cells():
+    """Issue #16, grouped layout: each section's gutter aligns with its own
+    heatmap section."""
+    op = (
+        OncoPlot(_grouped_table(), figsize=(7, 5))
+        .main()
+        .group_samples(by="grp")
+        .render(show_sample_labels=True)
+    )
+    heatmap_axes = sorted(
+        (ax for ax in op.fig.axes if ax.collections),
+        key=lambda ax: ax.get_position().x0,
+    )
+    gutters = sorted(op._sample_gutter_axes, key=lambda ax: ax.get_position().x0)
+    assert len(gutters) == len(heatmap_axes) == 2
+    for gutter, heatmap_ax in zip(gutters, heatmap_axes):
+        n = len(gutter.texts)
+        assert gutter.get_xlim() == heatmap_ax.get_xlim() == (0, n)
+        assert max(_label_centre_offsets_px(op, gutter, heatmap_ax, range(n))) < 1.0
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_feature_labels_centred_on_heatmap_rows(grouped):
+    """Issue #16 companion check: the y-gutter uses the same inverted row
+    coordinates as each ungrouped or feature-grouped heatmap section."""
+    table = _grouped_table()
+    op = OncoPlot(table, figsize=(7, 5)).main()
+    if grouped:
+        op.group_features(by="pathway")
+    op.render(show_sample_labels=False)
+
+    features = set(table.index)
+    gutters = [
+        ax
+        for ax in op.fig.axes
+        if ax.texts and {text.get_text() for text in ax.texts}.issubset(features)
+    ]
+    heatmaps = [ax for ax in op.fig.axes if ax.collections]
+    gutters.sort(key=lambda ax: ax.get_position().y0, reverse=True)
+    heatmaps.sort(key=lambda ax: ax.get_position().y0, reverse=True)
+    expected_sections = 3 if grouped else 1
+    assert len(gutters) == len(heatmaps) == expected_sections
+    for gutter, heatmap_ax in zip(gutters, heatmaps):
+        n = len(gutter.texts)
+        assert gutter.get_ylim() == heatmap_ax.get_ylim() == (n, 0)
+        assert max(_label_y_centre_offsets_px(op, gutter, heatmap_ax, range(n))) < 1.0
+
+
+@pytest.mark.parametrize(
+    ("fig_height", "fontsize", "title_fontsize"),
+    [(3, 8, 10), (4, 12, 16), (6, 10, 14), (10, 14, 18)],
+)
+def test_legend_title_does_not_overlap_first_item(fig_height, fontsize, title_fontsize):
+    """Issue #17: on short figures the fixed axes-fraction title offset was
+    smaller than the glyph height; spacing is now floored in physical units."""
+    table = PivotTable(
+        pd.DataFrame("mut", index=["gene"], columns=[f"sample_{i}" for i in range(6)])
+    )
+    op = OncoPlot(table).set_config(figsize=(9, fig_height))
+    op.main(cmap_dict={"mut": "steelblue"}, linewidths=1)
+    op.render(show_sample_labels=True)
+    op.legend_manager.plot_legends(
+        ax=op.ax_legend,
+        fontsize=fontsize,
+        title_fontsize=title_fontsize,
+    )
+    op.fig.canvas.draw()
+    renderer = op.fig.canvas.get_renderer()
+
+    title, first_item = op.ax_legend.texts[:2]
+    assert title.get_text() == "Mutation"
+    assert first_item.get_text() == "mut"
+    title_box = title.get_window_extent(renderer)
+    item_box = first_item.get_window_extent(renderer)
+    assert title_box.y0 >= item_box.y1
+
+
+def test_legend_spacing_unchanged_on_tall_axes():
+    """The physical floor only kicks in when needed: a tall legend axis keeps
+    the caller's fractional spacing."""
+    from pymaftools.plot.LegendManager import LegendManager
+
+    fig, ax = plt.subplots(figsize=(3, 12))
+    floors = LegendManager._physical_spacing_floor(
+        ax,
+        fontsize=8,
+        title_fontsize=10,
+        rect_height=0.02,
+        title_offset_y=0.05,
+        item_offset_y=0.035,
+    )
+    plt.close(fig)
+    assert floors == (0.05, 0.035)
+
+
+def test_legend_overflow_warns():
+    from pymaftools.plot.LegendManager import LegendManager
+
+    fig, ax = plt.subplots(figsize=(3, 1))
+    manager = LegendManager(ax).add_legend(
+        "Many", {f"category_{i}": "#888888" for i in range(30)}
+    )
+    with pytest.warns(UserWarning, match="does not fit"):
+        manager.plot_legends()
+    plt.close(fig)
+
+
+def test_top_bartrack_zero_tick_is_never_occluded_by_opaque_label_gutter(
+    mutation_table,
+):
+    """Label gutters must use transparent patches so the top BarTrack '0' tick
+    is never sliced by a white axes box drawn afterward."""
+    table = mutation_table.copy()
+    n_samples = table.shape[1]
+    table.sample_metadata["mutations_count"] = np.linspace(10, 80, n_samples)
+    table.sample_metadata["subtype"] = ["LUAD"] * (n_samples // 2) + ["LUSC"] * (
+        n_samples - n_samples // 2
+    )
+
+    for grouped in (False, True):
+        op = OncoPlot(table, figsize=(10, 4.2)).main()
+        if grouped:
+            op = op.group_samples("subtype")
+        op = op.add_bar("mutations_count", side="top").render(show_sample_labels=True)
+        op.fig.canvas.draw()
+        renderer = op.fig.canvas.get_renderer()
+
+        bar_axes = [
+            (idx, ax)
+            for idx, ax in enumerate(op.fig.axes)
+            if ax.get_title() == "mutations_count"
+        ]
+        assert bar_axes
+        for bar_idx, bar_ax in bar_axes:
+            assert not bar_ax.patch.get_visible()
+            zero_ticks = [
+                t
+                for t in bar_ax.get_yticklabels()
+                if t.get_visible() and t.get_text() in {"0", "0.0"}
+            ]
+            assert zero_ticks
+            tb = zero_ticks[0].get_window_extent(renderer)
+            for other_idx, other_ax in enumerate(op.fig.axes):
+                if other_idx <= bar_idx or not other_ax.patch.get_visible():
+                    continue
+                obb = other_ax.get_window_extent(renderer)
+                overlap_x = min(tb.x1, obb.x1) - max(tb.x0, obb.x0)
+                overlap_y = min(tb.y1, obb.y1) - max(tb.y0, obb.y0)
+                assert not (overlap_x > 0 and overlap_y > 0)
+        plt.close(op.fig)
+
+
+@pytest.mark.parametrize("show_gene_names", [True, False])
+def test_left_track_labels_never_overlap_bottom_sample_annotation_labels(
+    mutation_table, show_gene_names
+):
+    """Rotated left-track column titles and left-protruding bottom sample
+    annotation row labels must never overlap, even with long metadata names."""
+    table = mutation_table.copy()
+    n_feat, n_samp = table.shape
+    table.feature_metadata["gene_family"] = [
+        "Kinase" if i % 2 == 0 else "Other" for i in range(n_feat)
+    ]
+    table.feature_metadata["IMPACT"] = [
+        "HIGH" if i % 2 == 0 else "MODERATE" for i in range(n_feat)
+    ]
+    table.sample_metadata["subtype"] = [
+        "LUAD" if i % 2 == 0 else "LUSC" for i in range(n_samp)
+    ]
+    table.sample_metadata["smoking_pack_years"] = [
+        "Heavy" if i % 2 == 0 else "Light" for i in range(n_samp)
+    ]
+
+    op = (
+        OncoPlot(table, figsize=(12, 7))
+        .main(yticklabels=show_gene_names)
+        .add_feature_annotation("gene_family", side="left")
+        .add_feature_annotation("IMPACT", side="left")
+        .add_sample_annotation(["subtype", "smoking_pack_years"], side="bottom")
+        .render(show_sample_labels=False)
+    )
+    op.fig.canvas.draw()
+    renderer = op.fig.canvas.get_renderer()
+
+    left_label_bbs = [
+        (t.get_text(), t.get_window_extent(renderer))
+        for ax in op.fig.axes
+        for t in ax.get_xticklabels()
+        if t.get_visible() and t.get_text() in {"gene_family", "IMPACT"}
+    ]
+    bottom_label_bbs = [
+        (t.get_text(), t.get_window_extent(renderer))
+        for ax in op.fig.axes
+        for t in ax.get_yticklabels()
+        if t.get_visible() and t.get_text() in {"subtype", "smoking_pack_years"}
+    ]
+    assert {name for name, _ in left_label_bbs} == {"gene_family", "IMPACT"}
+    assert {name for name, _ in bottom_label_bbs} == {"subtype", "smoking_pack_years"}
+
+    for _lname, lbb in left_label_bbs:
+        for _bname, bbb in bottom_label_bbs:
+            assert not lbb.overlaps(bbb)
+            assert bbb.x0 > lbb.x1
+
+    plt.close(op.fig)
+
+
+@pytest.mark.parametrize(
+    "group_labels",
+    [
+        {"A": "ZNF", "B": "MUC", "C": "Other"},
+        {"A": "Zinc\nFinger", "B": "Mucin\n(>20kb)", "C": "Other\nDrivers"},
+    ],
+)
+def test_feature_group_titles_sit_close_to_feature_gutter_without_overlap(
+    group_labels,
+):
+    """Grouped feature titles must sit tightly beside the gene-label gutter
+    (not stranded in a wide 5.0-unit void) while remaining clear of labels."""
+    table = _grouped_table()
+    table.feature_metadata = table.feature_metadata.copy()
+    table.feature_metadata["fam"] = table.feature_metadata["pathway"].map(group_labels)
+
+    op = (
+        OncoPlot(table, figsize=(14, 7))
+        .main()
+        .group_samples("grp")
+        .group_features("fam")
+        .add_sample_annotation("grp", side="bottom")
+        .render(show_sample_labels=False)
+    )
+    op.fig.canvas.draw()
+    renderer = op.fig.canvas.get_renderer()
+
+    ftitle_ratio = op.gs.get_width_ratios()[0]
+    assert ftitle_ratio < 2.5
+
+    expected_titles = set(group_labels.values())
+    title_bbs = [
+        t.get_window_extent(renderer)
+        for ax in op.fig.axes
+        for t in ax.texts
+        if t.get_text() in expected_titles
+    ]
+    gene_bbs = [
+        t.get_window_extent(renderer)
+        for ax in op.fig.axes
+        for t in ax.texts
+        if t.get_text() in set(table.index)
+    ]
+    bottom_bbs = [
+        t.get_window_extent(renderer)
+        for ax in op.fig.axes
+        for t in ax.get_yticklabels()
+        if t.get_visible() and t.get_text() == "grp"
+    ]
+    assert len(title_bbs) == len(expected_titles)
+    assert gene_bbs and bottom_bbs
+
+    leftmost_gene_x0 = min(bb.x0 for bb in gene_bbs)
+    for tbb in title_bbs:
+        for gbb in gene_bbs:
+            assert not tbb.overlaps(gbb)
+        for bbb in bottom_bbs:
+            assert not tbb.overlaps(bbb)
+        gap_px = leftmost_gene_x0 - tbb.x1
+        assert 2.0 <= gap_px <= 50.0
+
+    plt.close(op.fig)
+

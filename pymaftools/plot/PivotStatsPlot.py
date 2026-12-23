@@ -13,6 +13,7 @@ from __future__ import annotations
 
 # Standard library imports
 from itertools import combinations
+import warnings
 
 # Third-party imports
 import matplotlib.pyplot as plt
@@ -25,7 +26,8 @@ from sklearn.decomposition import PCA
 from statannotations.Annotator import Annotator
 
 # Local imports
-from .BasePlot import BasePlot
+from .._deprecation import deprecated_alias, warn_deprecated
+from .BasePlot import BasePlot, raise_accessor_not_callable
 
 
 class PivotStatsPlot(BasePlot):
@@ -44,8 +46,8 @@ class PivotStatsPlot(BasePlot):
     Examples
     --------
     >>> # Using property accessor (recommended)
-    >>> pivot_table.plot.plot_pca_samples(color_col="subtype")
-    >>> pivot_table.plot.plot_boxplot_with_annot(test_col="TMB")
+    >>> pivot_table.plot.pca(color_col="subtype")
+    >>> pivot_table.plot.boxplot(test_col="TMB")
     >>> # Composite oncoplot via the same accessor
     >>> pivot_table.plot.oncoplot(figsize=(15, 10)).main().add_freq().render()
     """
@@ -61,34 +63,143 @@ class PivotStatsPlot(BasePlot):
         """
         super().__init__()  # Initialize BasePlot
         self.pivot_table = pivot_table
+        self._last_plot_summary: dict[str, object] = {}
 
-    def oncoplot(self, **kwargs):
+    def __call__(self, *args, **kwargs):
+        raise_accessor_not_callable(self, "table")
+
+    def _plot_summary(self, dpi: float) -> dict[str, object]:
+        """Domain summary for :meth:`BasePlot.summary` / ``save(summary=True)``."""
+        return dict(self._last_plot_summary)
+
+    def oncoplot(
+        self,
+        *,
+        figsize: tuple = (20, 15),
+        cmap: str | dict = "nonsynonymous",
+        line_color: str = "white",
+        ytick_fontsize: int = 10,
+        **kwargs,
+    ):
         """Create an :class:`~pymaftools.plot.OncoPlot.OncoPlot` for this table.
 
-        Unifies the entry point so the composite oncoplot is reachable from the
-        same ``table.plot`` accessor as the statistical plots, e.g.::
+        The returned object is empty until tracks are registered and
+        :meth:`~pymaftools.plot.OncoPlot.OncoPlot.render` is called; ``save()``
+        before ``render()`` raises.
 
-            table.plot.oncoplot(figsize=(15, 10)).main().add_freq().render()
+        Parameters
+        ----------
+        figsize : tuple, default (20, 15)
+            Figure size in inches.
+        cmap : str or dict, default "nonsynonymous"
+            Mutation colour map name from ``ColorManager`` or an explicit
+            ``{category: colour}`` dict.
+        line_color : str, default "white"
+            Cell gridline colour (gridlines thin out automatically for large
+            cohorts so cells stay visible).
+        ytick_fontsize : int, default 10
+            Gene-label font size.
+        **kwargs
+            Further ``OncoPlot.set_config`` options (``width_ratios``,
+            ``height_ratios``, ``wspace``, ``hspace``, ``categorical_columns``,
+            ``numeric_columns``).
 
-        ``**kwargs`` are forwarded to ``OncoPlot`` (e.g. ``figsize``, ``cmap``).
+        Examples
+        --------
+        Gene selection and frequencies are table operations, done before
+        plotting::
+
+            table = table.add_freq().sort_features(by="freq").head(20)
+            (table.plot.oncoplot(figsize=(15, 10))
+                .main()                      # mutation matrix (required)
+                .add_freq()                  # needs table.add_freq() above
+                .add_bar("mutations_count", side="top")
+                .render()                    # required before save()
+                .save("oncoplot.png"))
         """
         from .OncoPlot import OncoPlot
 
-        return OncoPlot(self.pivot_table, **kwargs)
+        if "top" in kwargs or "n_genes" in kwargs:
+            raise TypeError(
+                "oncoplot() does not select genes. Subset the table first, e.g. "
+                "`table.add_freq().sort_features(by='freq').head(20).plot.oncoplot()`."
+            )
+        return OncoPlot(
+            self.pivot_table,
+            figsize=figsize,
+            cmap=cmap,
+            line_color=line_color,
+            ytick_fontsize=ytick_fontsize,
+            **kwargs,
+        )
 
-    def somatic_interactions(self, **kwargs):
-        """Draw co-occurrence / mutual exclusivity heatmap for mutated genes."""
+    def somatic_interactions(
+        self,
+        top: int = 25,
+        alpha: float = 0.05,
+        figsize: tuple = (8, 7),
+        *,
+        burden_strata: int | None = None,
+        strata_col: str | None = None,
+    ):
+        """Draw the co-occurrence / mutual-exclusivity heatmap.
+
+        Thin wrapper over :func:`pymaftools.plot.wes.plot_somatic_interactions`;
+        statistics come from
+        :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`, so
+        the figure and the table never disagree.
+
+        Parameters
+        ----------
+        top : int, default 25
+            Number of most frequently mutated genes to test (all unordered pairs).
+        alpha : float, default 0.05
+            BH-FDR threshold for the ``*`` marks.
+        figsize : tuple, default (8, 7)
+            Figure size in inches.
+        burden_strata, strata_col : optional
+            Passed to
+            :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`
+            for a burden- and/or subtype-stratified Mantel-Haenszel test.
+
+        Returns
+        -------
+        tuple of (matplotlib.figure.Figure, pandas.DataFrame)
+            The figure and the same statistics table as
+            :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`.
+        """
         from .wes import plot_somatic_interactions
 
-        return plot_somatic_interactions(self.pivot_table, **kwargs)
+        fig, stats = plot_somatic_interactions(
+            self.pivot_table,
+            top=top,
+            alpha=alpha,
+            figsize=figsize,
+            burden_strata=burden_strata,
+            strata_col=strata_col,
+            _warning_stacklevel=3,
+        )
+        self.fig = fig
+        self._last_plot_summary = dict(getattr(fig, "pymaftools_summary", {}))
+        return fig, stats
 
-    def somatic_interactions_stats(self, **kwargs):
-        """Return pairwise co-occurrence / mutual exclusivity Fisher tests."""
+    def somatic_interactions_stats(self, top: int = 25, alpha: float = 0.05):
+        """Deprecated alias for :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`.
+
+        .. deprecated:: 0.6.0
+            Use :meth:`PivotTable.somatic_interactions`.
+        """
+        warn_deprecated(
+            "PivotTable.plot.somatic_interactions_stats()",
+            "PivotTable.somatic_interactions()",
+        )
         from .wes import somatic_interactions
 
-        return somatic_interactions(self.pivot_table, **kwargs)
+        return somatic_interactions(
+            self.pivot_table, top=top, alpha=alpha, _warning_stacklevel=3
+        )
 
-    def plot_boxplot_with_annot(
+    def boxplot(
         self,
         data: pd.DataFrame | None = None,
         group_col: str = "subtype",
@@ -176,13 +287,13 @@ class PivotStatsPlot(BasePlot):
         Examples
         --------
         >>> # Basic boxplot comparing TMB by subtype
-        >>> pivot_table.plot.plot_boxplot_with_annot(
+        >>> pivot_table.plot.boxplot(
         ...     test_col="TMB",
         ...     group_col="subtype"
         ... )
 
         >>> # Custom styling with specific order and colors
-        >>> pivot_table.plot.plot_boxplot_with_annot(
+        >>> pivot_table.plot.boxplot(
         ...     test_col="MSI",
         ...     group_col="subtype",
         ...     palette={"LUAD": "orange", "ASC": "green", "LUSC": "blue"},
@@ -194,7 +305,7 @@ class PivotStatsPlot(BasePlot):
         ... )
 
         >>> # Paired comparison (e.g., before/after treatment)
-        >>> pivot_table.plot.plot_boxplot_with_annot(
+        >>> pivot_table.plot.boxplot(
         ...     test_col="expression_level",
         ...     group_col="treatment_status",  # "before", "after"
         ...     xlabel="Treatment Status",
@@ -208,6 +319,25 @@ class PivotStatsPlot(BasePlot):
         if data is None:
             data = self.pivot_table.sample_metadata
 
+        available_cols = list(data.columns)
+        for param_name, col_name in [("group_col", group_col), ("test_col", test_col)]:
+            if col_name not in data.columns:
+                raise ValueError(
+                    f"{param_name}={col_name!r} not found in data. "
+                    f"Available columns: {available_cols}. "
+                    "Attach sample metadata with `table = table.add_sample_metadata(df)`."
+                )
+
+        # Check paired test requirements
+        if is_paired and pair_col is None:
+            raise ValueError("pair_col must be specified when is_paired=True")
+
+        if is_paired and pair_col is not None and pair_col not in data.columns:
+            raise ValueError(
+                f"pair_col={pair_col!r} not found in data. "
+                f"Available columns: {available_cols}."
+            )
+
         if ax is None:
             self.fig, ax = plt.subplots(figsize=(10, 6))
         else:
@@ -216,29 +346,35 @@ class PivotStatsPlot(BasePlot):
         if title is None:
             title = f"Boxplot of {test_col} by {group_col}"
 
-        # Check paired test requirements
-        if is_paired and pair_col is None:
-            raise ValueError("pair_col must be specified when is_paired=True")
-
         # Prepare data for paired tests if needed
         if is_paired and pair_col is not None:
-            # Validate that pair_col exists
-            if pair_col not in data.columns:
-                raise ValueError(f"Column '{pair_col}' not found in data")
-
             # For paired tests, we need to ensure we have complete pairs
             # Group by pair_col and keep only pairs that have both groups
             pair_groups = data.groupby(pair_col)
             valid_pairs = []
 
+            compared_groups = (
+                list(order)
+                if order is not None
+                else list(data[group_col].dropna().unique())
+            )
             for pair_id, pair_data in pair_groups:
-                groups_in_pair = pair_data[group_col].unique()
-                # Only keep pairs that have data for multiple groups
-                if len(groups_in_pair) > 1:
-                    valid_pairs.append(pair_data)
+                observed = pair_data.dropna(subset=[test_col])
+                # A paired test matches rows by position within each group, so
+                # every kept subject needs exactly one value in every group;
+                # otherwise statannotations pairs different subjects.
+                counts = observed[group_col].value_counts()
+                if all(counts.get(group, 0) == 1 for group in compared_groups):
+                    valid_pairs.append(
+                        observed[observed[group_col].isin(compared_groups)]
+                    )
 
             if valid_pairs:
-                data = pd.concat(valid_pairs, ignore_index=True)
+                data = (
+                    pd.concat(valid_pairs, ignore_index=True)
+                    .sort_values([group_col, pair_col], kind="stable")
+                    .reset_index(drop=True)
+                )
             else:
                 print(
                     "Warning: No valid paired samples found. Switching to unpaired test."
@@ -332,12 +468,27 @@ class PivotStatsPlot(BasePlot):
 
         style.style_axes(ax)
 
+        self._last_plot_summary = {
+            "plot_type": "boxplot",
+            "group_col": group_col,
+            "test_col": test_col,
+            "test": test,
+            "is_paired": bool(is_paired),
+            "groups": {str(k): int(v) for k, v in sample_counts.items()},
+        }
+
         # Save figure
         if save_path is not None:
             self.save(save_path, dpi=dpi, bbox_inches="tight", facecolor="white")
         return ax
 
-    def plot_pca_samples(
+    plot_boxplot_with_annot = deprecated_alias(
+        boxplot,
+        "PivotTable.plot.plot_boxplot_with_annot()",
+        "PivotTable.plot.boxplot()",
+    )
+
+    def pca(
         self,
         color_col: str = "subtype",
         shape_col: str | None = None,
@@ -429,12 +580,12 @@ class PivotStatsPlot(BasePlot):
         Examples
         --------
         >>> # Basic PCA plot with categorical colors
-        >>> pca_df, variance, pca_obj = pivot_table.plot.plot_pca_samples(
+        >>> pca_df, variance, pca_obj = pivot_table.plot.pca(
         ...     color_col="subtype"
         ... )
 
         >>> # PCA with numeric colors and shape encoding
-        >>> pca_df, variance, pca_obj = pivot_table.plot.plot_pca_samples(
+        >>> pca_df, variance, pca_obj = pivot_table.plot.pca(
         ...     color_col="TMB",  # numeric column
         ...     shape_col="subtype",  # categorical shapes
         ...     is_numeric=True,
@@ -442,7 +593,7 @@ class PivotStatsPlot(BasePlot):
         ... )
 
         >>> # PCA with both categorical color and shape encoding
-        >>> pca_df, variance, pca_obj = pivot_table.plot.plot_pca_samples(
+        >>> pca_df, variance, pca_obj = pivot_table.plot.pca(
         ...     color_col="subtype",
         ...     shape_col="sample_type",
         ...     palette={"LUAD": "red", "ASC": "green", "LUSC": "blue"}
@@ -451,20 +602,31 @@ class PivotStatsPlot(BasePlot):
         from .LegendManager import LegendManager
         from .ColorManager import ColorManager
 
+        # Validate metadata columns before running PCA so typos fail loudly
+        # with available columns rather than a cryptic downstream error.
+        available_cols = list(self.pivot_table.sample_metadata.columns)
+        if color_col not in self.pivot_table.sample_metadata.columns:
+            raise ValueError(
+                f"Column {color_col!r} not found in sample_metadata. "
+                f"Available columns: {available_cols}. "
+                "Attach metadata with `table = table.add_sample_metadata(df)`."
+            )
+        if (
+            shape_col is not None
+            and shape_col not in self.pivot_table.sample_metadata.columns
+        ):
+            raise ValueError(
+                f"Column {shape_col!r} not found in sample_metadata. "
+                f"Available columns: {available_cols}. "
+                "Attach metadata with `table = table.add_sample_metadata(df)`."
+            )
+
         # Calculate PCA result
-        pca_result_df, explained_variance, pca = self.pivot_table.PCA(
+        pca_result_df, explained_variance, pca = self.pivot_table.pca(
             to_binary=to_binary
         )
-
-        # Ensure color_col exists in sample_metadata
-        if color_col not in self.pivot_table.sample_metadata.columns:
-            raise ValueError(f"Column '{color_col}' not found in sample_metadata.")
         pca_result_df[color_col] = self.pivot_table.sample_metadata[color_col]
-
-        # Add shape_col if specified
         if shape_col is not None:
-            if shape_col not in self.pivot_table.sample_metadata.columns:
-                raise ValueError(f"Column '{shape_col}' not found in sample_metadata.")
             pca_result_df[shape_col] = self.pivot_table.sample_metadata[shape_col]
 
         # Create GridSpec layout for PCA plot and legend
@@ -488,9 +650,11 @@ class PivotStatsPlot(BasePlot):
 
         # Show warning if user specified is_numeric=True but data is not numeric
         if is_numeric and not is_actually_numeric:
-            print(
-                f"Warning: Column '{color_col}' contains non-numeric data but is_numeric=True. "
-                f"Treating as categorical data instead."
+            warnings.warn(
+                f"Column '{color_col}' contains non-numeric data but is_numeric=True. "
+                "Treating as categorical data instead.",
+                UserWarning,
+                stacklevel=2,
             )
 
         if is_actually_numeric:
@@ -510,6 +674,11 @@ class PivotStatsPlot(BasePlot):
 
                 # Plot with both numeric color and shape
                 scatter_objects = []
+                # One colour scale for every shape group: each scatter call
+                # would otherwise rescale to its own min/max while the single
+                # colorbar shows only the first group's range.
+                color_vmin = pca_result_df[color_col].min()
+                color_vmax = pca_result_df[color_col].max()
                 for shape_val in unique_shapes:
                     mask = pca_result_df[shape_col] == shape_val
                     subset = pca_result_df[mask]
@@ -519,6 +688,8 @@ class PivotStatsPlot(BasePlot):
                             subset["PC2"],
                             c=subset[color_col],
                             cmap=palette,
+                            vmin=color_vmin,
+                            vmax=color_vmax,
                             marker=shape_dict[shape_val],  # type: ignore
                             alpha=alpha,
                             s=s,
@@ -688,6 +859,16 @@ class PivotStatsPlot(BasePlot):
 
         style.style_axes(ax_pca)
 
+        self._last_plot_summary = {
+            "plot_type": "pca",
+            "n_samples": int(len(pca_result_df)),
+            "to_binary": bool(to_binary),
+            "color_col": color_col,
+            "shape_col": shape_col,
+            "is_numeric": bool(is_actually_numeric),
+            "explained_variance_ratio": [float(v) for v in explained_variance],
+        }
+
         # Save figure using BasePlot's save method
         if save_path is not None:
             self.save(save_path, dpi=dpi)
@@ -695,3 +876,9 @@ class PivotStatsPlot(BasePlot):
         plt.tight_layout()
         plt.show()
         return pca_result_df, explained_variance, pca
+
+    plot_pca_samples = deprecated_alias(
+        pca,
+        "PivotTable.plot.plot_pca_samples()",
+        "PivotTable.plot.pca()",
+    )

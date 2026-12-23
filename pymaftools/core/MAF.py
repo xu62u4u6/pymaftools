@@ -1,18 +1,159 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import warnings
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable
+from functools import lru_cache
+from importlib.resources import files
+from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 import pandas as pd
 
+from .._deprecation import DeprecatedClassAttribute, warn_deprecated
+from . import maf_io
 from .PivotTable import PivotTable
 from .SmallVariationTable import SmallVariationTable
 from .variant_groups import FUNCTIONAL_GROUP, FUNCTIONAL_ORDER
 
 if TYPE_CHECKING:
     from ..plot.MafPlot import MafPlot
+    from .SampleManifest import SampleManifest
+    from .TMBAudit import TMBAudit
+    from .VariantClassCountTable import VariantClassCountTable
+
+
+def _record_missing_classes(events: pd.DataFrame, *, stacklevel: int) -> pd.DataFrame:
+    """Label missing classes ``"Unknown"`` so a matrix cannot read them as wild type.
+
+    Returns ``events`` itself when nothing is missing, otherwise a copy, and
+    warns with the number of affected events that have a gene to be placed in.
+    """
+    if "Variant_Classification" not in events.columns:
+        return events
+    missing = maf_io.missing_class_mask(events["Variant_Classification"])
+    if not missing.any():
+        return events
+    if "Hugo_Symbol" in events.columns:
+        count = int((missing & events["Hugo_Symbol"].notna()).sum())
+    else:
+        count = int(missing.sum())
+    events = events.copy()
+    events["Variant_Classification"] = maf_io.label_missing_classes(
+        events["Variant_Classification"]
+    )
+    if count:
+        warnings.warn(
+            f"{count} event(s) have a missing or blank Variant_Classification; "
+            "they are counted as mutated with class 'Unknown'. Fill "
+            "Variant_Classification in the input (e.g. re-annotate with vcf2maf) "
+            "to classify them.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
+    return events
+
+
+@lru_cache(maxsize=1)
+def _load_variant_classification_aliases() -> dict[str, str]:
+    """Load non-GDC -> GDC Variant_Classification aliases from bundled JSON."""
+    payload = json.loads(
+        (
+            files("pymaftools") / "data" / "variant_classification_aliases.json"
+        ).read_text(encoding="utf-8")
+    )
+    return dict(payload.get("aliases", {}))
+
+
+def _composite_index(frame: pd.DataFrame, columns: list[str]) -> pd.Index:
+    """Join ``columns`` into a ``"|"``-separated string index.
+
+    Column-wise equivalent of
+    ``frame[columns].apply(lambda row: "|".join(row.astype(str)), axis=1)``:
+    every column is converted with ``astype(str)`` (so ``<NA>`` and ``Int64``
+    coordinates render exactly as before) and the columns are concatenated
+    once, instead of building a Series per row. About 3x faster on large
+    cohorts; the resulting labels are identical.
+    """
+    parts = [frame[column].astype(str) for column in columns]
+    if not parts:
+        raise ValueError("At least one column is required to build the index.")
+    joined = parts[0].str.cat(parts[1:], sep="|") if len(parts) > 1 else parts[0]
+    return pd.Index(joined.to_numpy(dtype=object), dtype=object)
+
+
+def _chromosome_sort_key(chromosome: object) -> tuple[int, str]:
+    """Return a natural human-genome sort key for a chromosome label."""
+    label = str(chromosome)
+    normalized = label[3:] if label.lower().startswith("chr") else label
+    normalized = normalized.upper()
+    if normalized.isdigit() and 1 <= int(normalized) <= 22:
+        return (int(normalized), "")
+    special = {"X": 23, "Y": 24, "M": 25, "MT": 25}
+    return (special.get(normalized, 99), normalized)
+
+
+_VARIANT_KEY = [
+    "sample_ID",
+    "Chromosome",
+    "Start_Position",
+    "Reference_Allele",
+    "Tumor_Seq_Allele2",
+]
+"""Columns that identify one variant in one sample, whatever gene annotates it."""
+
+
+def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
+    """Return the index of rows repeating a variant already represented.
+
+    One row is retained per :data:`_VARIANT_KEY`; the choice depends only on
+    row content, never on row order (see :meth:`MAF.calculate_tmb_audit`).
+    """
+
+    def chromosome_name(label: object) -> object:
+        rank, name = _chromosome_sort_key(label)
+        return name if rank == 99 else rank
+
+    missing_columns = [c for c in _VARIANT_KEY if c not in events.columns]
+    if missing_columns:
+        raise ValueError(
+            f"MAF is missing column(s) {missing_columns} needed to recognise "
+            f"repeated variants for TMB. Required: {_VARIANT_KEY}. Add them, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    key = pd.DataFrame(events[_VARIANT_KEY])
+    incomplete = key.isna()
+    if incomplete.any().any():
+        raise ValueError(
+            f"{int(incomplete.any(axis=1).sum())} event(s) counted for TMB have "
+            "missing values in "
+            f"{incomplete.columns[incomplete.any()].tolist()}, so repeated variants "
+            "cannot be recognised. Fill or drop those rows, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    chromosomes = key["Chromosome"].astype(object)
+    key["Chromosome"] = chromosomes.map(
+        {label: chromosome_name(label) for label in chromosomes.unique()}
+    )
+
+    key = key[key.duplicated(keep=False)]
+    # Most damaging class first, then every column as text to break ties.
+    leading = [
+        column
+        for column in ("Variant_Classification", "Hugo_Symbol")
+        if column in events.columns
+    ]
+    others = sorted(set(events.columns) - set(leading), key=str)
+    text = events.loc[key.index, [*leading, *others]].astype(str)
+    ranking = [text[column] for column in text.columns]
+    if "Variant_Classification" in leading:
+        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        ranking.insert(0, group.map(FUNCTIONAL_ORDER.index))
+    ranked = pd.concat(ranking, axis=1, ignore_index=True)
+    ranked = ranked.sort_values(list(ranked.columns), kind="stable").index
+    return ranked[key.loc[ranked].duplicated(keep="first")]
 
 
 class MAF(pd.DataFrame):
@@ -22,6 +163,11 @@ class MAF(pd.DataFrame):
     Provides methods to read, filter, merge, and convert MAF data commonly
     used in cancer genomics pipelines.
     """
+
+    # Preserve builder-attached per-sample provenance as pandas propagates a
+    # MAF through filtering and concatenation.  Raw MAFs are not PivotTables,
+    # so this remains private until conversion to a gene-level table.
+    _metadata = ["_sample_metadata", "_ingest_report", "_sample_manifest"]
 
     index_col = [
         "Hugo_Symbol",
@@ -47,6 +193,7 @@ class MAF(pd.DataFrame):
         "Splice_Site",
         "Translation_Start_Site",
         "Nonstop_Mutation",
+        "Splice_Region",
         "3'UTR",
         "3'Flank",
         "5'UTR",
@@ -59,7 +206,11 @@ class MAF(pd.DataFrame):
     """list[str]: All recognised variant classification labels."""
 
     # Deprecated misspelling retained for callers written against <=0.4.
-    vaild_variant_classfication = valid_variant_classification
+    vaild_variant_classfication = DeprecatedClassAttribute(
+        "valid_variant_classification",
+        "MAF.vaild_variant_classfication",
+        "MAF.valid_variant_classification",
+    )
 
     nonsynonymous_types = [
         "Frame_Shift_Del",
@@ -110,6 +261,43 @@ class MAF(pd.DataFrame):
                     break
         return n
 
+    @staticmethod
+    def _detect_delimiter(
+        maf_path: str | os.PathLike,
+        *,
+        skiprows: int = 0,
+    ) -> str:
+        """Detect a comma- or tab-delimited MAF header.
+
+        Detection is deliberately limited to the two formats supported by
+        :meth:`read_maf`.  Inspecting the header instead of the data rows avoids
+        treating punctuation inside annotations as a delimiter.
+        """
+        path = os.fspath(maf_path)
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, mode="rt", encoding="utf-8") as handle:
+            for _ in range(skiprows):
+                next(handle, None)
+            header = next(handle, "").rstrip("\r\n")
+
+        if not header:
+            raise ValueError(f"MAF file '{maf_path}' has no column header.")
+
+        tab_count = header.count("\t")
+        comma_count = header.count(",")
+        if tab_count and not comma_count:
+            return "\t"
+        if comma_count and not tab_count:
+            return ","
+        if tab_count > comma_count:
+            return "\t"
+        if comma_count > tab_count:
+            return ","
+        raise ValueError(
+            f"Could not detect whether MAF file '{maf_path}' is comma- or "
+            "tab-delimited; pass sep=',' or sep='\\t' explicitly."
+        )
+
     @classmethod
     def read_maf(
         cls,
@@ -118,13 +306,36 @@ class MAF(pd.DataFrame):
         preffix: str = "",
         suffix: str = "",
         sample_col: str = "Tumor_Sample_Barcode",
+        sep: str | None = None,
+        *,
+        validate: Literal["strict", "warn", "off"] = "strict",
+        deduplicate: bool = False,
     ) -> MAF:
         """
         Read a MAF file and return a MAF object.
 
-        Leading comment lines (``#``-prefixed, such as the GDC
-        ``#version 2.4`` header) are detected and skipped automatically, so
-        files with zero, one, or many comment lines are all read correctly.
+        Inputs from GDC, cBioPortal, vcf2maf, Funcotator/Oncotator and
+        maftools example data are accepted.  Everything the reader detects or
+        changes is recorded in :attr:`MAF.ingest_report`
+        (``print(maf.ingest_report)``), so nothing is altered silently:
+
+        - leading ``#`` comment lines (GDC ``#version gdc-1.0.0``, Funcotator
+          ``##`` blocks) are skipped; ``.gz`` is decompressed; comma- or
+          tab-delimited headers are detected unless ``sep`` is given;
+        - case variants of standard columns are renamed
+          (``End_position`` -> ``End_Position``);
+        - identifier columns (sample barcodes, ``Chromosome``,
+          ``Hugo_Symbol``, alleles) are kept as text, so ``"001"`` stays
+          ``"001"`` and a chromosome column never mixes ``int`` and ``str``;
+          ``Start_Position``/``End_Position`` are nullable integers;
+        - a missing ``Tumor_Seq_Allele1`` is filled from
+          ``Reference_Allele`` (it is only used to build the row index).
+
+        Problems that would silently change results are audited: blank
+        ``Hugo_Symbol``, duplicate events, mixed genome builds, mixed
+        ``chr``/no-``chr`` naming and the legacy allele layout (alternate
+        allele in ``Tumor_Seq_Allele1``).  ``validate`` decides what happens
+        when one is found.
 
         Sample identity is resolved as follows:
 
@@ -137,7 +348,7 @@ class MAF(pd.DataFrame):
         Parameters
         ----------
         maf_path : str or os.PathLike
-            Path to the MAF file.
+            Path to the MAF file (optionally ``.gz``).
         sample_ID : str or None, default None
             Sample identifier to assign to all rows.  When ``None`` the
             ``sample_col`` column is used instead.
@@ -148,41 +359,147 @@ class MAF(pd.DataFrame):
         sample_col : str, default "Tumor_Sample_Barcode"
             Column holding the per-row sample identifier, used when
             ``sample_ID`` is ``None``.
+        sep : {``,`` , ``\\t``} or None, default None
+            Input delimiter. When ``None``, inspect the first non-comment
+            header line and detect comma- or tab-delimited input.
+        validate : {"strict", "warn", "off"}, default "strict"
+            ``"strict"`` raises :class:`MAFValidationError` listing every
+            problem found; ``"warn"`` loads the data unchanged and emits one
+            warning; ``"off"`` only records problems in the report.
+        deduplicate : bool, default False
+            Drop exact duplicate events (same sample, chromosome, gene,
+            positions and alleles) instead of reporting them as a problem.
 
         Returns
         -------
         MAF
-            A MAF DataFrame with a composite index built from ``index_col``.
+            A MAF DataFrame with a composite index built from ``index_col``
+            and the :class:`IngestReport` in :attr:`ingest_report`.
 
         Raises
         ------
         ValueError
-            If ``sample_ID`` is ``None`` and ``sample_col`` is not present.
+            If required columns are missing, or ``sample_ID`` is ``None`` and
+            ``sample_col`` is not present.
+        MAFValidationError
+            Under ``validate="strict"`` when an audited problem is found.
         """
-        skiprows = cls._count_leading_comment_lines(maf_path)
-        maf = cls(pd.read_csv(maf_path, skiprows=skiprows, sep="\t"))
+        if validate not in maf_io.VALIDATION_MODES:
+            raise ValueError(
+                f"validate must be one of {maf_io.VALIDATION_MODES}, got {validate!r}."
+            )
+        comment_lines = maf_io.read_leading_comments(maf_path)
+        skiprows = len(comment_lines)
+        detected_sep = cls._detect_delimiter(maf_path, skiprows=skiprows)
+        if sep is None:
+            sep = detected_sep
+        elif sep not in {",", "\t"}:
+            raise ValueError("sep must be ',' or '\\t'.")
+
+        header_columns = maf_io.split_header(
+            maf_io.read_header_line(maf_path, skiprows), sep
+        )
+        report = maf_io.IngestReport(
+            path=os.fspath(maf_path),
+            source=maf_io.detect_source(comment_lines, header_columns),
+            delimiter=sep,
+            comment_lines=skiprows,
+            renamed_columns=maf_io.resolve_column_aliases(header_columns),
+        )
+        report.record_fingerprint()
+        maf = cls(
+            maf_io.read_typed_table(
+                maf_path, skiprows=skiprows, sep=sep, header_columns=header_columns
+            )
+        )
+
+        if "Tumor_Seq_Allele1" not in maf.columns and "Reference_Allele" in maf.columns:
+            maf["Tumor_Seq_Allele1"] = maf["Reference_Allele"]
+            report.filled_columns["Tumor_Seq_Allele1"] = (
+                "copied from Reference_Allele (index only)"
+            )
+
         missing_index_columns = [
             column for column in cls.index_col if column not in maf.columns
         ]
         if missing_index_columns:
+            if sep != detected_sep:
+                expected = "comma" if detected_sep == "," else "tab"
+                received = "comma" if sep == "," else "tab"
+                raise ValueError(
+                    f"Delimiter mismatch for MAF file '{maf_path}': the header "
+                    f"appears {expected}-delimited, but sep selected {received}-"
+                    "delimited parsing. Remove sep to auto-detect it or pass the "
+                    "matching delimiter explicitly."
+                )
             raise ValueError(
                 f"MAF file '{maf_path}' is missing required column(s): "
-                f"{missing_index_columns}."
+                f"{missing_index_columns}. Required: {cls.index_col} "
+                "(Tumor_Seq_Allele1 may be absent if Reference_Allele is present)."
             )
         if sample_ID is not None:
             maf["sample_ID"] = f"{preffix}{sample_ID}{suffix}"
         elif sample_col in maf.columns:
-            maf["sample_ID"] = preffix + maf[sample_col].astype(str) + suffix
+            barcodes = maf[sample_col].astype(str)
+            placeholders = sorted(
+                set(barcodes.unique()) & maf_io.PLACEHOLDER_SAMPLE_IDS
+            )
+            report.placeholder_sample_ids = placeholders
+            maf["sample_ID"] = preffix + barcodes + suffix
         else:
             raise ValueError(
                 f"sample_ID not provided and column '{sample_col}' not found "
                 f"in {maf_path}; pass sample_ID explicitly or set sample_col."
             )
-        maf.index = maf.loc[:, cls.index_col].apply(
-            lambda row: "|".join(row.astype(str)), axis=1
-        )  # concat column
-        # maf = maf.filter_maf(cls.valid_variant_classification)
-        return cls(maf)
+
+        blank_genes = maf["Hugo_Symbol"].isin(maf_io.BLANK_GENE_VALUES)
+        maf.loc[blank_genes, "Hugo_Symbol"] = pd.NA
+
+        event_keys = ["sample_ID", "Chromosome", *cls.index_col]
+        if deduplicate:
+            present_keys = [key for key in event_keys if key in maf.columns]
+            duplicated = maf.duplicated(subset=present_keys)
+            report.dropped_duplicate_rows = int(duplicated.sum())
+            maf = maf.loc[~duplicated]
+
+        maf_io.audit_events(
+            maf,
+            report,
+            key_columns=event_keys,
+            known_classifications=cls.valid_variant_classification,
+        )
+        maf_io.summarize_issues(report, deduplicate=deduplicate)
+        report.n_rows = len(maf)
+        report.n_samples = int(maf["sample_ID"].nunique())
+
+        if report.issues and validate == "strict":
+            raise maf_io.MAFValidationError(
+                f"MAF file '{maf_path}' has input problem(s) that would change "
+                "results:\n  - "
+                + "\n  - ".join(report.issues)
+                + "\nFix the file, or pass validate='warn' to load it anyway "
+                "(see the error's .report for the full ingest report).",
+                report,
+            )
+        if report.issues and validate == "warn":
+            warnings.warn(
+                f"MAF file '{maf_path}' has input problem(s): "
+                + " | ".join(report.issues),
+                UserWarning,
+                stacklevel=2,
+            )
+
+        maf.index = _composite_index(maf, cls.index_col)
+        maf = cls(maf)
+        maf._ingest_report = report
+        maf._carry_input_fingerprint(maf)
+        return maf
+
+    @property
+    def ingest_report(self) -> maf_io.IngestReport | None:
+        """What :meth:`read_maf` detected, changed and found (``None`` for a
+        MAF built in memory)."""
+        return getattr(self, "_ingest_report", None)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """
@@ -225,6 +542,63 @@ class MAF(pd.DataFrame):
 
         return MafPlot(self)
 
+    @property
+    def sample_manifest(self) -> "SampleManifest | None":
+        """Optional sample universe attached by builders (e.g. ``TCGAMutationBuilder``)."""
+        return getattr(self, "_sample_manifest", None)
+
+    @sample_manifest.setter
+    def sample_manifest(self, value: "SampleManifest | None") -> None:
+        if value is not None:
+            from .SampleManifest import SampleManifest
+
+            if not isinstance(value, SampleManifest):
+                raise TypeError("sample_manifest must be a SampleManifest or None.")
+        self._sample_manifest = value
+
+    def normalize_variant_classifications(
+        self,
+        *,
+        aliases: dict[str, str] | None = None,
+        preserve_original_col: str | None = None,
+    ) -> MAF:
+        """Map non-GDC ``Variant_Classification`` aliases (e.g. Funcotator) to GDC labels.
+
+        Uses the bundled ``pymaftools/data/variant_classification_aliases.json``
+        table by default (mapping e.g. ``Start_Codon_SNP`` ->
+        ``Translation_Start_Site``, ``De_novo_Start_InFrame`` ->
+        ``In_Frame_Ins``), optionally merged with custom ``aliases``.
+
+        Parameters
+        ----------
+        aliases : dict of str to str, optional
+            Extra or overriding ``{source_label: canonical_label}`` mappings.
+        preserve_original_col : str, optional
+            If provided, copy the unmapped ``Variant_Classification`` values
+            into this column before normalizing.
+
+        Returns
+        -------
+        MAF
+            A copy with normalized ``Variant_Classification`` labels.
+        """
+        if "Variant_Classification" not in self.columns:
+            raise ValueError(
+                "MAF is missing required 'Variant_Classification' column; "
+                f"available columns: {list(self.columns)}."
+            )
+        mapping = _load_variant_classification_aliases()
+        if aliases:
+            mapping = {**mapping, **aliases}
+
+        normalized = self.copy()
+        if preserve_original_col is not None:
+            normalized[preserve_original_col] = normalized["Variant_Classification"]
+        normalized["Variant_Classification"] = normalized[
+            "Variant_Classification"
+        ].replace(mapping)
+        return normalized
+
     def filter_maf(self, mutation_types: list[str]) -> MAF:
         """
         Filter rows by variant classification.
@@ -239,7 +613,367 @@ class MAF(pd.DataFrame):
         MAF
             Filtered MAF containing only the specified mutation types.
         """
-        return self[self.Variant_Classification.isin(mutation_types)]
+        vc = self["Variant_Classification"]
+        keep_mask = vc.isin(mutation_types)
+        n_missing = int((~keep_mask & maf_io.missing_class_mask(vc)).sum())
+        if n_missing:
+            warnings.warn(
+                f"filter_maf() dropped {n_missing} event(s) with a missing or blank "
+                "Variant_Classification. To keep them, set their class to 'Unknown' "
+                "and include 'Unknown' in mutation_types.",
+                UserWarning,
+                stacklevel=2,
+            )
+        dropped_vc = vc[~keep_mask].dropna().astype(str)
+        if not dropped_vc.empty:
+            alias_map = _load_variant_classification_aliases()
+            target_set = set(mutation_types)
+            dropped_aliases = sorted(
+                label
+                for label in dropped_vc.unique()
+                if alias_map.get(label) in target_set
+            )
+            if dropped_aliases:
+                n_dropped = int(dropped_vc.isin(dropped_aliases).sum())
+                warnings.warn(
+                    f"filter_maf() dropped {n_dropped} event(s) with non-GDC "
+                    f"Variant_Classification alias(es) {dropped_aliases} that map "
+                    "to requested canonical classes. Call "
+                    "maf.normalize_variant_classifications() before filter_maf() "
+                    "to retain them.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return self[keep_mask]
+
+    @staticmethod
+    def _resolve_qc_series(
+        frame: pd.DataFrame,
+        kind: Literal["vaf", "depth", "gnomad"],
+        explicit_col: str | None = None,
+    ) -> pd.Series:
+        """Resolve a numeric VAF, depth, or population-AF Series from a MAF frame."""
+        if explicit_col is not None:
+            if explicit_col not in frame.columns:
+                raise ValueError(
+                    f"MAF is missing requested {kind} column {explicit_col!r}; "
+                    f"available columns: {list(frame.columns)}."
+                )
+            return pd.to_numeric(frame[explicit_col], errors="coerce")
+
+        if kind == "vaf":
+            if {"t_alt_count", "t_depth"}.issubset(frame.columns):
+                alt = pd.to_numeric(frame["t_alt_count"], errors="coerce")
+                depth = pd.to_numeric(frame["t_depth"], errors="coerce")
+                return alt / depth.where(depth > 0)
+            if {"t_alt_count", "t_ref_count"}.issubset(frame.columns):
+                alt = pd.to_numeric(frame["t_alt_count"], errors="coerce")
+                ref = pd.to_numeric(frame["t_ref_count"], errors="coerce")
+                total = alt + ref
+                return alt / total.where(total > 0)
+            for col in ("VAF", "t_vaf", "Tumor_VAF", "tumor_f"):
+                if col in frame.columns:
+                    return pd.to_numeric(frame[col], errors="coerce")
+            raise ValueError(
+                "Cannot compute VAF: no ('t_alt_count', 't_depth'/'t_ref_count') "
+                "or explicit tumor VAF ('VAF'/'t_vaf'/'Tumor_VAF'/'tumor_f') "
+                "columns found (generic 'AF' is ignored because VEP uses it for "
+                "population allele frequency). Pass vaf_col=... explicitly; "
+                f"available columns: {list(frame.columns)}."
+            )
+
+        if kind == "depth":
+            for col in ("t_depth", "DP", "depth", "Tumor_Depth"):
+                if col in frame.columns:
+                    return pd.to_numeric(frame[col], errors="coerce")
+            if {"t_alt_count", "t_ref_count"}.issubset(frame.columns):
+                alt = pd.to_numeric(frame["t_alt_count"], errors="coerce")
+                ref = pd.to_numeric(frame["t_ref_count"], errors="coerce")
+                return alt + ref
+            raise ValueError(
+                "Cannot determine read depth: no 't_depth'/'DP'/'depth' column or "
+                "('t_alt_count', 't_ref_count') columns found. Pass depth_col=... "
+                f"explicitly; available columns: {list(frame.columns)}."
+            )
+
+        for col in ("gnomAD_AF", "gnomADg_AF", "gnomADe_AF", "MAX_AF", "ExAC_AF"):
+            if col in frame.columns:
+                return pd.to_numeric(frame[col], errors="coerce")
+        raise ValueError(
+            "Cannot filter by population allele frequency: no 'gnomAD_AF'/"
+            "'gnomADg_AF'/'gnomADe_AF'/'MAX_AF'/'ExAC_AF' column found. Pass "
+            f"gnomad_col=... explicitly; available columns: {list(frame.columns)}."
+        )
+
+    def filter_events(
+        self,
+        *,
+        min_vaf: float | None = None,
+        min_depth: float | None = None,
+        max_gnomad_af: float | None = None,
+        vaf_col: str | None = None,
+        depth_col: str | None = None,
+        gnomad_col: str | None = None,
+    ) -> MAF:
+        """Filter MAF events by VAF, sequencing depth, and population allele frequency.
+
+        Missing values fail ``min_vaf`` and ``min_depth`` thresholds, whereas
+        missing/absent gnomAD allele frequencies are treated as unseen (``0.0``)
+        and retained under ``max_gnomad_af``.
+
+        Parameters
+        ----------
+        min_vaf : float, optional
+            Minimum tumor variant allele fraction (inclusive, in ``[0, 1]``).
+        min_depth : float, optional
+            Minimum tumor read depth (inclusive, ``>= 0``).
+        max_gnomad_af : float, optional
+            Maximum allowed population allele frequency (inclusive, in ``[0, 1]``).
+        vaf_col, depth_col, gnomad_col : str, optional
+            Explicit column names overriding standard MAF column auto-detection.
+
+        Returns
+        -------
+        MAF
+            Filtered MAF retaining events that pass every requested QC criterion.
+        """
+        if min_vaf is not None and not (0.0 <= min_vaf <= 1.0):
+            raise ValueError(f"min_vaf must be in [0, 1], got {min_vaf}.")
+        if min_depth is not None and min_depth < 0:
+            raise ValueError(f"min_depth must be >= 0, got {min_depth}.")
+        if max_gnomad_af is not None and not (0.0 <= max_gnomad_af <= 1.0):
+            raise ValueError(f"max_gnomad_af must be in [0, 1], got {max_gnomad_af}.")
+
+        keep = pd.Series(True, index=self.index)
+        if min_vaf is not None:
+            vaf = self._resolve_qc_series(self, "vaf", vaf_col)
+            keep &= vaf.notna() & (vaf >= min_vaf)
+        if min_depth is not None:
+            depth = self._resolve_qc_series(self, "depth", depth_col)
+            keep &= depth.notna() & (depth >= min_depth)
+        if max_gnomad_af is not None:
+            pop_af = self._resolve_qc_series(self, "gnomad", gnomad_col)
+            keep &= pop_af.isna() | (pop_af <= max_gnomad_af)
+        return self[keep]
+
+    def calculate_tmb_audit(
+        self,
+        sample_manifest: "SampleManifest",
+        *,
+        callable_mb_col: str = "callable_mb",
+        pass_col: str | None = None,
+        pass_values: tuple[object, ...] = ("PASS",),
+        somatic_col: str | None = None,
+        somatic_values: tuple[object, ...] = ("Somatic", "SOMATIC", True),
+        variant_classifications: list[str] | None = None,
+        genome_build_col: str | None = None,
+        expected_genome_build: str | None = None,
+        min_vaf: float | None = None,
+        min_depth: float | None = None,
+        max_gnomad_af: float | None = None,
+        vaf_col: str | None = None,
+        depth_col: str | None = None,
+        gnomad_col: str | None = None,
+        deduplicate: bool = True,
+    ) -> "TMBAudit":
+        """Calculate TMB with an event-level inclusion and exclusion ledger.
+
+        Unlike :meth:`PivotTable.calculate_tmb`, this method requires an
+        explicit sample universe and per-sample callable territory. Optional
+        event filters are applied before the numerator is counted, and every
+        excluded row retains a machine-readable reason.
+
+        Parameters
+        ----------
+        sample_manifest : SampleManifest
+            Complete sample universe. Eligible samples with zero events remain
+            in the output summary.
+        callable_mb_col : str, default "callable_mb"
+            Positive callable territory in megabases stored in the manifest.
+        pass_col, somatic_col : str, optional
+            Event columns used for quality and somatic-status filtering. A
+            named column is required to exist; no undocumented guessing occurs.
+        variant_classifications : list of str, optional
+            Allowed ``Variant_Classification`` values. For nonsynonymous TMB,
+            pass :attr:`MAF.nonsynonymous_types` explicitly.
+        genome_build_col, expected_genome_build : str, optional
+            Both must be provided together to enforce a single build.
+        min_vaf, min_depth, max_gnomad_af : float, optional
+            Optional event-level QC thresholds recorded in the ledger under
+            exclusion reasons ``"low_vaf"``, ``"low_depth"``, and
+            ``"population_af"``.
+        vaf_col, depth_col, gnomad_col : str, optional
+            Explicit column names for ``min_vaf``, ``min_depth``, and
+            ``max_gnomad_af``.
+        deduplicate : bool, default True
+            Count each variant once per sample. Rows with the same
+            ``sample_ID``, ``Chromosome``, ``Start_Position``,
+            ``Reference_Allele`` and ``Tumor_Seq_Allele2`` are one variant,
+            whichever genes or transcripts annotate it; ``chr1`` and ``1`` are
+            the same chromosome. ``False`` counts every row that passes the
+            filters.
+
+        Returns
+        -------
+        TMBAudit
+            Event ledger and per-sample TMB summary.
+
+        Raises
+        ------
+        ValueError
+            With ``deduplicate=True``, if one of the identity columns is absent
+            or is missing for an event that passes the filters.
+
+        Notes
+        -----
+        Duplicates are removed after all event filters, so a variant counts
+        when *any* of its annotation rows passes: a variant that is missense in
+        one gene and silent in an overlapping gene is one nonsynonymous
+        mutation. Among passing rows the ledger retains the most damaging
+        functional group (``variant_groups.FUNCTIONAL_ORDER``), then the
+        alphabetically first ``Variant_Classification`` and ``Hugo_Symbol``,
+        then the remaining columns compared as text. The others are marked
+        ``"duplicate_event"``. Neither the count nor the retained row depends
+        on input row order.
+        """
+        from .SampleManifest import SampleManifest
+        from .TMBAudit import TMBAudit
+
+        if not isinstance(sample_manifest, SampleManifest):
+            raise TypeError("sample_manifest must be a SampleManifest.")
+        if "sample_ID" not in self.columns:
+            raise ValueError("MAF must contain sample_ID for auditable TMB.")
+        if min_vaf is not None and not (0.0 <= min_vaf <= 1.0):
+            raise ValueError(f"min_vaf must be in [0, 1], got {min_vaf}.")
+        if min_depth is not None and min_depth < 0:
+            raise ValueError(f"min_depth must be >= 0, got {min_depth}.")
+        if max_gnomad_af is not None and not (0.0 <= max_gnomad_af <= 1.0):
+            raise ValueError(f"max_gnomad_af must be in [0, 1], got {max_gnomad_af}.")
+
+        sample_manifest.validate_event_samples(self["sample_ID"])
+        manifest = sample_manifest.eligible_frame()
+        if callable_mb_col not in manifest.columns:
+            raise ValueError(
+                f"SampleManifest must contain '{callable_mb_col}' for TMB."
+            )
+        callable_mb = pd.to_numeric(manifest[callable_mb_col], errors="coerce")
+        invalid_territory = callable_mb.isna() | (callable_mb <= 0)
+        if invalid_territory.any():
+            raise ValueError(
+                "Eligible samples must have positive callable territory; invalid "
+                f"sample(s): {callable_mb.index[invalid_territory].tolist()}."
+            )
+
+        if (genome_build_col is None) != (expected_genome_build is None):
+            raise ValueError(
+                "genome_build_col and expected_genome_build must be provided together."
+            )
+
+        events = pd.DataFrame(self).copy().reset_index(drop=True)
+        events["input_event_id"] = events.index
+        events["included"] = True
+        events["exclusion_reason"] = pd.Series(
+            pd.NA, index=events.index, dtype="string"
+        )
+
+        def exclude(mask: pd.Series, reason: str) -> None:
+            newly_excluded = events["included"] & mask.fillna(True)
+            events.loc[newly_excluded, "included"] = False
+            events.loc[newly_excluded, "exclusion_reason"] = reason
+
+        for column in [pass_col, somatic_col, genome_build_col]:
+            if column is not None and column not in events.columns:
+                raise ValueError(
+                    f"MAF is missing requested TMB filter column '{column}'."
+                )
+
+        if pass_col is not None:
+            exclude(~events[pass_col].isin(pass_values), "quality_filter")
+        if somatic_col is not None:
+            exclude(~events[somatic_col].isin(somatic_values), "non_somatic")
+        if variant_classifications is not None:
+            if "Variant_Classification" not in events.columns:
+                raise ValueError(
+                    "MAF is missing requested TMB filter column "
+                    "'Variant_Classification'."
+                )
+            exclude(
+                ~events["Variant_Classification"].isin(variant_classifications),
+                "variant_classification",
+            )
+        if genome_build_col is not None:
+            exclude(
+                events[genome_build_col].astype(str) != str(expected_genome_build),
+                "genome_build",
+            )
+        if min_vaf is not None:
+            vaf = self._resolve_qc_series(events, "vaf", vaf_col)
+            exclude(vaf.isna() | (vaf < min_vaf), "low_vaf")
+        if min_depth is not None:
+            depth = self._resolve_qc_series(events, "depth", depth_col)
+            exclude(depth.isna() | (depth < min_depth), "low_depth")
+        if max_gnomad_af is not None:
+            pop_af = self._resolve_qc_series(events, "gnomad", gnomad_col)
+            exclude(pop_af.notna() & (pop_af > max_gnomad_af), "population_af")
+
+        if deduplicate:
+            included = events.loc[events["included"], self.columns]
+            duplicate = pd.Series(
+                events.index.isin(_repeated_variant_rows(included)), index=events.index
+            )
+            exclude(duplicate, "duplicate_event")
+
+        counts = (
+            events.loc[events["included"], "sample_ID"]
+            .value_counts()
+            .reindex(manifest.index, fill_value=0)
+            .astype(int)
+        )
+        summary = manifest.copy()
+        summary["mutation_count"] = counts
+        summary["callable_mb"] = callable_mb
+        summary["TMB"] = summary["mutation_count"] / summary["callable_mb"]
+        summary["tmb_pass_col"] = pass_col
+        summary["tmb_somatic_col"] = somatic_col
+        summary["tmb_variant_policy"] = (
+            "all"
+            if variant_classifications is None
+            else ",".join(sorted(variant_classifications))
+        )
+        summary["tmb_genome_build"] = expected_genome_build
+        summary["tmb_deduplicated"] = deduplicate
+        from ..provenance import Provenance, sample_universe
+
+        report = self.ingest_report
+        provenance = Provenance(
+            analysis="MAF.calculate_tmb_audit",
+            parameters={
+                "callable_mb_col": callable_mb_col,
+                "pass_col": pass_col,
+                "pass_values": list(pass_values),
+                "somatic_col": somatic_col,
+                "somatic_values": list(somatic_values),
+                "variant_classifications": variant_classifications,
+                "genome_build_col": genome_build_col,
+                "expected_genome_build": expected_genome_build,
+                "min_vaf": min_vaf,
+                "min_depth": min_depth,
+                "max_gnomad_af": max_gnomad_af,
+                "vaf_col": vaf_col,
+                "depth_col": depth_col,
+                "gnomad_col": gnomad_col,
+                "deduplicate": deduplicate,
+            },
+            inputs=(
+                [{"path": report.path, "bytes": report.bytes, "sha256": report.sha256}]
+                if report is not None and report.sha256 is not None
+                else []
+            ),
+            sample_universe=sample_universe(
+                sample_manifest.eligible_samples, source="sample_manifest"
+            ),
+        )
+        return TMBAudit(events=events, summary=summary, provenance=provenance)
 
     @staticmethod
     def merge_mutations(column: pd.Series) -> str | bool:
@@ -272,7 +1006,12 @@ class MAF(pd.DataFrame):
         elif len(non_false_mutations) == 1:
             return non_false_mutations.iloc[0]
 
-    def to_gene_table(self) -> "SmallVariationTable":
+    def to_gene_table(
+        self,
+        sample_manifest: "SampleManifest | None" = None,
+        *,
+        samples: Iterable[object] | None = None,
+    ) -> "SmallVariationTable":
         """
         Create a gene-level (gene × sample) pivot table of variant classifications.
 
@@ -280,24 +1019,318 @@ class MAF(pd.DataFrame):
         per mutation); the name makes the granularity explicit. ``to_pivot_table``
         is a backward-compatible alias.
 
-        Delegates to :meth:`to_mutation_table` followed by
-        :meth:`SmallVariationTable.to_gene_level`, so both the mutation-level
-        and gene-level tables share the same construction logic.
+        The gene-by-sample matrix is built directly from the event table. This
+        avoids materializing the much larger mutation-by-sample dense matrix;
+        the direct path is essential for cohort-scale MAFs. Multiple events in
+        one gene and sample are represented as ``"Multi_Hit"``.
+
+        Every variant classification present is kept. If the MAF still holds
+        non-coding or synonymous events (``Silent``, ``Intron``, UTR, ...) a
+        ``UserWarning`` is emitted, because oncoplots and recurrence statistics
+        usually expect ``maf.filter_maf(MAF.nonsynonymous_types)`` first.
+
+        An event whose ``Variant_Classification`` is missing or blank is still a
+        mutation: its cell is ``"Unknown"`` (``"Multi_Hit"`` with another event)
+        and a ``UserWarning`` gives the number of such events. A non-empty class
+        outside the GDC vocabulary keeps its own label.
+
+        **Denominators.** An event table cannot list samples that were
+        sequenced but have no called events, so mutation frequencies computed
+        from it are only correct when the full sample universe is supplied,
+        either as ``samples`` (a list of IDs) or as a ``SampleManifest``.
+        Samples that have events but none placeable in a gene row (blank
+        ``Hugo_Symbol``) are kept as all-``False`` columns with a warning,
+        rather than silently disappearing.
+
+        Parameters
+        ----------
+        sample_manifest : SampleManifest, optional
+            Full, auditable sample universe (eligible samples become columns).
+        samples : iterable of sample IDs, optional
+            Full sample universe as plain IDs, including samples with zero
+            events. Mutually exclusive with ``sample_manifest``.
 
         Returns
         -------
         SmallVariationTable
             Gene × sample matrix with gene-level feature_metadata.
-        """
-        return self.to_mutation_table().to_gene_level()
 
-    def to_pivot_table(self) -> "SmallVariationTable":
+        Raises
+        ------
+        ValueError
+            If events belong to samples outside ``samples`` /
+            ``sample_manifest``, or both are given.
+        """
+        from .SmallVariationTable import SmallVariationTable
+
+        events, sample_universe = self._gene_table_events(
+            sample_manifest, samples, caller="to_gene_table()"
+        )
+        grouped = events.groupby(["Hugo_Symbol", "sample_ID"], sort=True)[
+            "Variant_Classification"
+        ].agg(event_count="size", first_classification="first")
+        grouped["classification"] = grouped["first_classification"].where(
+            grouped["event_count"].eq(1), "Multi_Hit"
+        )
+        gene_matrix = grouped["classification"].unstack("sample_ID", fill_value=False)
+        gene_matrix = gene_matrix.fillna(False)
+        return self._finish_gene_table(
+            SmallVariationTable(gene_matrix),
+            events,
+            sample_manifest,
+            sample_universe,
+            fill_value=False,
+        )
+
+    def to_variant_class_counts(
+        self,
+        sample_manifest: "SampleManifest | None" = None,
+        *,
+        samples: Iterable[object] | None = None,
+    ) -> "VariantClassCountTable":
+        """
+        Gene × sample table of per-class variant counts, without ``Multi_Hit`` loss.
+
+        Same rows, columns, metadata, sample universe, warnings and errors as
+        :meth:`to_gene_table`, but each cell records how many events of every
+        variant class the gene has in that sample (0, 1, 2, or 3 meaning 3 or
+        more). A cell is non-zero exactly where :meth:`to_gene_table` is not
+        ``False``. Built directly from the event table; the string table is
+        never materialised.
+
+        Missing or blank classes are counted under ``"Unknown"``, as in
+        :meth:`to_gene_table`. So are non-empty classes outside the GDC
+        vocabulary (with a warning), whereas the string table keeps their label.
+
+        Query the result with its methods, e.g. ``table.has_truncating()``,
+        ``table.hit_count(table.TRUNCATING_CLASSES) >= 2`` (two truncating
+        events: a two-hit candidate, since a MAF has no phasing) or
+        ``table.decode_cell("TP53", sample)``.
+
+        Parameters
+        ----------
+        sample_manifest : SampleManifest, optional
+            Full, auditable sample universe (eligible samples become columns).
+        samples : iterable of sample IDs, optional
+            Full sample universe as plain IDs, including samples with zero
+            events. Mutually exclusive with ``sample_manifest``.
+
+        Returns
+        -------
+        VariantClassCountTable
+        """
+        from . import class_counts
+        from .VariantClassCountTable import VariantClassCountTable
+
+        events, sample_universe = self._gene_table_events(
+            sample_manifest, samples, caller="to_variant_class_counts()"
+        )
+        codes = class_counts.encode_events(
+            events["Hugo_Symbol"], events["sample_ID"], events["Variant_Classification"]
+        )
+        matrix = codes.unstack("sample", fill_value=np.uint64(0))
+        matrix.index.name = "Hugo_Symbol"
+        matrix.columns.name = "sample_ID"
+        return self._finish_gene_table(
+            VariantClassCountTable(matrix),
+            events,
+            sample_manifest,
+            sample_universe,
+            fill_value=0,
+        )
+
+    def _gene_table_events(
+        self,
+        sample_manifest: "SampleManifest | None",
+        samples: Iterable[object] | None,
+        *,
+        caller: str,
+    ) -> "tuple[pd.DataFrame, pd.Index | None]":
+        """Validate gene-table inputs; return the events and the sample universe.
+
+        Shared by :meth:`to_gene_table` and :meth:`to_variant_class_counts` so
+        both report the same warnings and errors. Warnings point at the
+        caller's caller (``stacklevel=3``).
+        """
+        if sample_manifest is not None and samples is not None:
+            raise ValueError("Pass either sample_manifest or samples, not both.")
+        if (
+            sample_manifest is None
+            and samples is None
+            and self.sample_manifest is not None
+        ):
+            event_samples = pd.Index(self["sample_ID"].dropna().unique())
+            omitted = self.sample_manifest.eligible_samples.difference(event_samples)
+            if not omitted.empty:
+                warnings.warn(
+                    f"MAF has an attached sample_manifest with {len(omitted)} "
+                    f"eligible sample(s) absent from current events (examples: "
+                    f"{omitted[:3].tolist()}); {caller} does not "
+                    "implicitly apply it so sliced subsets never resurrect "
+                    "excluded samples as wild-type. Pass "
+                    "sample_manifest=maf.sample_manifest to retain zero-mutation "
+                    "samples for the full cohort, or pass a subsetted manifest.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        sample_universe = None
+        if samples is not None:
+            sample_universe = pd.Index(pd.unique(pd.Index(list(samples))))
+            unknown = pd.Index(self["sample_ID"].unique()).difference(sample_universe)
+            if not unknown.empty:
+                raise ValueError(
+                    f"{len(unknown)} sample(s) with mutation events are missing "
+                    f"from samples: {unknown[:5].tolist()}"
+                    f"{' ...' if len(unknown) > 5 else ''}. Check that the IDs "
+                    "use the same barcode level (aliquot / sample / patient)."
+                )
+
+        if "Variant_Classification" in self.columns:
+            other_classes = sorted(
+                set(self["Variant_Classification"].dropna().astype(str))
+                - set(self.nonsynonymous_types)
+            )
+            # Blank classes are reported by _record_missing_classes instead.
+            other_classes = [label for label in other_classes if label.strip()]
+            if other_classes:
+                warnings.warn(
+                    f"{caller} is keeping non-nonsynonymous events "
+                    f"{other_classes[:6]}{'...' if len(other_classes) > 6 else ''}. "
+                    "For a typical driver-focused oncoplot or frequency analysis, "
+                    "call maf.filter_maf(MAF.nonsynonymous_types) first; ignore "
+                    "this warning if keeping them is intended.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+        if sample_manifest is not None:
+            from .SampleManifest import SampleManifest
+
+            if not isinstance(sample_manifest, SampleManifest):
+                raise TypeError("sample_manifest must be a SampleManifest.")
+            sample_manifest.validate_event_samples(self["sample_ID"])
+
+        events = self
+        if "Hugo_Symbol" not in events.columns:
+            if events.index.name != "Hugo_Symbol":
+                raise ValueError(
+                    "MAF must contain 'Hugo_Symbol' as a column or named index."
+                )
+            gene_symbols = events.index.to_numpy()
+            events = self.copy().reset_index(drop=True)
+            events["Hugo_Symbol"] = gene_symbols
+
+        blank_gene = events["Hugo_Symbol"].isna()
+        if blank_gene.any():
+            warnings.warn(
+                f"{int(blank_gene.sum())} event(s) with a blank Hugo_Symbol "
+                "cannot be placed in a gene row and are left out of the gene "
+                "table (their samples are kept).",
+                UserWarning,
+                stacklevel=3,
+            )
+        events = _record_missing_classes(events, stacklevel=3)
+        return events, sample_universe
+
+    def _finish_gene_table(
+        self,
+        result,
+        events: pd.DataFrame,
+        sample_manifest: "SampleManifest | None",
+        sample_universe: "pd.Index | None",
+        *,
+        fill_value: Any,
+    ):
+        """Apply the sample universe, metadata, scientific context and input
+        fingerprint to a freshly built gene × sample ``result``.
+
+        ``fill_value`` is the "no event" cell for samples added here (``False``
+        for the string table, ``0`` for encoded counts).
+        """
+        from .SmallVariationTable import SmallVariationTable
+
+        if sample_universe is not None:
+            result = result.reindex(
+                columns=sample_universe,
+                fill_value=fill_value,
+                sample_fill_value=pd.NA,
+            )
+        elif sample_manifest is None:
+            event_samples = pd.Index(self["sample_ID"].dropna().unique())
+            lost = event_samples.difference(result.columns)
+            if not lost.empty:
+                warnings.warn(
+                    f"{len(lost)} sample(s) have events but none in a gene "
+                    f"row (e.g. {lost[:3].tolist()}); kept as all-False "
+                    "columns so frequency denominators stay correct.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                result = result.reindex(
+                    columns=result.columns.append(lost),
+                    fill_value=fill_value,
+                    sample_fill_value=pd.NA,
+                )
+
+        if sample_manifest is not None:
+            result = result.reindex(
+                columns=sample_manifest.eligible_samples,
+                fill_value=fill_value,
+                sample_fill_value=pd.NA,
+            )
+            result.sample_metadata = sample_manifest.eligible_frame()
+
+        result.sample_metadata["mutations_count"] = self.mutations_count.reindex(
+            result.columns, fill_value=0
+        )
+        for column, values in self.tmb_by_functional_group.items():
+            result.sample_metadata[column] = values.reindex(
+                result.columns, fill_value=0
+            )
+
+        feature_metadata = events.copy()
+        feature_metadata.index = feature_metadata["Hugo_Symbol"]
+        present_gene_columns = [
+            column
+            for column in SmallVariationTable._GENE_LEVEL_COLS
+            if column in feature_metadata.columns
+        ]
+        gene_metadata = feature_metadata[present_gene_columns].groupby(level=0).first()
+        aggregated = SmallVariationTable._aggregate_gene_level_metadata(
+            feature_metadata
+        )
+        gene_metadata[aggregated.columns] = aggregated
+        result.feature_metadata = gene_metadata.reindex(result.index)
+
+        if sample_manifest is not None:
+            result = result.with_scientific_context(sample_manifest=sample_manifest)
+        result._validate_metadata()
+        self._carry_input_fingerprint(result)
+        return result
+
+    def _carry_input_fingerprint(self, table) -> None:
+        """Record the source file's checksum on a derived table (``attrs``) so
+        statistics computed from it can report their inputs in provenance."""
+        from ..provenance import INPUTS_ATTR
+
+        report = self.ingest_report
+        if report is not None and report.sha256 is not None:
+            table.attrs[INPUTS_ATTR] = [
+                {"path": report.path, "bytes": report.bytes, "sha256": report.sha256}
+            ]
+
+    def to_pivot_table(
+        self,
+        sample_manifest: "SampleManifest | None" = None,
+        *,
+        samples: Iterable[object] | None = None,
+    ) -> "SmallVariationTable":
         """Alias for :meth:`to_gene_table` (gene-level pivot table).
 
         Kept for backward compatibility; ``to_gene_table`` is preferred in new
         code as its name states the granularity.
         """
-        return self.to_gene_table()
+        return self.to_gene_table(sample_manifest=sample_manifest, samples=samples)
 
     # Columns to carry into mutation-level feature_metadata
     _FEATURE_META_COLS = [
@@ -349,7 +1382,10 @@ class MAF(pd.DataFrame):
         "callers",
     ]
 
-    def to_mutation_table(self) -> "SmallVariationTable":
+    def to_mutation_table(
+        self,
+        sample_manifest: "SampleManifest | None" = None,
+    ) -> "SmallVariationTable":
         """
         Create a mutation-level pivot table.
 
@@ -362,24 +1398,69 @@ class MAF(pd.DataFrame):
         SmallVariationTable
             Pivot table indexed by individual mutations.
         """
-        mutation_table = self.pivot_table(
-            index=self.index,
+        if sample_manifest is None and self.sample_manifest is not None:
+            event_samples = pd.Index(self["sample_ID"].dropna().unique())
+            omitted = self.sample_manifest.eligible_samples.difference(event_samples)
+            if not omitted.empty:
+                warnings.warn(
+                    f"MAF has an attached sample_manifest with {len(omitted)} "
+                    f"eligible sample(s) absent from current events (examples: "
+                    f"{omitted[:3].tolist()}); to_mutation_table() does not "
+                    "implicitly apply it so sliced subsets never resurrect "
+                    "excluded samples as wild-type. Pass "
+                    "sample_manifest=maf.sample_manifest to retain zero-mutation "
+                    "samples for the full cohort, or pass a subsetted manifest.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if sample_manifest is not None:
+            from .SampleManifest import SampleManifest
+
+            if not isinstance(sample_manifest, SampleManifest):
+                raise TypeError("sample_manifest must be a SampleManifest.")
+            sample_manifest.validate_event_samples(self["sample_ID"])
+
+        events = _record_missing_classes(self, stacklevel=2)
+        mutation_table = events.pivot_table(
+            index=events.index,
             columns="sample_ID",
             values="Variant_Classification",
             aggfunc="first",
         ).fillna(False)
         mutation_table = SmallVariationTable(mutation_table)
-        mutation_table.sample_metadata["mutations_count"] = self.mutations_count
+        if sample_manifest is not None:
+            mutation_table = mutation_table.reindex(
+                columns=sample_manifest.eligible_samples,
+                fill_value=False,
+                sample_fill_value=pd.NA,
+            )
+            mutation_table.sample_metadata = sample_manifest.eligible_frame()
+
+        mutation_table.sample_metadata["mutations_count"] = (
+            self.mutations_count.reindex(mutation_table.columns, fill_value=0)
+        )
         # Cache the per-functional-group TMB breakdown (the stacked-TMB source a
         # single pivot cell can't reconstruct). Aligns by sample label.
         for col, values in self.tmb_by_functional_group.items():
-            mutation_table.sample_metadata[col] = values
+            mutation_table.sample_metadata[col] = values.reindex(
+                mutation_table.columns, fill_value=0
+            )
 
         # Build feature_metadata from MAF rows (one row per unique mutation index)
-        present_cols = [c for c in self._FEATURE_META_COLS if c in self.columns]
-        deduped = self.reset_index().drop_duplicates(subset=["index"])
-        deduped = deduped.set_index("index")[present_cols]
+        metadata = pd.DataFrame(events).copy()
+        if (
+            self.index.name in self._FEATURE_META_COLS
+            and self.index.name not in metadata.columns
+        ):
+            metadata[self.index.name] = self.index.to_numpy()
+        present_cols = [c for c in self._FEATURE_META_COLS if c in metadata.columns]
+        deduped = metadata.loc[~metadata.index.duplicated(keep="first"), present_cols]
         mutation_table.feature_metadata = deduped.reindex(mutation_table.index)
+
+        if sample_manifest is not None:
+            mutation_table = mutation_table.with_scientific_context(
+                sample_manifest=sample_manifest
+            )
 
         return mutation_table
 
@@ -401,10 +1482,7 @@ class MAF(pd.DataFrame):
         maf = self.copy()
         if index_col is None:
             index_col = self.index_col
-        new_index_col = maf.loc[:, index_col].apply(
-            lambda row: "|".join(row.astype(str)), axis=1
-        )
-        maf.index = new_index_col
+        maf.index = _composite_index(maf, index_col)
         return maf
 
     @property
@@ -419,19 +1497,16 @@ class MAF(pd.DataFrame):
         """
         return self.groupby(self.sample_ID).size()
 
-    # Prefix for the per-functional-group TMB columns stored in sample_metadata.
+    # Prefix for the per-functional-group mutation-count columns stored in sample_metadata.
     TMB_PREFIX = "tmb_"
 
     @property
-    def tmb_by_functional_group(self) -> pd.DataFrame:
-        """Per-sample mutation counts split by functional group.
+    def counts_by_functional_group(self) -> pd.DataFrame:
+        """Per-sample raw mutation counts split by functional group.
 
         Buckets ``Variant_Classification`` into the six coarse functional groups
-        (``core.variant_groups.FUNCTIONAL_GROUP``) and counts mutations per
-        sample per group. This is the stacked-TMB source that a single ``pivot``
-        cell cannot reconstruct (``to_mutation_table`` keeps only the *first*
-        class per gene x sample), so it is computed here while the raw events
-        are still in hand and cached into ``sample_metadata``.
+        (``core.variant_groups.FUNCTIONAL_GROUP``) and counts raw mutations per
+        sample per group (integer counts, *not* per-Mb TMB).
 
         Note: counts reflect *this MAF's* events. If the MAF was filtered (e.g.
         nonsynonymous-only) before conversion, the breakdown is of that subset.
@@ -439,13 +1514,36 @@ class MAF(pd.DataFrame):
         Returns
         -------
         pd.DataFrame
-            Indexed by sample ID; columns ``tmb_<group>`` in FUNCTIONAL_ORDER
-            (``tmb_Truncating``, ``tmb_Splice``, ...), integer counts.
+            Indexed by sample ID; columns in ``FUNCTIONAL_ORDER``
+            (``Truncating``, ``Splice``, ``Inframe``, ``Missense``, ``Silent``,
+            ``Other``), integer counts.
         """
         groups = self.Variant_Classification.map(FUNCTIONAL_GROUP).fillna("Other")
-        counts = pd.crosstab(self.sample_ID, groups).reindex(
+        return pd.crosstab(self.sample_ID, groups).reindex(
             columns=FUNCTIONAL_ORDER, fill_value=0
         )
+
+    @property
+    def tmb_by_functional_group(self) -> pd.DataFrame:
+        """Per-sample raw mutation counts split by functional group with ``tmb_`` prefix.
+
+        Returns the same per-sample raw mutation counts as
+        :attr:`counts_by_functional_group` (integer event counts, **not**
+        per-Mb TMB rates), with column names prefixed by :attr:`TMB_PREFIX`
+        (``tmb_Truncating``, ``tmb_Splice``, ...) for ``sample_metadata``
+        storage and backward compatibility.
+
+        For clean functional-group column names without the ``tmb_`` prefix,
+        prefer :attr:`counts_by_functional_group`. For true per-Mb TMB rates
+        normalized by callable territory, use :meth:`calculate_tmb_audit`.
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by sample ID; columns ``tmb_<group>`` in
+            ``FUNCTIONAL_ORDER``, integer mutation counts.
+        """
+        counts = self.counts_by_functional_group.copy()
         counts.columns = [f"{self.TMB_PREFIX}{g}" for g in counts.columns]
         return counts
 
@@ -458,24 +1556,72 @@ class MAF(pd.DataFrame):
         MAF
             MAF sorted by Chromosome, Start_Position, and End_Position.
         """
-        return self.sort_values(by=["Chromosome", "Start_Position", "End_Position"])
+        chromosome_keys = self["Chromosome"].map(_chromosome_sort_key)
+        sortable = self.assign(
+            _chromosome_order=chromosome_keys.map(lambda key: key[0]),
+            _chromosome_label=chromosome_keys.map(lambda key: key[1]),
+        )
+        return sortable.sort_values(
+            by=[
+                "_chromosome_order",
+                "_chromosome_label",
+                "Start_Position",
+                "End_Position",
+            ],
+            kind="stable",
+        ).drop(columns=["_chromosome_order", "_chromosome_label"])
 
     @staticmethod
-    def merge_mafs(mafs: list[MAF]) -> MAF:
+    def merge_mafs(mafs: list[MAF], *, allow_mixed_builds: bool = False) -> MAF:
         """
         Concatenate multiple MAF objects into one.
+
+        Merging files from different sources (e.g. GDC GRCh38 with cBioPortal
+        GRCh37) silently puts two coordinate systems in one table, so mixed
+        ``NCBI_Build`` values or mixed ``chr1``/``1`` naming raise unless
+        explicitly allowed.
 
         Parameters
         ----------
         mafs : list[MAF]
             MAF objects to concatenate.
+        allow_mixed_builds : bool, default False
+            Skip the genome-build and chromosome-naming consistency check.
 
         Returns
         -------
         MAF
             A single MAF containing all rows from the input MAFs.
+
+        Raises
+        ------
+        ValueError
+            If the inputs mix genome builds or chromosome naming styles and
+            ``allow_mixed_builds`` is False.
         """
-        return MAF(pd.concat(mafs))
+        merged = MAF(pd.concat(mafs))
+        if not allow_mixed_builds:
+            problems = []
+            if "NCBI_Build" in merged.columns:
+                builds = sorted(merged["NCBI_Build"].dropna().astype(str).unique())
+                if len(builds) > 1:
+                    problems.append(f"genome builds {builds}")
+            if "Chromosome" in merged.columns:
+                styles = sorted(
+                    {
+                        maf_io.chromosome_style(value)
+                        for value in merged["Chromosome"].dropna()
+                    }
+                )
+                if len(styles) > 1:
+                    problems.append("chromosome naming 'chr1' and '1'")
+            if problems:
+                raise ValueError(
+                    "merge_mafs inputs mix " + " and ".join(problems) + ". "
+                    "Lift over / harmonize the inputs first, or pass "
+                    "allow_mixed_builds=True if this is intended."
+                )
+        return merged
 
     @classmethod
     def read_csv(
@@ -483,6 +1629,7 @@ class MAF(pd.DataFrame):
         csv_path: str | os.PathLike,
         sep: str = "\t",
         reindex: bool = False,
+        sample_col: str | None = None,
     ) -> MAF:
         """
         Read a CSV/TSV file into a MAF object.
@@ -496,17 +1643,36 @@ class MAF(pd.DataFrame):
         reindex : bool, default False
             If ``True``, rebuild the composite index from :attr:`index_col`
             after reading.  Otherwise the first column is used as the index.
+            When that column is ``Hugo_Symbol``, it is preserved as an event
+            column instead because gene symbols are not unique mutation IDs.
+        sample_col : str or None, default None
+            Source column to copy into the canonical ``sample_ID`` column.
+            Leave as ``None`` when the input already contains ``sample_ID``.
 
         Returns
         -------
         MAF
             MAF constructed from the file contents.
+
+        Raises
+        ------
+        ValueError
+            If ``sample_col`` is provided but is absent from the input.
         """
         if reindex:
             maf = cls(pd.read_csv(csv_path, sep=sep))
             maf = maf.change_index_level()
         else:
             maf = cls(pd.read_csv(csv_path, sep=sep, index_col=0))
+            if maf.index.name == "Hugo_Symbol":
+                maf = cls(maf.reset_index())
+
+        if sample_col is not None:
+            if sample_col not in maf.columns:
+                raise ValueError(
+                    f"MAF is missing requested sample column '{sample_col}'."
+                )
+            maf["sample_ID"] = maf[sample_col]
         return maf
 
     def to_csv(self, csv_path: str | os.PathLike, **kwargs: Any) -> None:
@@ -554,11 +1720,7 @@ class MAF(pd.DataFrame):
 
     def to_MAF(self, maf_path: str | os.PathLike, **kwargs: Any) -> None:
         """Deprecated alias for :meth:`to_maf`."""
-        warnings.warn(
-            "MAF.to_MAF is deprecated; use to_maf() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        warn_deprecated("MAF.to_MAF()", "MAF.to_maf()")
         self.to_maf(maf_path, **kwargs)
 
     def to_base_change_pivot_table(self) -> PivotTable:
@@ -582,6 +1744,21 @@ class MAF(pd.DataFrame):
         base_change["Base_Change"] = (
             base_change["Reference_Allele"] + "→" + base_change["Tumor_Seq_Allele2"]
         )
+        canonical_base_changes = [
+            "A→G",
+            "C→T",
+            "G→A",
+            "T→C",
+            "A→C",
+            "A→T",
+            "C→A",
+            "C→G",
+            "G→C",
+            "G→T",
+            "T→A",
+            "T→G",
+        ]
+        sample_ids = pd.Index(maf["sample_ID"].dropna().unique())
         pivot_table = base_change.pivot_table(
             values="Reference_Allele",
             index="sample_ID",
@@ -589,6 +1766,11 @@ class MAF(pd.DataFrame):
             aggfunc="count",
             fill_value=0,
         )
+        pivot_table = pivot_table.reindex(
+            index=sample_ids,
+            columns=canonical_base_changes,
+            fill_value=0,
+        ).fillna(0)
         pivot_table = PivotTable(pivot_table.T)
         pivot_table.sample_metadata["ti"] = pivot_table.loc[
             ["A→G", "C→T", "G→A", "T→C"]
@@ -596,8 +1778,9 @@ class MAF(pd.DataFrame):
         pivot_table.sample_metadata["tv"] = pivot_table.loc[
             ["A→C", "A→T", "C→A", "C→G", "G→C", "G→T", "T→A", "T→G"]
         ].sum()
-        pivot_table.sample_metadata["ti/tv"] = (
-            pivot_table.sample_metadata.ti / pivot_table.sample_metadata.tv
+        transversions = pivot_table.sample_metadata.tv
+        pivot_table.sample_metadata["ti/tv"] = pivot_table.sample_metadata.ti.div(
+            transversions.where(transversions.ne(0))
         )
         return pivot_table
 
@@ -620,37 +1803,49 @@ class MAF(pd.DataFrame):
             ``"count"`` describing nonsynonymous mutations.
         """
 
-        def extract_protein_start(pos):
-            if pd.isna(pos):
-                return None
-            pos = str(pos).split("/")[0]
-            if "-" in pos:
-                return int(pos.split("-")[0])
-            try:
-                return int(pos)
-            except (ValueError, TypeError):
-                return None
-
         maf = self.filter_maf(self.nonsynonymous_types)
-        sub_df = maf.loc[
-            maf["Hugo_Symbol"] == gene,
-            ["Protein_position", "Variant_Classification", "Variant_Type"],
-        ].copy()
+        gene_rows = maf.loc[maf["Hugo_Symbol"] == gene]
 
-        # add amino acid position
-        sub_df["AA_Position"] = sub_df["Protein_position"].apply(extract_protein_start)
-
-        # get total AA length（858/1210 → 1210）
-        try:
-            AA_length = int(
-                sub_df["Protein_position"].dropna().values[0].split("/")[-1]
+        # Position source, best first: VEP/GDC/cBioPortal Protein_position,
+        # then HGVSp_Short (vcf2maf/cBioPortal), then Protein_Change
+        # (Funcotator/Oncotator/legacy TCGA).
+        if "Protein_position" in gene_rows.columns:
+            positions = gene_rows["Protein_position"].map(maf_io.protein_start)
+            if positions.isna().all():
+                positions = None
+        else:
+            positions = None
+        if positions is None:
+            for column in ("HGVSp_Short", "Protein_Change"):
+                if column in gene_rows.columns:
+                    positions = gene_rows[column].map(maf_io.hgvsp_start)
+                    break
+        if positions is None:
+            raise ValueError(
+                "Lollipop needs amino-acid positions: the MAF has none of "
+                "Protein_position, HGVSp_Short or Protein_Change."
             )
-        except (ValueError, TypeError, IndexError):
-            AA_length = None
+
+        sub_df = pd.DataFrame(
+            {
+                "AA_Position": pd.to_numeric(positions, errors="coerce"),
+                "Variant_Classification": gene_rows["Variant_Classification"],
+            }
+        )
+
+        # Total AA length from "858/1210" -> 1210. cBioPortal stores bare
+        # positions, so the length may be unknown (None).
+        AA_length = None
+        if "Protein_position" in gene_rows.columns:
+            lengths = gene_rows["Protein_position"].map(maf_io.protein_length)
+            lengths = lengths.dropna()
+            if not lengths.empty:
+                AA_length = int(lengths.iloc[0])
 
         # count mutations and to dict
         mutations_data = (
             sub_df.dropna(subset=["AA_Position", "Variant_Classification"])
+            .astype({"AA_Position": int})
             .groupby(["AA_Position", "Variant_Classification"])
             .size()
             .reset_index(name="count")
@@ -661,6 +1856,42 @@ class MAF(pd.DataFrame):
         )
 
         return AA_length, mutations_data
+
+    @staticmethod
+    def infer_protein_length(
+        gene: str,
+        max_position: int,
+        protein_domains_path: str | os.PathLike | None = None,
+    ) -> int | None:
+        """Pick a protein length for ``gene`` from the domain table.
+
+        Used when the MAF stores bare amino-acid positions (cBioPortal) and so
+        carries no ``pos/length``. The first listed transcript long enough to
+        contain ``max_position`` is chosen, with a warning naming it.
+        Returns ``None`` when no transcript fits.
+        """
+        if protein_domains_path is None:
+            protein_domains_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "../data/protein_domains.csv",
+            )
+        domains = pd.read_csv(protein_domains_path, index_col=0, low_memory=False)
+        lengths = (
+            domains.loc[domains["HGNC"] == gene, ["refseq.ID", "aa.length"]]
+            .drop_duplicates()
+            .loc[lambda frame: frame["aa.length"] >= max_position]
+        )
+        if lengths.empty:
+            return None
+        chosen = lengths.iloc[0]
+        warnings.warn(
+            f"The MAF has no protein length for {gene}; using "
+            f"{int(chosen['aa.length'])} aa from {chosen['refseq.ID']} "
+            "(domain table). Positions may refer to another transcript.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return int(chosen["aa.length"])
 
     @staticmethod
     def get_domain_info(
@@ -725,22 +1956,15 @@ class MAF(pd.DataFrame):
 
     def write_maf(self, file_path: str | os.PathLike) -> None:
         """Deprecated alias for :meth:`to_maf`."""
-        warnings.warn(
-            "MAF.write_maf is deprecated; use to_maf() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        warn_deprecated("MAF.write_maf()", "MAF.to_maf()")
         self.to_maf(file_path)
 
     def write_SigProfilerMatrixGenerator_format(
         self, output_path: str | os.PathLike
     ) -> None:
         """Deprecated alias for :meth:`to_sigprofiler`."""
-        warnings.warn(
-            "write_SigProfilerMatrixGenerator_format is deprecated; "
-            "use to_sigprofiler() instead.",
-            DeprecationWarning,
-            stacklevel=2,
+        warn_deprecated(
+            "MAF.write_SigProfilerMatrixGenerator_format()", "MAF.to_sigprofiler()"
         )
         self.to_sigprofiler(output_path)
 
@@ -785,3 +2009,101 @@ class MAF(pd.DataFrame):
             A copy containing only rows for the requested samples.
         """
         return self[self.sample_ID.isin(sample_IDs)].copy()
+
+    def summary_stats(self) -> dict[str, Any]:
+        """Return cohort-level summary statistics for this MAF.
+
+        Computes sample count, mutated gene count, variant count, median
+        variants per sample, missense fraction, and (when columns permit)
+        SNV fraction and Ti/Tv ratio directly on the current MAF rows.
+
+        Returns
+        -------
+        dict[str, Any]
+            Plain dictionary of cohort-level summary numbers.
+        """
+        from ..plot.wes import summary_stats
+
+        return summary_stats(self)
+
+    def detect_kataegis(
+        self,
+        *,
+        sample: str | None = None,
+        min_mutations: int = 6,
+        max_mean_distance: float = 1000.0,
+        snv_only: bool = True,
+    ) -> pd.DataFrame:
+        """Detect localized hypermutation (kataegis) clusters in this MAF.
+
+        Parameters
+        ----------
+        sample : str, optional
+            Restrict detection to a single sample; ``None`` evaluates every
+            sample in the MAF.
+        min_mutations : int, default 6
+            Minimum consecutive variants required to call a cluster.
+        max_mean_distance : float, default 1000.0
+            Maximum mean inter-mutation distance in base pairs.
+        snv_only : bool, default True
+            Restrict to SNPs (``Variant_Type == "SNP"``).
+
+        Returns
+        -------
+        pd.DataFrame
+            Kataegis cluster table with provenance attached in ``attrs``.
+        """
+        from ..plot.wes import detect_kataegis
+
+        return detect_kataegis(
+            self,
+            sample=sample,
+            min_mutations=min_mutations,
+            max_mean_distance=max_mean_distance,
+            snv_only=snv_only,
+        )
+
+    def compare_cohorts(
+        self,
+        other: MAF,
+        cohort1_name: str | None = None,
+        cohort2_name: str | None = None,
+        min_mutated: int = 1,
+        *,
+        name1: str | None = None,
+        name2: str | None = None,
+    ) -> pd.DataFrame:
+        """Compare per-gene mutation frequencies against another MAF cohort.
+
+        Parameters
+        ----------
+        other : MAF
+            Comparison cohort MAF.
+        cohort1_name : str, optional
+            Label prefix for this cohort's count and frequency columns
+            (defaults to ``"Cohort1"``).
+        cohort2_name : str, optional
+            Label prefix for ``other`` cohort's count and frequency columns
+            (defaults to ``"Cohort2"``).
+        min_mutated : int, default 1
+            Minimum mutated samples in at least one cohort to include a gene.
+        name1, name2 : str, optional
+            Backward-compatible aliases for ``cohort1_name`` and ``cohort2_name``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Per-gene counts, frequencies, Fisher exact odds ratio, p-value,
+            and Benjamini-Hochberg adjusted p-value.
+        """
+        from ..plot.wes import compare_cohorts
+
+        return compare_cohorts(
+            self,
+            other,
+            cohort1_name=cohort1_name,
+            cohort2_name=cohort2_name,
+            min_mutated=min_mutated,
+            name1=name1,
+            name2=name2,
+        )

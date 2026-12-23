@@ -1,12 +1,19 @@
 Utility Modules
 ===============
 
-geneset
--------
+provenance
+----------
 
-.. automodule:: pymaftools.utils.geneset
+.. automodule:: pymaftools.provenance
    :members:
    :show-inheritance:
+
+cli
+---
+
+.. automodule:: pymaftools.cli
+   :members: main, build_parser
+
 
 reduction
 ---------

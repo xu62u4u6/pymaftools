@@ -15,6 +15,7 @@ Examples
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 import subprocess
 import time
@@ -33,6 +34,7 @@ except ModuleNotFoundError:  # Python 3.10
 GDC_FILES_ENDPOINT = "https://api.gdc.cancer.gov/files"
 GDC_CASES_ENDPOINT = "https://api.gdc.cancer.gov/cases"
 GDC_DATA_ENDPOINT = "https://api.gdc.cancer.gov/data"
+GDC_STATUS_ENDPOINT = "https://api.gdc.cancer.gov/status"
 
 # Default data type configs (used when no config.toml is provided)
 DATA_TYPE_CONFIGS = {
@@ -43,6 +45,7 @@ DATA_TYPE_CONFIGS = {
     },
     "mutation": {
         "data_type": "Masked Somatic Mutation",
+        "workflow_type": "Aliquot Ensemble Somatic Variant Merging and Masking",
         "label": "Somatic Mutation (MAF)",
     },
     "cnv_seg": {
@@ -58,6 +61,7 @@ DATA_TYPE_CONFIGS = {
     "methylation": {
         "data_type": "Methylation Beta Value",
         "workflow_type": "SeSAMe Methylation Beta Estimation",
+        "platform": "Illumina Human Methylation 450",
         "label": "DNA Methylation (SeSAMe)",
     },
 }
@@ -129,6 +133,102 @@ def _pick_preferred_sample(samples: list[dict]) -> dict | None:
     return samples[0]
 
 
+def _tcga_entity_ids(aliquot_id: str) -> dict[str, str | None]:
+    """Derive sample, portion, and analyte barcodes from a TCGA aliquot."""
+    parts = aliquot_id.split("-")
+    if len(parts) < 5:
+        return {"sample_id": None, "portion_id": None, "analyte_id": None}
+    sample_id = "-".join(parts[:4])
+    portion_id = "-".join([*parts[:4], parts[4][:2]])
+    analyte_id = "-".join(parts[:5])
+    return {
+        "sample_id": sample_id,
+        "portion_id": portion_id,
+        "analyte_id": analyte_id,
+    }
+
+
+def _extract_biospecimen_metadata(hit: dict) -> dict[str, object]:
+    """Resolve the exact aliquot associated with one GDC file.
+
+    The GDC ``cases.samples`` tree contains every biospecimen for the case, so
+    selecting its first sample can link a file to the wrong specimen.
+    ``associated_entities`` is the file-level relationship and is therefore
+    the authoritative starting point.
+
+    When a file is associated with a single tumor aliquot (with or without a
+    paired normal aliquot, as in somatic MAF/CNV calls), it resolves as
+    ``"resolved_tumor_aliquot"``. When a file has no tumor aliquots and
+    exactly one normal aliquot (e.g. Solid Tissue Normal expression or
+    methylation), it resolves as ``"resolved_normal_aliquot"``.
+    """
+    cases = hit.get("cases") or []
+    case = cases[0] if len(cases) == 1 else {}
+    associated = [
+        entity
+        for entity in (hit.get("associated_entities") or [])
+        if entity.get("entity_type") == "aliquot" and entity.get("entity_submitter_id")
+    ]
+    tumor_entities = [
+        entity
+        for entity in associated
+        if _is_tumor_sample({"submitter_id": entity["entity_submitter_id"]})
+    ]
+    normal_entities = [entity for entity in associated if entity not in tumor_entities]
+
+    selected = None
+    paired_normals = normal_entities
+    if len(cases) != 1:
+        status = "ambiguous_case"
+    elif len(tumor_entities) == 1:
+        selected = tumor_entities[0]
+        status = "resolved_tumor_aliquot"
+    elif len(tumor_entities) > 1:
+        status = "ambiguous_tumor_aliquot"
+    elif len(normal_entities) == 1:
+        selected = normal_entities[0]
+        paired_normals = []
+        status = "resolved_normal_aliquot"
+    elif len(normal_entities) > 1:
+        status = "ambiguous_normal_aliquot"
+    else:
+        status = "no_aliquot"
+
+    aliquot_id = selected.get("entity_submitter_id") if selected else None
+    derived = (
+        _tcga_entity_ids(str(aliquot_id))
+        if aliquot_id is not None
+        else {"sample_id": None, "portion_id": None, "analyte_id": None}
+    )
+    samples = case.get("samples") or []
+    sample = next(
+        (
+            value
+            for value in samples
+            if value.get("submitter_id") == derived["sample_id"]
+        ),
+        {},
+    )
+
+    return {
+        "case_id": case.get("submitter_id"),
+        "project": (case.get("project") or {}).get("project_id"),
+        "sample_id": derived["sample_id"],
+        "sample_uuid": sample.get("sample_id"),
+        "sample_type": sample.get("sample_type"),
+        "portion_id": derived["portion_id"],
+        "analyte_id": derived["analyte_id"],
+        "aliquot_id": aliquot_id,
+        "aliquot_uuid": selected.get("entity_id") if selected else None,
+        "paired_normal_aliquot_ids": ";".join(
+            sorted(str(entity["entity_submitter_id"]) for entity in paired_normals)
+        ),
+        "associated_entity_count": len(associated),
+        "tumor_aliquot_count": len(tumor_entities),
+        "mapping_status": status,
+    }
+
+
 class GDCClient:
     """
     Client for querying, aligning, and downloading TCGA data from GDC.
@@ -172,10 +272,12 @@ class GDCClient:
         retries: int = 5,
     ):
         self.token = None
+        self.token_path: Path | None = None
         if token_path:
             p = Path(token_path).expanduser()
             if p.exists():
                 self.token = p.read_text().strip()
+                self.token_path = p
 
         self.data_types = data_types or DATA_TYPE_CONFIGS
         self.projects = projects or []
@@ -239,6 +341,7 @@ class GDCClient:
         case_ids: Optional[list[str]] = None,
         fields: str = "file_id,file_name,file_size,md5sum,state,cases.submitter_id",
         size: int = 5000,
+        platform: Optional[str] = None,
     ) -> list[dict]:
         filters = {
             "op": "and",
@@ -263,6 +366,16 @@ class GDCClient:
                     },
                 }
             )
+        if platform:
+            filters["content"].append(
+                {
+                    "op": "=",
+                    "content": {
+                        "field": "platform",
+                        "value": platform,
+                    },
+                }
+            )
         if case_ids:
             filters["content"].append(
                 {
@@ -270,23 +383,62 @@ class GDCClient:
                     "content": {"field": "cases.submitter_id", "value": case_ids},
                 }
             )
-        payload = {
-            "filters": json.dumps(filters),
-            "fields": fields,
-            "size": size,
-            "format": "json",
-        }
-        r = requests.post(GDC_FILES_ENDPOINT, json=payload, timeout=60)
-        r.raise_for_status()
-        return r.json()["data"]["hits"]
+
+        all_hits: list[dict] = []
+        seen_file_ids: set[str] = set()
+        offset = 0
+        while True:
+            payload = {
+                "filters": json.dumps(filters),
+                "fields": fields,
+                "from": offset,
+                "size": size,
+                "format": "json",
+            }
+            r = requests.post(GDC_FILES_ENDPOINT, json=payload, timeout=60)
+            r.raise_for_status()
+            data = r.json()["data"]
+            hits = data.get("hits") or []
+            if not hits:
+                break
+            new_hits = []
+            for hit in hits:
+                fid = hit.get("file_id")
+                if fid is not None:
+                    if fid in seen_file_ids:
+                        continue
+                    seen_file_ids.add(fid)
+                new_hits.append(hit)
+            if not new_hits:
+                break
+            all_hits.extend(new_hits)
+            pagination = data.get("pagination") or {}
+            total = pagination.get("total")
+            if total is None:
+                if len(hits) < size:
+                    break
+            elif len(all_hits) >= total:
+                break
+            offset += len(hits)
+        return all_hits
 
     def _batch_query_metadata(self, file_ids: list[str]) -> list[dict]:
-        """Batch query file_id → case_id, sample_type, project."""
+        """Batch query file and exact file-associated biospecimen metadata."""
         fields = (
             "file_id,file_name,file_size,md5sum,state,data_type,"
-            "analysis.workflow_type,"
+            "data_category,data_format,experimental_strategy,associated_entities,"
+            "analysis.workflow_type,analysis.updated_datetime,"
             "cases.submitter_id,cases.samples.submitter_id,"
-            "cases.samples.sample_type,cases.project.project_id"
+            "cases.samples.sample_id,cases.samples.sample_type,"
+            "cases.samples.portions.submitter_id,"
+            "cases.samples.portions.analytes.submitter_id,"
+            "cases.samples.portions.analytes.aliquots.submitter_id,"
+            "cases.project.project_id"
+        )
+        expand = (
+            "associated_entities,cases.samples,cases.samples.portions,"
+            "cases.samples.portions.analytes,"
+            "cases.samples.portions.analytes.aliquots"
         )
         results = []
         for attempt in range(1, MAX_RETRIES + 1):
@@ -298,6 +450,7 @@ class GDCClient:
                 payload = {
                     "filters": json.dumps(filters),
                     "fields": fields,
+                    "expand": expand,
                     "size": len(file_ids),
                     "format": "json",
                 }
@@ -340,6 +493,48 @@ class GDCClient:
 
     # ── Case alignment ────────────────────────────────────────────────────────
 
+    def get_status(self) -> dict:
+        """Return the current public GDC API and data-release metadata."""
+        response = requests.get(GDC_STATUS_ENDPOINT, timeout=60)
+        response.raise_for_status()
+        return response.json()
+
+    def get_file_manifest(
+        self,
+        projects: Optional[list[str]] = None,
+        data_types: Optional[list[str]] = None,
+    ) -> pd.DataFrame:
+        """Query a provenance-rich file manifest without downloading data."""
+        projects = projects or self.projects
+        modalities = data_types or list(self.data_types)
+        if not projects:
+            raise ValueError("projects must contain at least one GDC project ID.")
+
+        records = []
+        for project in projects:
+            for modality in modalities:
+                config = self.data_types[modality]
+                hits = self._query_files(
+                    project,
+                    config["data_type"],
+                    config.get("workflow_type"),
+                    platform=config.get("platform"),
+                )
+                for hit in hits:
+                    records.append(
+                        {
+                            "file_id": hit["file_id"],
+                            "filename": hit["file_name"],
+                            "data_type": modality,
+                            "gdc_data_type": config["data_type"],
+                            "workflow_type": config.get("workflow_type"),
+                            "md5": hit.get("md5sum", ""),
+                            "size": hit.get("file_size", 0),
+                            "state": hit.get("state", ""),
+                        }
+                    )
+        return self.build_file_mapping(records)
+
     def get_cases(self, project_id: str, data_type_key: str) -> set[str]:
         """Get all case submitter_ids that have a given data type."""
         cfg = self.data_types[data_type_key]
@@ -348,6 +543,7 @@ class GDCClient:
             cfg["data_type"],
             cfg.get("workflow_type"),
             fields="cases.submitter_id",
+            platform=cfg.get("platform"),
         )
         return {c["submitter_id"] for hit in hits for c in hit.get("cases", [])}
 
@@ -419,7 +615,12 @@ class GDCClient:
         for label, dt in self.data_types.items():
             label_hits = []
             for proj in projects:
-                hits = self._query_files(proj, dt["data_type"], dt.get("workflow_type"))
+                hits = self._query_files(
+                    proj,
+                    dt["data_type"],
+                    dt.get("workflow_type"),
+                    platform=dt.get("platform"),
+                )
                 label_hits.extend(hits)
                 print(f"  {proj} / {label}: {len(hits)} files")
 
@@ -429,7 +630,12 @@ class GDCClient:
                     {
                         "file_id": h["file_id"],
                         "filename": h["file_name"],
-                        "dtype": label,
+                        "data_type": label,
+                        "gdc_data_type": dt["data_type"],
+                        "workflow_type": dt.get("workflow_type"),
+                        "md5": h.get("md5sum", ""),
+                        "size": h.get("file_size", 0),
+                        "state": h.get("state", ""),
                     }
                 )
 
@@ -445,50 +651,227 @@ class GDCClient:
 
     def build_file_mapping(self, records: list[dict]) -> pd.DataFrame:
         """
-        Build file_id → case_id / sample_type / project mapping via GDC API.
+        Build a file-level mapping to exact tumor biospecimen entities.
 
         Parameters
         ----------
         records : list of dict
-            Each dict must have ``file_id``, ``filename``, ``dtype``.
+            Each dict must have ``file_id`` and ``filename``. ``data_type`` is
+            the Pymaftools modality label; legacy ``dtype`` is accepted.
 
         Returns
         -------
         pd.DataFrame
-            Columns: file_id, filename, dtype, case_id, sample_type, project.
+            One row per file, including case, sample, portion, analyte,
+            aliquot, workflow, checksum, and mapping status.
         """
-        unique_ids = list({r["file_id"] for r in records})
+        # Sort after de-duplication so API batch boundaries and manifest output
+        # remain stable when the input record order changes.
+        unique_ids = sorted({r["file_id"] for r in records})
         print(f"\nBuilding file mapping ({len(unique_ids)} files)...")
 
-        mapping: dict[str, tuple] = {}
+        mapping: dict[str, dict[str, object]] = {}
         for i in tqdm(
             range(0, len(unique_ids), BATCH_SIZE), desc="Querying GDC", unit="batch"
         ):
             batch = unique_ids[i : i + BATCH_SIZE]
             for hit in self._batch_query_metadata(batch):
                 fid = hit["file_id"]
-                case_id = sample_type = project = None
-                if hit.get("cases"):
-                    c = hit["cases"][0]
-                    case_id = c.get("submitter_id")
-                    project = (c.get("project") or {}).get("project_id")
-                    samples = c.get("samples", [])
-                    preferred = _pick_preferred_sample(samples)
-                    if preferred:
-                        sample_type = preferred.get("sample_type")
-                mapping[fid] = (case_id, sample_type, project)
+                analysis = hit.get("analysis") or {}
+                mapping[fid] = {
+                    **_extract_biospecimen_metadata(hit),
+                    "gdc_data_type": hit.get("data_type"),
+                    "workflow_type": analysis.get("workflow_type"),
+                    "analysis_updated_datetime": analysis.get("updated_datetime"),
+                    "md5": hit.get("md5sum", ""),
+                    "size": hit.get("file_size", 0),
+                    "state": hit.get("state", ""),
+                }
 
         df = pd.DataFrame(records)
-        df["case_id"] = df["file_id"].map(
-            lambda x: mapping.get(x, (None, None, None))[0]
-        )
-        df["sample_type"] = df["file_id"].map(
-            lambda x: mapping.get(x, (None, None, None))[1]
-        )
-        df["project"] = df["file_id"].map(
-            lambda x: mapping.get(x, (None, None, None))[2]
-        )
+        if "data_type" not in df.columns and "dtype" in df.columns:
+            df = df.rename(columns={"dtype": "data_type"})
+        if mapping:
+            metadata = pd.DataFrame.from_dict(mapping, orient="index")
+            metadata.index.name = "file_id"
+            metadata = metadata.reset_index()
+        else:
+            metadata = pd.DataFrame({"file_id": pd.Series(dtype=str)})
+        api_columns = [
+            column
+            for column in metadata.columns
+            if column == "file_id" or column not in df.columns
+        ]
+        df = df.merge(metadata[api_columns], on="file_id", how="left")
+        if "mapping_status" not in df.columns:
+            df["mapping_status"] = "missing_api_metadata"
+        else:
+            df["mapping_status"] = df["mapping_status"].fillna("missing_api_metadata")
         return df
+
+    @staticmethod
+    def align_specimens(
+        file_mapping: pd.DataFrame,
+        data_types: Optional[list[str]] = None,
+        *,
+        sample_type: str = "Primary Tumor",
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Select only cases with one exact shared specimen across modalities.
+
+        Case identifiers are participant-level and cannot establish that two
+        files came from the same tissue specimen. This method intersects exact
+        TCGA sample barcodes and rejects missing, ambiguous, duplicated, or
+        cross-vial inputs instead of selecting a file by UUID order.
+
+        Returns
+        -------
+        selected_files, alignment_report : tuple of pandas.DataFrame
+            ``selected_files`` contains exactly one file per case and modality.
+            ``alignment_report`` contains every candidate case and its attrition
+            reason.
+        """
+        required = {
+            "file_id",
+            "case_id",
+            "data_type",
+            "sample_id",
+            "sample_type",
+            "mapping_status",
+        }
+        missing_columns = sorted(required - set(file_mapping.columns))
+        if missing_columns:
+            raise ValueError(
+                "file_mapping is missing specimen-alignment column(s): "
+                f"{missing_columns}."
+            )
+        if file_mapping["file_id"].duplicated().any():
+            duplicates = file_mapping.loc[
+                file_mapping["file_id"].duplicated(keep=False), "file_id"
+            ].unique()
+            raise ValueError(
+                f"file_mapping contains duplicate file_id values: {duplicates.tolist()}."
+            )
+
+        modalities = data_types or sorted(file_mapping["data_type"].dropna().unique())
+        if not modalities:
+            raise ValueError("data_types must contain at least one modality.")
+
+        candidates = file_mapping.loc[
+            file_mapping["sample_type"].eq(sample_type)
+            & file_mapping["data_type"].isin(modalities)
+            & file_mapping["mapping_status"].isin(
+                {"resolved_tumor_aliquot", "resolved_normal_aliquot"}
+            )
+        ].copy()
+        case_ids = sorted(file_mapping["case_id"].dropna().unique())
+        selected_rows: list[pd.DataFrame] = []
+        report_rows = []
+
+        for case_id in case_ids:
+            case_all = file_mapping.loc[file_mapping["case_id"].eq(case_id)]
+            case = candidates.loc[candidates["case_id"].eq(case_id)]
+            available = {
+                modality: sorted(
+                    case.loc[case["data_type"].eq(modality), "sample_id"]
+                    .dropna()
+                    .unique()
+                    .tolist()
+                )
+                for modality in modalities
+            }
+            all_present_modalities = set(case_all["data_type"])
+            resolved_modalities = set(case["data_type"])
+            missing_modalities = [
+                modality
+                for modality in modalities
+                if modality not in all_present_modalities
+            ]
+            unresolved_modalities = [
+                modality
+                for modality in modalities
+                if modality in all_present_modalities
+                and modality not in resolved_modalities
+            ]
+            selected_sample_id = None
+
+            if missing_modalities:
+                status = "missing_modality"
+                detail = ",".join(missing_modalities)
+            elif unresolved_modalities:
+                status = "unresolved_mapping"
+                unresolved_states = case_all.loc[
+                    case_all["data_type"].isin(unresolved_modalities),
+                    "mapping_status",
+                ].unique()
+                detail = (
+                    f"modalities={','.join(unresolved_modalities)}; statuses="
+                    f"{','.join(sorted(unresolved_states))}"
+                )
+            else:
+                shared_samples = set(available[modalities[0]])
+                for modality in modalities[1:]:
+                    shared_samples &= set(available[modality])
+
+                if not shared_samples:
+                    status = "specimen_mismatch"
+                    detail = "no exact sample barcode shared by all modalities"
+                elif len(shared_samples) > 1:
+                    status = "ambiguous_shared_samples"
+                    detail = ",".join(sorted(shared_samples))
+                else:
+                    selected_sample_id = next(iter(shared_samples))
+                    chosen = case.loc[case["sample_id"].eq(selected_sample_id)]
+                    counts = chosen["data_type"].value_counts()
+                    duplicate_modalities = [
+                        modality
+                        for modality in modalities
+                        if int(counts.get(modality, 0)) != 1
+                    ]
+                    if duplicate_modalities:
+                        status = "duplicate_files"
+                        detail = ",".join(duplicate_modalities)
+                    else:
+                        status = "selected"
+                        detail = "exact sample barcode shared by all modalities"
+                        selected_rows.append(chosen)
+
+            report_rows.append(
+                {
+                    "case_id": case_id,
+                    "project": (
+                        case_all["project"].dropna().iloc[0]
+                        if "project" in case_all
+                        and not case_all["project"].dropna().empty
+                        else None
+                    ),
+                    "status": status,
+                    "selected_sample_id": selected_sample_id,
+                    "detail": detail,
+                    "available_samples": json.dumps(available, sort_keys=True),
+                }
+            )
+
+        selected = (
+            pd.concat(selected_rows, ignore_index=True)
+            if selected_rows
+            else file_mapping.iloc[0:0].copy()
+        )
+        selected = selected.sort_values(
+            ["case_id", "data_type", "file_id"]
+        ).reset_index(drop=True)
+        report = pd.DataFrame(
+            report_rows,
+            columns=[
+                "case_id",
+                "project",
+                "status",
+                "selected_sample_id",
+                "detail",
+                "available_samples",
+            ],
+        )
+        report = report.sort_values("case_id").reset_index(drop=True)
+        return selected, report
 
     # ── Manifest alignment ────────────────────────────────────────────────────
 
@@ -500,6 +883,7 @@ class GDCClient:
         mapping_path: str | Path = "data/file_to_case.tsv",
         outdir: str | Path = "data/manifests/aligned",
         aligned_cases_path: str | Path = "data/aligned_cases.tsv",
+        alignment_report_path: str | Path = "data/alignment_report.tsv",
     ) -> Path:
         """
         Align manifests across data types — keep only cases with all omics.
@@ -541,8 +925,7 @@ class GDCClient:
         else:
             raise ValueError(f"mode must be 'pipeline' or 'portal', got {mode!r}")
 
-        # Cases per dtype
-        dtype_cases: dict[str, set] = {}
+        # Candidate cases per dtype
         for label in self.data_types:
             df = manifests.get(label)
             if df is None or df.empty:
@@ -555,19 +938,28 @@ class GDCClient:
                 for fid in df["file_id"]
                 if fid in file_map and file_map[fid].get("case_id")
             }
-            dtype_cases[label] = cases
             print(f"  {label}: {len(cases)} cases")
 
-        aligned = set.intersection(*dtype_cases.values())
-        print(f"\n  → aligned ({len(self.data_types)}-way): {len(aligned)} cases\n")
+        mapping_df = pd.DataFrame(
+            [{"file_id": file_id, **info} for file_id, info in file_map.items()]
+        )
+        selected, alignment_report = self.align_specimens(
+            mapping_df,
+            list(self.data_types),
+        )
+        aligned = set(selected["case_id"])
+        alignment_report.to_csv(alignment_report_path, sep="\t", index=False)
+        print(
+            f"\n  → specimen-aligned ({len(self.data_types)}-way): "
+            f"{len(aligned)} cases\n"
+        )
 
         # Write aligned manifests
         for label in self.data_types:
             df = manifests[label]
             keep = {
-                fid
-                for fid, info in file_map.items()
-                if info.get("dtype") == label and info.get("case_id") in aligned
+                file_id
+                for file_id in selected.loc[selected["data_type"].eq(label), "file_id"]
             }
             filtered = df[df["file_id"].isin(keep)]
             out = outdir / f"manifest_{label}.tsv"
@@ -581,19 +973,15 @@ class GDCClient:
             print(f"  {label}: {len(filtered)} files → {out}")
 
         # aligned_cases.tsv
-        project_map = {
-            info["case_id"]: info["project"]
-            for info in file_map.values()
-            if info.get("case_id") in aligned and info.get("project")
-        }
-        aligned_df = pd.DataFrame(
-            [
-                {"submitter_id": c, "project": project_map.get(c, "unknown")}
-                for c in sorted(aligned)
-            ]
+        aligned_df = (
+            selected[["case_id", "project", "sample_id"]]
+            .drop_duplicates()
+            .rename(columns={"case_id": "submitter_id"})
+            .sort_values("submitter_id")
         )
         aligned_df.to_csv(aligned_cases_path, sep="\t", index=False)
         print(f"\nSaved: {aligned_cases_path}")
+        print(f"Saved: {alignment_report_path}")
         print(aligned_df["project"].value_counts().to_string())
         return outdir
 
@@ -606,15 +994,9 @@ class GDCClient:
                 f"{mapping_path} not found. Run generate_full_manifests() first."
             )
         mapping_df = pd.read_csv(mapping_path, sep="\t")
-        file_map = {
-            row["file_id"]: {
-                "dtype": row["dtype"],
-                "case_id": row["case_id"],
-                "sample_type": row["sample_type"],
-                "project": row.get("project"),
-            }
-            for _, row in mapping_df.iterrows()
-        }
+        if "data_type" not in mapping_df.columns and "dtype" in mapping_df.columns:
+            mapping_df = mapping_df.rename(columns={"dtype": "data_type"})
+        file_map = mapping_df.set_index("file_id").to_dict(orient="index")
         manifests = {}
         for label in self.data_types:
             path = full_dir / f"manifest_{label}.tsv"
@@ -649,24 +1031,15 @@ class GDCClient:
             batch = file_ids[i : i + BATCH_SIZE]
             for hit in self._batch_query_metadata(batch):
                 fid = hit["file_id"]
-                case_id = sample_type = project = None
-                if hit.get("cases"):
-                    c = hit["cases"][0]
-                    case_id = c.get("submitter_id")
-                    project = (c.get("project") or {}).get("project_id")
-                    samples = c.get("samples", [])
-                    preferred = _pick_preferred_sample(samples)
-                    if preferred:
-                        sample_type = preferred.get("sample_type")
+                biospecimen = _extract_biospecimen_metadata(hit)
                 meta[fid] = {
                     "filename": hit.get("file_name", ""),
                     "md5": hit.get("md5sum", ""),
                     "size": hit.get("file_size", 0),
                     "state": hit.get("state", ""),
                     "data_type": hit.get("data_type", ""),
-                    "case_id": case_id,
-                    "sample_type": sample_type,
-                    "project": project,
+                    **biospecimen,
+                    "workflow_type": (hit.get("analysis") or {}).get("workflow_type"),
                 }
 
         manifests_rows: dict[str, list] = {label: [] for label in self.data_types}
@@ -689,10 +1062,12 @@ class GDCClient:
                 }
             )
             file_map[fid] = {
-                "dtype": label,
-                "case_id": m["case_id"],
-                "sample_type": m["sample_type"],
-                "project": m["project"],
+                "data_type": label,
+                **{
+                    key: value
+                    for key, value in m.items()
+                    if key not in {"filename", "md5", "size", "state", "data_type"}
+                },
             }
 
         manifests = {
@@ -816,7 +1191,11 @@ class GDCClient:
         """Get file metadata for a project + data type, optionally filtered by cases."""
         cfg = self.data_types[data_type_key]
         hits = self._query_files(
-            project_id, cfg["data_type"], cfg.get("workflow_type"), case_ids=case_ids
+            project_id,
+            cfg["data_type"],
+            cfg.get("workflow_type"),
+            case_ids=case_ids,
+            platform=cfg.get("platform"),
         )
         rows = []
         for h in hits:
@@ -834,24 +1213,80 @@ class GDCClient:
         return pd.DataFrame(rows)
 
     @staticmethod
+    def verify_manifest_downloads(
+        manifest_path: str | Path,
+        download_dir: str | Path,
+    ) -> pd.DataFrame:
+        """Verify exact filename, size, and MD5 for every manifest row."""
+        manifest_path = Path(manifest_path)
+        download_dir = Path(download_dir)
+        manifest = pd.read_csv(manifest_path, sep="\t", dtype=str).fillna("")
+        id_column = "id" if "id" in manifest.columns else manifest.columns[0]
+        filename_column = (
+            "filename" if "filename" in manifest.columns else manifest.columns[1]
+        )
+        records = []
+        for _, row in manifest.iterrows():
+            file_id = row[id_column]
+            filename = row[filename_column]
+            path = download_dir / file_id / filename
+            expected_md5 = row.get("md5", "").lower()
+            expected_size = row.get("size", "")
+            observed_size = path.stat().st_size if path.is_file() else None
+            observed_md5 = None
+
+            if not path.is_file():
+                status = "missing"
+            elif expected_size and observed_size != int(expected_size):
+                status = "size_mismatch"
+            else:
+                digest = hashlib.md5()  # noqa: S324 - GDC publishes MD5 manifests
+                with open(path, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                observed_md5 = digest.hexdigest()
+                status = (
+                    "verified"
+                    if not expected_md5 or observed_md5 == expected_md5
+                    else "checksum_mismatch"
+                )
+            records.append(
+                {
+                    "file_id": file_id,
+                    "filename": filename,
+                    "path": str(path),
+                    "expected_size": int(expected_size) if expected_size else None,
+                    "observed_size": observed_size,
+                    "expected_md5": expected_md5 or None,
+                    "observed_md5": observed_md5,
+                    "status": status,
+                }
+            )
+        return pd.DataFrame(
+            records,
+            columns=[
+                "file_id",
+                "filename",
+                "path",
+                "expected_size",
+                "observed_size",
+                "expected_md5",
+                "observed_md5",
+                "status",
+            ],
+        )
+
+    @staticmethod
     def _filter_manifest_skip_existing(
         manifest_path: Path, dl_dir: Path
     ) -> tuple[Path, int, int]:
-        """Filter manifest to skip already-downloaded file UUIDs."""
+        """Skip only files that pass exact manifest verification."""
         df = pd.read_csv(manifest_path, sep="\t", dtype=str)
         id_col = "id" if "id" in df.columns else df.columns[0]
-
-        existing = set()
-        if dl_dir.exists():
-            for child in dl_dir.iterdir():
-                if child.is_dir() and child.name != "logs":
-                    data_files = [
-                        f
-                        for f in child.iterdir()
-                        if f.is_file() and f.name != "annotations.txt"
-                    ]
-                    if data_files:
-                        existing.add(child.name)
+        verification = GDCClient.verify_manifest_downloads(manifest_path, dl_dir)
+        existing = set(
+            verification.loc[verification["status"].eq("verified"), "file_id"]
+        )
 
         n_total = len(df)
         df_filtered = df[~df[id_col].isin(existing)]
@@ -894,12 +1329,21 @@ class GDCClient:
                 str(self.retries),
             ]
             if self.token:
-                token_file = outdir / ".gdc-token"
-                token_file.write_text(self.token)
-                cmd += ["-t", str(token_file)]
+                if self.token_path is None:
+                    raise ValueError(
+                        "A token was loaded without a reusable token path."
+                    )
+                cmd += ["-t", str(self.token_path)]
 
             print(f"  Downloading {label} ({n_remaining} files)...")
             subprocess.run(cmd, check=True)
+            verification = self.verify_manifest_downloads(manifest_path, dl_dir)
+            failed = verification.loc[~verification["status"].eq("verified")]
+            if not failed.empty:
+                counts = failed["status"].value_counts().to_dict()
+                raise RuntimeError(
+                    f"GDC download verification failed for {label}: {counts}."
+                )
 
     def download(
         self,

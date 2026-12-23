@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any, NoReturn
+
+from .BasePlot import raise_accessor_not_callable
+
 
 class MafPlot:
     """MAF-level plotting and comparison namespace."""
 
     def __init__(self, maf):
         self.maf = maf
+
+    def __call__(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise_accessor_not_callable(self, "maf")
 
     def titv(self, **kwargs):
         """Draw per-sample Ti/Tv substitution composition."""
@@ -28,10 +35,15 @@ class MafPlot:
         return plot_vaf(self.maf, **kwargs)
 
     def compare_cohorts(self, other, **kwargs):
-        """Compare gene mutation frequencies against another MAF cohort."""
-        from .wes import compare_cohorts
+        """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.compare_cohorts`.
 
-        return compare_cohorts(self.maf, other, **kwargs)
+        .. deprecated:: 0.6.0
+            Use :meth:`MAF.compare_cohorts`.
+        """
+        from .._deprecation import warn_deprecated
+
+        warn_deprecated("MAF.plot.compare_cohorts()", "MAF.compare_cohorts()")
+        return self.maf.compare_cohorts(other, **kwargs)
 
     def forest(self, compare_result, **kwargs):
         """Draw a forest-style plot from ``compare_cohorts`` output."""
@@ -49,10 +61,15 @@ class MafPlot:
         return plot_overview(self.maf, **kwargs)
 
     def summary_stats(self):
-        """Cohort-level summary numbers (dict); no plot."""
-        from .wes import summary_stats
+        """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.summary_stats`.
 
-        return summary_stats(self.maf)
+        .. deprecated:: 0.6.0
+            Use :meth:`MAF.summary_stats`.
+        """
+        from .._deprecation import warn_deprecated
+
+        warn_deprecated("MAF.plot.summary_stats()", "MAF.summary_stats()")
+        return self.maf.summary_stats()
 
     def sample_burden(self, **kwargs):
         """Per-sample mutation burden stacked by functional consequence."""
@@ -110,15 +127,33 @@ class MafPlot:
         --------
         >>> maf.plot.lollipop("TP53").plot()
         """
-        from .LollipopPlot import LollipopPlot
+        from .LollipopPlot import LollipopPlot, resolve_lollipop_domains
 
         AA_length, mutations_data = self.maf.get_protein_info(gene)
+        if AA_length is None and mutations_data:
+            # cBioPortal / HGVSp-only inputs carry positions but no protein
+            # length; take it from the domain table instead.
+            AA_length = self.maf.infer_protein_length(
+                gene,
+                max(entry["position"] for entry in mutations_data),
+                protein_domains_path,
+            )
         if AA_length is None:
+            genes = self.maf["Hugo_Symbol"] if "Hugo_Symbol" in self.maf else None
+            if genes is not None and not genes.eq(gene).any():
+                top = genes.value_counts().index[:10].tolist()
+                raise ValueError(
+                    f"Gene {gene!r} has no mutations in this MAF. Most mutated "
+                    f"genes here: {top}."
+                )
             raise ValueError(
                 f"No protein-position data for {gene!r} in this MAF "
-                "(a populated 'Protein_position' column is required)."
+                "(needs Protein_position, HGVSp_Short or Protein_Change, and "
+                "a protein length from 'pos/length' or the domain table)."
             )
-        domains, _ = self.maf.get_domain_info(gene, AA_length, protein_domains_path)
+        domains = resolve_lollipop_domains(
+            self.maf, gene, AA_length, protein_domains_path=protein_domains_path
+        )
         return LollipopPlot(
             protein_name=gene,
             protein_length=AA_length,

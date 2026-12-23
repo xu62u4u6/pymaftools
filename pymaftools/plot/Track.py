@@ -12,7 +12,9 @@ sample/feature annotation tracks come in later stages.
 from __future__ import annotations
 
 import copy
+import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -22,6 +24,8 @@ from matplotlib import cm, ticker
 from matplotlib.axes import Axes
 from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.patches import Rectangle
+
+from .ColorManager import ColorManager
 
 
 def _normalize_colorbar(value: str | bool) -> str:
@@ -38,6 +42,32 @@ def _normalize_colorbar(value: str | bool) -> str:
             f"colorbar must be 'inset', 'legend', 'off' or bool; got {value!r}"
         )
     return value
+
+
+def _fit_linewidths(ax: Axes, linewidths: float, shape: tuple[int, int]) -> float:
+    """Shrink cell gridlines so they cannot hide the cells they separate.
+
+    ``linewidths`` is in points and is drawn on every cell edge. With many
+    samples a cell can be narrower than the gridline itself; a fixed 1 pt white
+    line then paints over every cell and the matrix renders **blank** without any
+    error (958-sample bundled cohort). The width is capped at 20% of the smaller
+    cell side and dropped to 0 once cells are under 2 pt, so small cohorts keep
+    their exact look and large cohorts stay visible.
+    """
+    if not linewidths:
+        return linewidths
+    nrows, ncols = max(int(shape[0]), 1), max(int(shape[1]), 1)
+    fig = ax.get_figure()
+    if fig is None:
+        return linewidths
+    bbox = ax.get_position()
+    fig_w_in, fig_h_in = fig.get_size_inches()
+    cell_pt = min(
+        bbox.width * fig_w_in * 72 / ncols, bbox.height * fig_h_in * 72 / nrows
+    )
+    if cell_pt < 2:
+        return 0.0
+    return min(float(linewidths), 0.2 * cell_pt)
 
 
 def draw_categorical_heatmap(
@@ -67,6 +97,9 @@ def draw_categorical_heatmap(
     if has_unknown:
         color_list.append(unknown_color)
     cmap = ListedColormap(color_list)
+
+    if "linewidths" in kwargs:
+        kwargs["linewidths"] = _fit_linewidths(ax, kwargs["linewidths"], table.shape)
 
     # plot heatmap
     sns.heatmap(
@@ -131,7 +164,7 @@ class MainMatrixTrack(Track):
         show_all_categories: bool = False,
     ) -> None:
         self.table = table
-        self.cmap_dict = cmap_dict
+        self.cmap_dict = self._colour_every_class(table, cmap_dict)
         self.linecolor = linecolor
         self.linewidths = linewidths
         self.show_frame = show_frame
@@ -140,6 +173,25 @@ class MainMatrixTrack(Track):
         self.ytick_fontsize = ytick_fontsize
         self.show_ylabel = show_ylabel
         self.show_all_categories = show_all_categories
+        mask = getattr(table, "observation_mask", None)
+        self.observed = None if mask is None else mask.to_frame()
+
+    @classmethod
+    def _colour_every_class(cls, table: pd.DataFrame, cmap_dict: dict) -> dict:
+        """Extend ``cmap_dict`` with the classes in ``table`` it does not name.
+
+        A mutated cell without a colour would be drawn white, exactly like wild
+        type. Blank cells and numbers are not class names, and the copy-number
+        map leaves the neutral state out on purpose.
+        """
+        if cmap_dict.keys() == ColorManager.CNV_CMAP.keys():
+            return cmap_dict
+        classes = [
+            label
+            for label in pd.unique(table.to_numpy().ravel())
+            if isinstance(label, (str, bool, np.bool_)) and label not in cls._WILDTYPE
+        ]
+        return ColorManager().extend_cmap(cmap_dict, classes)
 
     def render(self, ax: Axes) -> Axes:
         _fig, ax, _legend_info = draw_categorical_heatmap(
@@ -151,6 +203,7 @@ class MainMatrixTrack(Track):
             vmin=0,  # ensure mapping uses full range
             vmax=len(self.cmap_dict),
         )
+        self._draw_not_assessed(ax)
 
         ax.set_xticks([])
         ax.set_xlabel("")
@@ -178,6 +231,44 @@ class MainMatrixTrack(Track):
                 ax.add_patch(rect)
         return ax
 
+    def _unobserved_cells(self) -> np.ndarray:
+        if self.observed is None:
+            return np.zeros(self.table.shape, dtype=bool)
+        observed = self.observed.reindex(
+            index=self.table.index, columns=self.table.columns, fill_value=True
+        )
+        return ~observed.to_numpy(dtype=bool)
+
+    def _draw_not_assessed(self, ax: Axes) -> None:
+        """Hatch cells the ObservationMask marks unobserved (not sequenced),
+        keeping them visually distinct from both solid-grey Missense_Mutation
+        and white observed wild-type."""
+        rows, cols = np.nonzero(self._unobserved_cells())
+        lw = _fit_linewidths(ax, self.linewidths, self.table.shape)
+        for row, col in zip(rows, cols):
+            ax.add_patch(
+                Rectangle(
+                    (col, row),
+                    1,
+                    1,
+                    facecolor=ColorManager.NOT_ASSESSED_COLOR,
+                    edgecolor=ColorManager.NOT_ASSESSED_HATCH_COLOR,
+                    hatch=ColorManager.NOT_ASSESSED_HATCH,
+                    linewidth=0,
+                )
+            )
+            if lw > 0:
+                ax.add_patch(
+                    Rectangle(
+                        (col, row),
+                        1,
+                        1,
+                        facecolor="none",
+                        edgecolor=self.linecolor,
+                        linewidth=lw,
+                    )
+                )
+
     # wild-type / no-mutation sentinels never worth a legend entry. Note the
     # matrix stores boolean ``False`` for wild-type while the cmap keys it as the
     # string ``"False"`` — exclude both. (PLOTTING_REVIEW P1#4)
@@ -185,7 +276,9 @@ class MainMatrixTrack(Track):
 
     def legend_entries(self) -> dict[str, dict]:
         if self.show_all_categories:
-            legend = {k: v for k, v in self.cmap_dict.items() if k != "Unknown"}
+            legend = dict(self.cmap_dict)
+            if self._unobserved_cells().any():
+                legend["Not assessed"] = dict(ColorManager.NOT_ASSESSED_STYLE)
             return {"Mutation": legend}
 
         # Default: only categories that actually occur in the matrix and are not
@@ -196,8 +289,10 @@ class MainMatrixTrack(Track):
         legend = {
             k: v
             for k, v in self.cmap_dict.items()
-            if k != "Unknown" and k in present and k not in self._WILDTYPE
+            if k in present and k not in self._WILDTYPE
         }
+        if self._unobserved_cells().any():
+            legend["Not assessed"] = dict(ColorManager.NOT_ASSESSED_STYLE)
         return {"Mutation": legend}
 
     def subset(self, feat=None, samp=None) -> "MainMatrixTrack":
@@ -208,6 +303,10 @@ class MainMatrixTrack(Track):
         if samp is not None:
             table = table.iloc[:, samp]
         new.table = table
+        if self.observed is not None:
+            new.observed = self.observed.reindex(
+                index=table.index, columns=table.columns
+            )
         return new
 
 
@@ -259,15 +358,16 @@ class NumericMatrixTrack(Track):
         if vmin is None and vmax is None:
             if self.symmetric:
                 vextreme = max(abs(table.min().min()), abs(table.max().max()))
-                vmin, vmax, center = -vextreme, vextreme, 0
+                vmin, vmax = -vextreme, vextreme
             else:
                 vmin = table.min().min()
                 vmax = table.max().max()
-                center = (vmin + vmax) / 2
         elif vmin is None or vmax is None:
             raise ValueError("Both vmin and vmax must be specified.")
-        else:
-            center = 0
+        # No seaborn ``center``: with an asymmetric vmin/vmax it squeezes the
+        # data into half of the colormap while the colorbar (plain Normalize)
+        # shows the full range, so cell colours disagreed with the colorbar.
+        center = None
 
         sns.heatmap(
             table,
@@ -280,7 +380,7 @@ class NumericMatrixTrack(Track):
             yticklabels=self.yticklabels,
             annot=self.annot,
             fmt=self.fmt,
-            linewidths=self.linewidths,
+            linewidths=_fit_linewidths(ax, self.linewidths, table.shape),
         )
         ax.set_xticks([])
         ax.set_xlabel("")
@@ -354,6 +454,25 @@ class BarTrack(Track):
       series drawn in ``color`` with no legend;
     - a DataFrame stacks its columns, coloured by ``cmap`` (which also drives
       the legend), e.g. ``sample_metadata[["tmb_Truncating", ...]]``.
+
+    Each track's value axis ends at its own largest bar, so equal lengths in
+    two tracks mean different values. Give tracks that are meant to be compared
+    the same ``unit`` (any text, e.g. ``"%"``): an ``OncoPlot`` then draws them
+    on one scale, whether they sit side by side or mirrored around the matrix
+    (use the same ``size`` too, so the scale is also equally long on paper).
+    Tracks with different units keep separate scales. ``vmax`` fixes the end of
+    the value axis, for tracks sharing the unit as well; it must not be smaller
+    than the largest bar.
+
+    ``bar_value=True`` writes the value at the end of each bar of a single
+    series; ``value_format`` turns a value into that text, e.g.
+    ``"{:.0f}%".format``.
+
+    ``scale="log"`` keeps small bars readable next to a long tail (e.g. TMB).
+    Bar length is ``log(1 + value)`` and the ticks show the original values. A
+    plain log axis has no place for 0; here 0 is the labelled baseline and a
+    value of 1 is visibly above it. The drawn label ends in ``(log)``. Only a
+    single series of non-negative values can be drawn this way.
     """
 
     side = "top"
@@ -368,28 +487,66 @@ class BarTrack(Track):
         color: str = "gray",
         grow: str = "out",
         bar_value: bool = False,
+        value_format: Callable[[float], str] = "{:.1f}".format,
         fontsize: int = 6,
         ylabel_size: int = 8,
         size: float = 1.0,
+        unit: str | None = None,
+        vmax: float | None = None,
+        scale: str = "linear",
     ) -> None:
         if grow not in ("out", "in"):
             raise ValueError(f"grow must be 'out' or 'in'; got {grow!r}")
+        if scale not in ("linear", "log"):
+            raise ValueError(f"scale must be 'linear' or 'log'; got {scale!r}")
         self.frame = self._as_frame(data)
         self.label = label
+        self.scale = scale
+        if scale == "log":
+            self._require_log_drawable()
         self.side = side
         self.cmap = cmap
         self.color = color
         self.grow = grow
         self.bar_value = bar_value
+        self.value_format = value_format
         self.fontsize = fontsize
         self.ylabel_size = ylabel_size
         self.size = size
         # grouped rendering draws one sliced copy per section; only the first
         # keeps the value label (OncoPlot toggles this on the sliced copies).
         self.show_label = True
-        # Pinned value-axis max for grouped rendering (set by
-        # OncoPlot._fix_shared_scales so sliced sections share one scale).
+        self.unit = unit
+        self.vmax = vmax
+        # Pinned value-axis max (set by OncoPlot._pin_bar_scales so same-unit
+        # tracks and the sliced sections of one track share one scale).
         self._shared_max: float | None = None
+        if vmax is not None:
+            largest = self._largest_bar()
+            if not (np.isfinite(vmax) and vmax > 0 and vmax >= largest):
+                raise ValueError(
+                    f"vmax={vmax!r} would cut off bars of BarTrack {label!r}: its "
+                    f"largest bar is {largest:g}. Pass a positive vmax of at least "
+                    "that, or omit vmax to fit the data."
+                )
+
+    def _require_log_drawable(self) -> None:
+        """Raise for data whose bars would mislead or fail on a log axis."""
+        if self.frame.shape[1] > 1:
+            raise ValueError(
+                f"BarTrack {self.label!r} stacks {self.frame.shape[1]} series; on a "
+                "log axis segment lengths would not reflect their values. Draw the "
+                "total instead, BarTrack(data.sum(axis=1), label, scale='log'), or "
+                "keep the stack with scale='linear'."
+            )
+        values = self.frame.to_numpy(dtype=float)
+        negative = values[values < 0]
+        if len(negative):
+            raise ValueError(
+                f"BarTrack {self.label!r} has {len(negative)} negative value(s) "
+                f"(lowest {negative.min():g}), which a log axis cannot show. Use "
+                "scale='linear', or pass non-negative values such as data.abs()."
+            )
 
     @staticmethod
     def _as_frame(data) -> pd.DataFrame:
@@ -404,43 +561,109 @@ class BarTrack(Track):
         """Backward-compatible 1-D view: the per-position stacked total."""
         return self.frame.sum(axis=1).to_numpy()
 
+    @property
+    def title(self) -> str:
+        """Label as drawn; a log axis says so, since a thin track may have room
+        for two ticks only, which would read as a linear axis."""
+        return f"{self.label} (log)" if self.scale == "log" else f"{self.label}"
+
+    def _largest_bar(self) -> float:
+        """Largest stacked total, counting missing segments as 0."""
+        if not len(self.frame):
+            return 0.0
+        return float(np.nansum(self.frame.to_numpy(dtype=float), axis=1).max())
+
+    def _axis_max(self) -> float:
+        """End of the value axis: pinned scale, else ``vmax``, else the data."""
+        limit = self._shared_max if self._shared_max is not None else self.vmax
+        if limit is None:
+            limit = self._largest_bar()
+        return limit if limit > 0 else 1.0
+
     def render(self, ax: Axes) -> Axes:
         frame = self.frame
         n = len(frame)
         pos = np.arange(n)
         horizontal = self.side in ("left", "right")
+        edge_kwargs = (
+            {"edgecolor": "white"} if n <= 50 else {"edgecolor": "none", "linewidth": 0}
+        )
+
+        # Below ~20 px per bar the 5% gap rounds to a full white pixel every few
+        # bars; next to tall log bars that looks like samples with a value of 0.
+        thickness = 1.0 if self.scale == "log" and n > 50 else 0.95
 
         offset = np.zeros(n)
+        nan_examples: list[str] = []
+        nan_count = 0
         for col in frame.columns:
             vals = frame[col].to_numpy(dtype=float)
+            nan_mask = np.isnan(vals)
+            if nan_mask.any():
+                nan_count += int(nan_mask.sum())
+                if len(nan_examples) < 3:
+                    for idx in frame.index[nan_mask]:
+                        if len(nan_examples) >= 3:
+                            break
+                        label = f"{idx}:{col}" if frame.shape[1] > 1 else str(idx)
+                        nan_examples.append(label)
+            plot_vals = np.where(nan_mask, 0.0, vals)
             color = self.cmap.get(col, self.color) if self.cmap else self.color
             if horizontal:
                 ax.barh(
-                    pos, vals, left=offset, height=0.95, color=color, edgecolor="white"
+                    pos,
+                    plot_vals,
+                    left=offset,
+                    height=thickness,
+                    color=color,
+                    **edge_kwargs,
                 )
             else:
                 ax.bar(
-                    pos, vals, bottom=offset, width=0.95, color=color, edgecolor="white"
+                    pos,
+                    plot_vals,
+                    bottom=offset,
+                    width=thickness,
+                    color=color,
+                    **edge_kwargs,
                 )
-            offset = offset + vals
+            offset = offset + plot_vals
 
-        vmax = (
-            self._shared_max
-            if self._shared_max is not None
-            else (float(offset.max()) if n else 1.0)
-        )
-        vmax = vmax if vmax and vmax > 0 else 1.0
+        if nan_count:
+            track_name = self.label or "BarTrack"
+            warnings.warn(
+                f"BarTrack {track_name!r} contains {nan_count} NaN value(s) "
+                f"(examples: {nan_examples}); rendering missing values at height 0 "
+                "so non-missing bars remain visible.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        vmax = self._axis_max()
+        grows_left = (self.side == "left") == (self.grow == "out")
 
         if self.bar_value and frame.shape[1] == 1:
             totals = frame.iloc[:, 0].to_numpy(dtype=float)
             for i, value in enumerate(totals):
+                if np.isnan(value):
+                    continue
                 if horizontal:
+                    # Written past the bar's end, on whichever side it grows to.
                     ax.text(
-                        value, i, f"{value:.1f}", va="center", fontsize=self.fontsize
+                        value,
+                        i,
+                        self.value_format(value),
+                        ha="right" if grows_left else "left",
+                        va="center",
+                        fontsize=self.fontsize,
                     )
                 else:
                     ax.text(
-                        i, value, f"{value:.1f}", ha="center", fontsize=self.fontsize
+                        i,
+                        value,
+                        self.value_format(value),
+                        ha="center",
+                        fontsize=self.fontsize,
                     )
 
         if horizontal:
@@ -448,8 +671,7 @@ class BarTrack(Track):
             ax.set_ylim(n - 0.5, -0.5)
             ax.set_yticks([])
             # value axis = x; "out" grows away from the matrix (left side mirrors)
-            invert = (self.side == "left") == (self.grow == "out")
-            ax.set_xlim(vmax, 0) if invert else ax.set_xlim(0, vmax)
+            ax.set_xlim(vmax, 0) if grows_left else ax.set_xlim(0, vmax)
             value_spine = "bottom"
         else:
             # position axis = x, aligned to matrix columns
@@ -460,23 +682,59 @@ class BarTrack(Track):
             ax.set_ylim(vmax, 0) if invert else ax.set_ylim(0, vmax)
             value_spine = "left"
 
+        if self.scale == "log":
+            self._apply_log_axis(ax, vmax, horizontal)
+
         # Value label on the track's OUTWARD edge (away from the matrix), so it
         # never intrudes into the heatmap or collides with another track's label
         # at a shared corner. A bottom track's outward edge is below it (xlabel);
         # the others read fine as a top title (their matrix side is up/left/right).
         if self.label and self.show_label:
             if self.side == "bottom":
-                ax.set_xlabel(self.label, fontsize=self.ylabel_size)
+                ax.set_xlabel(self.title, fontsize=self.ylabel_size)
             else:
-                ax.set_title(self.label, fontsize=self.ylabel_size)
+                ax.set_title(self.title, fontsize=self.ylabel_size)
 
-        # Frameless house style: keep only a light value-axis spine.
+        # Frameless house style: keep only a light value-axis spine and a
+        # transparent background so adjacent track ticks are never occluded.
+        ax.patch.set_visible(False)
         for name, spine in ax.spines.items():
             spine.set_visible(name == value_spine)
         ax.spines[value_spine].set_color("#444444")
         ax.spines[value_spine].set_linewidth(0.8)
         ax.tick_params(labelsize=self.fontsize, length=2, width=0.5)
         return ax
+
+    def _apply_log_axis(self, ax: Axes, vmax: float, horizontal: bool) -> None:
+        """Switch the value axis to ``log(1 + value)`` with ticks in original
+        units: 0 and as many powers of ten as fit without overprinting."""
+        set_scale = ax.set_xscale if horizontal else ax.set_yscale
+        set_scale("function", functions=(np.log1p, np.expm1))
+
+        if vmax < 10:  # fewer than two decades: evenly spaced ticks say more
+            candidates = ticker.MaxNLocator(nbins=3).tick_values(0, vmax)
+            candidates = [tick for tick in candidates if 0 < tick <= vmax]
+        else:
+            candidates = [10.0**k for k in range(int(np.log10(vmax)) + 1)]
+        fig_width, fig_height = ax.figure.get_size_inches() * 72
+        box = ax.get_position()
+        axis_pt = box.width * fig_width if horizontal else box.height * fig_height
+
+        def position(tick: float) -> float:
+            return axis_pt * np.log1p(tick) / np.log1p(vmax)
+
+        # Keep 0 and the largest tick, then fill in downwards where there is room.
+        kept: list[float] = []
+        for tick in reversed(candidates):
+            label_pt = self.fontsize * (0.7 * len(f"{tick:g}") + 0.5)
+            spacing = label_pt if horizontal else 1.2 * self.fontsize
+            if position(tick) >= spacing and (
+                not kept or position(kept[-1]) - position(tick) >= spacing
+            ):
+                kept.append(tick)
+        ticks = [0.0, *reversed(kept)]
+        set_ticks = ax.set_xticks if horizontal else ax.set_yticks
+        set_ticks(ticks, labels=[f"{tick:g}" for tick in ticks])
 
     def legend_entries(self) -> dict[str, dict] | None:
         # A legend only makes sense for the stacked (cmap) form; a single series
@@ -496,6 +754,21 @@ class BarTrack(Track):
         elif feat is not None:
             new.frame = self.frame.iloc[feat]
         return new
+
+
+def _fit_annot_fontsize(ax: Axes, shape: tuple[int, int], requested: float) -> float:
+    """Cap heatmap annotation font size so ``0.50`` fits inside narrow strips."""
+    nrows, ncols = shape
+    if nrows <= 0 or ncols <= 0 or ax.figure is None:
+        return float(requested)
+    fig_w, fig_h = ax.figure.get_size_inches()
+    pos = ax.get_position()
+    cell_w_pt = pos.width * fig_w * 72.0 / ncols
+    cell_h_pt = pos.height * fig_h * 72.0 / nrows
+    # "0.50" in DejaVu Sans spans roughly 2.45 * fontsize points in width.
+    max_for_width = (cell_w_pt * 0.86) / 2.45
+    max_for_height = cell_h_pt * 0.78
+    return max(3.5, min(float(requested), max_for_width, max_for_height))
 
 
 class FreqTrack(Track):
@@ -521,6 +794,11 @@ class FreqTrack(Track):
         self.annot_fontsize = annot_fontsize
         self.linewidths = linewidths
         self.xtick_fontsize = xtick_fontsize
+        self.size = (
+            max(1.6, 1.4 * freq_data.shape[1])
+            if annot
+            else max(1.0, float(freq_data.shape[1]))
+        )
         # Frequencies are proportions, so the colour scale is pinned to 0-1 by
         # default; this keeps every freq strip (overall and per-group sections)
         # on one comparable scale. Pass vmin/vmax to override.
@@ -528,17 +806,20 @@ class FreqTrack(Track):
         self.vmax = vmax
 
     def render(self, ax: Axes) -> Axes:
+        effective_fontsize = _fit_annot_fontsize(
+            ax, self.freq_data.shape, self.annot_fontsize
+        )
         sns.heatmap(
             self.freq_data,
             cbar=False,
-            linewidths=self.linewidths,
+            linewidths=_fit_linewidths(ax, self.linewidths, self.freq_data.shape),
             linecolor=self.line_color,
             ax=ax,
             xticklabels=self.freq_data.columns,
             yticklabels=False,
             annot=self.annot,
             fmt=".2f",
-            annot_kws={"size": self.annot_fontsize},
+            annot_kws={"size": effective_fontsize},
             cmap="Blues",
             vmin=self.vmin,
             vmax=self.vmax,
@@ -741,7 +1022,7 @@ class NumericTrack(Track):
             self.data,
             cmap=self.cmap,
             cbar=False,
-            linewidths=self.linewidths,
+            linewidths=_fit_linewidths(ax, self.linewidths, self.data.shape),
             linecolor=self.line_color,
             ax=ax,
             xticklabels=False,

@@ -1,36 +1,39 @@
 [build-system]
-requires = ["setuptools>=77.0,<83.0", "wheel>=0.43,<1.0", "setuptools-scm>=8,<11"]
+requires = ["setuptools>=77.0,<85.0", "wheel>=0.43,<1.0", "setuptools-scm>=8,<11"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymaftools"
 dynamic = ["version"]   # derived from the git tag by setuptools-scm
-description = "Python package for handling and analyzing Mutation Annotation Format (MAF) files."
+description = "MAF and multi-omics cancer genomics toolkit: mutation matrices, statistics and oncoplots."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+  "bioinformatics", "cancer-genomics", "maf", "mutation-annotation-format",
+  "somatic-mutation", "oncoplot", "tcga", "multi-omics", "vcf", "copy-number",
+]
 
 authors = [
   { name = "Ding-Yang Liu", email = "199928ltyos@gmail.com" }
 ]
 
 dependencies = [
-  "pandas>=2.2,<3.0",
-  "numpy>=1.24,<3.0",
+  "pandas>=2.2.2,<3.0",
+  "numpy>=2.0,<3.0",
   "networkx>=3.0,<4.0",
-  "matplotlib>=3.7,<4.0",
-  "seaborn>=0.12,<1.0",
+  "matplotlib>=3.8.4,<4.0",
+  "seaborn>=0.13,<1.0",
   "statannotations>=0.6,<1.0",
-  "scikit-learn>=1.2,<2.0",
-  "statsmodels>=0.14,<1.0",
-  "scipy>=1.10,<2.0",
+  "scikit-learn>=1.4.2,<2.0",
+  "statsmodels>=0.14.2,<1.0",
+  "scipy>=1.13,<2.0",
   "requests>=2.28,<3.0",
   "pybiomart>=0.2,<1.0",
-  "beautifulsoup4>=4.12,<5.0",
   "tqdm>=4.64,<5.0",
-  "tables>=3.8,<4.0",
-  "typing-extensions>=4.4,<5.0",
+  "tables>=3.10,<4.0",
+  "typing-extensions>=4.7,<5.0",
   "tomli>=2.0,<3.0; python_version < '3.11'"
 ]
 
@@ -44,6 +47,7 @@ docs = [
   "sphinx>=7.0,<10.0",
   "sphinx-rtd-theme>=2.0,<4.0",
   "sphinx-autodoc-typehints>=2.0,<4.0",
+  "sphinx-llms-txt>=0.7,<1.0",
 ]
 anndata = [
   "anndata>=0.10,<1.0",
@@ -64,6 +68,10 @@ dev = [
 Homepage = "https://github.com/xu62u4u6/pymaftools"
 Documentation = "https://dionic.xyz/pymaftools/"
 
+[project.scripts]
+pymaftools = "pymaftools.cli:main"
+pymaftools-ai = "pymaftools.ai_install:main"
+
 [tool.ruff]
 target-version = "py310"
 
@@ -78,6 +86,14 @@ ignore = ["E501"]  # line length handled by formatter
 where = ["."]
 include = ["pymaftools*"]
 exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+pymaftools = [
+  "ai_assets/agents/*.toml",
+  "ai_assets/skills/pymaftools/*.md",
+  "ai_assets/skills/pymaftools/agents/*.yaml",
+  "ai_assets/skills/pymaftools/references/*.md",
+]
 
 [tool.setuptools_scm]
 # Single source of truth: the package version comes from the git tag

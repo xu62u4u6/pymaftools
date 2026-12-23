@@ -13,9 +13,20 @@ from .core.Cohort import Cohort
 from .core.CopyNumberVariationTable import CopyNumberVariationTable
 from .core.ExpressionTable import ExpressionTable
 from .core.MAF import MAF
+from .core.ObservationMask import ObservationMask
 from .core.PivotTable import PivotTable, capture_size
+from .core.SampleManifest import SampleManifest
 from .core.SignatureTable import SignatureTable
 from .core.SmallVariationTable import SmallVariationTable
+from .core.TMBAudit import TMBAudit
+from .core.VariantClassCountTable import VariantClassCountTable
+from .provenance import (
+    Provenance,
+    get_provenance,
+    session_info,
+    to_json,
+    to_jsonable,
+)
 from .datasets import (
     example_maf_path,
     example_table_path,
@@ -51,7 +62,9 @@ _LAZY_EXPORTS = {
     "ColorManager": ".plot.ColorManager",
     "FontManager": ".plot.FontManager",
     "ModelPlot": ".plot.ModelPlot",
+    "figure_summary": ".plot.summary",
     "compare_cohorts": ".plot.wes",
+    "detect_kataegis": ".plot.wes",
     "infer_vaf": ".plot.wes",
     "mutation_burden_by_class": ".plot.wes",
     "plot_cohort_comparison_forest": ".plot.wes",
@@ -65,7 +78,6 @@ _LAZY_EXPORTS = {
     "top_mutated_genes": ".plot.wes",
     # model
     "OmicsStackingModel": ".model.StackingModel",
-    "ASCStackingModel": ".model.StackingModel",
     "evaluate_model": ".model.modelUtils",
     "get_importance": ".model.modelUtils",
     "cross_validate_importance": ".model.modelUtils",
@@ -84,11 +96,28 @@ _LAZY_EXPORTS = {
     "TCGAMethylationBuilder": ".io.tcga",
     "TCGAClinicalBuilder": ".io.tcga",
     # utils
-    "read_GMT": ".utils.geneset",
-    "fetch_msigdb_geneset": ".utils.geneset",
     "get_exon_size": ".utils.geneinfo",
     "load_gene_sizes": ".utils.geneinfo",
-    "PCA_CCA": ".utils.reduction",
+}
+
+# Names deprecated at the top level in 0.6.0: still importable (with a
+# DeprecationWarning) until pymaftools 1.0, but no longer part of ``__all__``.
+# Project-specific helpers belong in their submodule, not the package root.
+_DEPRECATED_EXPORTS = {
+    # name: (module, attribute, replacement shown to the user)
+    "PCA_CCA": (".utils.reduction", "PCA_CCA", "pymaftools.utils.reduction.PCA_CCA"),
+}
+
+# Names removed in 0.6.0 (project-specific or superseded); accessing them
+# raises with the replacement instead of a bare AttributeError.
+_REMOVED_EXPORTS = {
+    "ASCStackingModel": (
+        "use OmicsStackingModel and read one class column: "
+        "model.predict_proba(X)[:, model.class_order.index('LUSC')]"
+    ),
+    "read_GMT": "use gseapy.read_gmt (pip install gseapy)",
+    "read_gmt": "use gseapy.read_gmt (pip install gseapy)",
+    "fetch_msigdb_geneset": "use gseapy.Msigdb().get_gmt(category=...)",
 }
 
 
@@ -97,8 +126,12 @@ __all__ = [
     "PivotTable",
     "capture_size",
     "MAF",
+    "SampleManifest",
+    "ObservationMask",
+    "TMBAudit",
     "CopyNumberVariationTable",
     "SmallVariationTable",
+    "VariantClassCountTable",
     "SimilarityMatrix",
     "ExpressionTable",
     "SignatureTable",
@@ -110,12 +143,28 @@ __all__ = [
     "load_example_table",
     "example_table_path",
     "read_h5",
+    "Provenance",
+    "get_provenance",
+    "session_info",
+    "to_json",
+    "to_jsonable",
     *_LAZY_EXPORTS,
 ]
 
 
 def __getattr__(name: str) -> Any:
     """Lazily load heavy top-level exports on first access."""
+    if name in _DEPRECATED_EXPORTS:
+        from ._deprecation import warn_deprecated
+
+        module_name, attribute, replacement = _DEPRECATED_EXPORTS[name]
+        warn_deprecated(f"pymaftools.{name}", replacement, stacklevel=3)
+        # Not cached in globals(): every access keeps warning.
+        return getattr(import_module(module_name, __name__), attribute)
+    if name in _REMOVED_EXPORTS:
+        raise AttributeError(
+            f"pymaftools.{name} was removed in 0.6.0; {_REMOVED_EXPORTS[name]}"
+        )
     module_name = _LAZY_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

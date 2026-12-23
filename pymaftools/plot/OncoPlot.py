@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.font_manager import FontProperties
 from matplotlib.gridspec import GridSpec
+from matplotlib.textpath import TextPath
+from matplotlib.transforms import offset_copy
 from .BasePlot import BasePlot
+from .style import ACCENT
 from .Track import (
     Track,
     MainMatrixTrack,
@@ -21,6 +27,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..core.PivotTable import PivotTable
+
+
+def _percent_label(percent: float) -> str:
+    """``46.3`` -> ``"46%"``, rounded like the heat strip's two decimals so the
+    two styles never disagree on a tie (0.465 is ``0.47`` there, so ``47%``)."""
+    return f"{float(f'{percent / 100:.2f}'):.0%}"
 
 
 class OncoPlot(BasePlot):
@@ -327,25 +339,93 @@ class OncoPlot(BasePlot):
 
         Examples
         --------
+        >>> tmb_cols = [f"tmb_{g}" for g in ColorManager.FUNCTIONAL_ORDER]
+        >>> functional_counts = pt.sample_metadata[tmb_cols].rename(
+        ...     columns=lambda col: col.removeprefix("tmb_")
+        ... )
         >>> op.add_track(BarTrack(
-        ...     pt.sample_metadata[[f"tmb_{g}" for g in ColorManager.FUNCTIONAL_ORDER]],
-        ...     side="top", label="TMB", cmap=ColorManager.FUNCTIONAL_CMAP))
+        ...     functional_counts, side="top", label="Mutation count",
+        ...     cmap=ColorManager.FUNCTIONAL_CMAP))
         """
         self.tracks.append(track)
         return self
 
-    def add_bar(self, bar_col: str = "TMB", side: str = "top", **kwargs) -> OncoPlot:
-        """Register a per-sample bar track (e.g. TMB) for ``render()``."""
+    def add_bar(
+        self, bar_col: str = "mutations_count", side: str = "top", **kwargs
+    ) -> OncoPlot:
+        """Register a per-sample bar track for ``render()``.
+
+        ``kwargs`` go to :class:`BarTrack`; pass the same ``unit=`` to bars that
+        should be compared, so they are drawn on one scale. ``scale="log"``
+        keeps small bars readable when a few samples are far above the rest;
+        zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
+        """
         if bar_col not in self.sample_metadata.columns:
-            hint = " Please do table.calculate_tmb() first." if bar_col == "TMB" else ""
+            hint = (
+                " Attach audited TMB from MAF.calculate_tmb_audit().summary first."
+                if bar_col == "TMB"
+                else ""
+            )
             raise ValueError(f"Column '{bar_col}' not found in sample metadata.{hint}")
         track = BarTrack(self.sample_metadata[bar_col].values, bar_col, **kwargs)
         track.side = side
+        track.summary_info = self._column_info(
+            self.sample_metadata[bar_col], bar_col, "sample_metadata"
+        )
+        self._warn_uninformative(track.summary_info)
         self.tracks.append(track)
         return self
 
+    @staticmethod
+    def _column_info(series: pd.Series, column: str, source: str) -> dict:
+        """Facts about the data behind one track, for :meth:`summary`."""
+        n_values = int(len(series))
+        n_missing = int(series.isna().sum())
+        return {
+            "column": str(column),
+            "source": source,
+            "n_values": n_values,
+            "n_missing": n_missing,
+            "n_distinct": int(series.nunique(dropna=True)),
+        }
+
+    @staticmethod
+    def _warn_uninformative(info: dict) -> None:
+        """Warn at registration when a track's column cannot show anything."""
+        if info["n_values"] and info["n_missing"] == info["n_values"]:
+            warnings.warn(
+                f"Column {info['column']!r} in {info['source']} is entirely "
+                "missing (NaN) for the plotted items, so its track will be blank. "
+                "Check the metadata mapping (IDs, value spelling) before plotting.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    @staticmethod
+    def _require_columns(metadata, columns, where: str, hint: str = "") -> None:
+        """Raise a ValueError naming missing columns and what is available."""
+        missing = [c for c in columns if c not in metadata.columns]
+        if missing:
+            available = list(metadata.columns)
+            raise ValueError(
+                f"Column(s) {missing} not found in {where}. "
+                f"Available: {available[:15]}{'...' if len(available) > 15 else ''}."
+                f"{hint}"
+            )
+
+    _FREQ_HINT = (
+        " Frequencies are computed on the table, not the plot: call "
+        "`table = table.add_freq()` (or `add_freq(groups=...)` for per-group "
+        "columns) before `table.plot.oncoplot()`."
+    )
+
     def add_freq(
-        self, freq_columns: list[str] | None = None, side: str = "right", **kwargs
+        self,
+        freq_columns: list[str] | None = None,
+        side: str = "right",
+        *,
+        style: str = "heatmap",
+        **kwargs,
     ) -> OncoPlot:
         """Register a per-feature frequency track for ``render()``.
 
@@ -357,9 +437,16 @@ class OncoPlot(BasePlot):
             :meth:`PivotTable.add_freq` (``groups=`` or ``group_col=``).
         side : {"right", "left"}, default "right"
             Which side of the matrix to place the strip(s) on.
+        style : {"heatmap", "bar"}, default "heatmap"
+            ``"heatmap"`` draws colour strips labelled ``0.46``; ``"bar"`` draws
+            one bar track per column labelled ``46%``. Both read the same
+            ``feature_metadata`` columns.
         **kwargs
             Forwarded to :class:`Track.FreqTrack` (e.g. ``annot``, ``linewidths``,
-            ``vmin``/``vmax`` — defaults pin the scale to 0–1).
+            ``vmin``/``vmax`` — defaults pin the scale to 0–1), or to
+            :class:`Track.BarTrack` for ``style="bar"`` (e.g. ``color``,
+            ``size``, ``fontsize``). Bars are in percent with ``unit="%"``, so
+            all of them share one scale; ``vmax=100`` ends it at 100%.
 
         Notes
         -----
@@ -368,12 +455,58 @@ class OncoPlot(BasePlot):
         is for 0–1 proportions on a shared scale.
         """
         freq_columns = ["freq"] if freq_columns is None else list(freq_columns)
+        self._require_columns(
+            self.feature_metadata, freq_columns, "feature_metadata", self._FREQ_HINT
+        )
+        if style == "bar":
+            return self._add_freq_bars(freq_columns, side, kwargs)
+        if style != "heatmap":
+            raise ValueError(f"style must be 'heatmap' or 'bar'; got {style!r}")
         track = FreqTrack(
             self.feature_metadata[freq_columns], line_color=self.line_color, **kwargs
         )
         track.side = side
+        track.summary_info = {"columns": [str(c) for c in freq_columns]}
         self.tracks.append(track)
         return self
+
+    # Axis end / longest frequency bar: leaves room for that bar's label.
+    _FREQ_BAR_HEADROOM = 1.7
+
+    def _add_freq_bars(self, freq_columns: list[str], side: str, kwargs: dict):
+        """Register one percent :class:`BarTrack` per frequency column."""
+        percent = self.feature_metadata[freq_columns] * 100
+        fontsize = kwargs.get("fontsize", 8)
+        options = {
+            "color": ACCENT,
+            "bar_value": True,
+            "value_format": _percent_label,
+            "fontsize": fontsize,
+            "size": self._freq_bar_size(freq_columns, fontsize),
+            "unit": "%",
+        }
+        largest = percent.max().max()
+        if largest > 0:
+            options["vmax"] = largest * self._FREQ_BAR_HEADROOM
+        for column in freq_columns:
+            track = BarTrack(percent[column], column, side=side, **(options | kwargs))
+            track.summary_info = self._column_info(
+                percent[column], column, "feature_metadata"
+            )
+            self._warn_uninformative(track.summary_info)
+            self.tracks.append(track)
+        return self
+
+    def _freq_bar_size(self, freq_columns: list[str], fontsize: float) -> float:
+        """Width ratio that fits a bar with its label, and the column title, on
+        a figure this wide (a fixed ratio collides on small figures)."""
+        title_pt = max(self._text_width_pt(column, 8) for column in freq_columns)
+        column_pt = max(7.5 * fontsize, title_pt + 8)
+        figure_pt = 72 * 0.775 * self.figsize[0]  # inside matplotlib's margins
+        # Matrix plus about 7 units of gene names, spacer and legend.
+        other_width = self.width_ratios[0] + 7
+        free_pt = max(figure_pt - column_pt * len(freq_columns), figure_pt / 4)
+        return max(2.5, other_width * column_pt / free_pt)
 
     def _add_annotation(self, metadata, columns, side, cmap_dict, default_cmap, kwargs):
         """Register one track per column, dtype-inferred (numeric vs categorical),
@@ -394,11 +527,22 @@ class OncoPlot(BasePlot):
         Columns absent from ``cmap_dict`` use the global ``cmap`` in ``kwargs``
         (numeric, default ``"Blues"`` in NumericTrack) or an auto-generated
         ``default_cmap`` palette (categorical)."""
+        columns = [columns] if isinstance(columns, str) else list(columns)
         horizontal = side in ("top", "bottom")
+        where = "sample_metadata" if horizontal else "feature_metadata"
+        self._require_columns(
+            metadata,
+            columns,
+            where,
+            " Attach it with table.add_sample_metadata(df) / "
+            "table.add_feature_metadata(df) before plotting.",
+        )
         for col in columns:
             series = metadata[col]
             data = series.to_frame().T if horizontal else series.to_frame()
-            if pd.api.types.is_numeric_dtype(series):
+            if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(
+                series
+            ):
                 # per-column cmap from cmap_dict (e.g. "coolwarm" for a signed
                 # delta column) takes precedence over a global cmap in kwargs.
                 numeric_kwargs = dict(kwargs)
@@ -428,12 +572,14 @@ class OncoPlot(BasePlot):
                     ytick_fontsize=self.ytick_fontsize,
                     **kwargs,
                 )
+            track.summary_info = self._column_info(series, col, where)
+            self._warn_uninformative(track.summary_info)
             self.tracks.append(track)
         return self
 
     def add_sample_annotation(
         self,
-        columns: list[str],
+        columns: str | list[str],
         side: str = "bottom",
         *,
         cmap_dict: dict | None = None,
@@ -446,8 +592,8 @@ class OncoPlot(BasePlot):
 
         Parameters
         ----------
-        columns : list of str
-            ``sample_metadata`` columns to draw, one track each.
+        columns : str or list of str
+            ``sample_metadata`` column(s) to draw, one track each.
         side : {"bottom", "top"}, default "bottom"
             Which side of the matrix to place the strips on.
         cmap_dict : dict, optional
@@ -469,7 +615,7 @@ class OncoPlot(BasePlot):
 
     def add_feature_annotation(
         self,
-        columns: list[str],
+        columns: str | list[str],
         side: str = "right",
         *,
         cmap_dict: dict | None = None,
@@ -483,8 +629,8 @@ class OncoPlot(BasePlot):
 
         Parameters
         ----------
-        columns : list of str
-            ``feature_metadata`` columns to draw, one track each.
+        columns : str or list of str
+            ``feature_metadata`` column(s) to draw, one track each.
         side : {"right", "left"}, default "right"
             Which side of the matrix to place the strips on.
         cmap_dict : dict, optional
@@ -552,6 +698,7 @@ class OncoPlot(BasePlot):
         show_titles: bool = True,
         title_fontsize: int = 11,
         title_align: str = "start",
+        show_n: bool = False,
         freq: bool = False,
         freq_suffix: str = "_freq",
         freq_size: float = 1.0,
@@ -576,6 +723,10 @@ class OncoPlot(BasePlot):
 
         Parameters
         ----------
+        show_n : bool, default False
+            Add the number of samples drawn in each section to its title, e.g.
+            ``LUAD (n=424)``. If a section is too narrow for that, every title
+            has the count on a second line.
         freq : bool, default False
             Draw a per-section frequency strip right of each sample section.
         freq_suffix : str, default "_freq"
@@ -591,6 +742,7 @@ class OncoPlot(BasePlot):
             "show_titles": show_titles,
             "title_fontsize": title_fontsize,
             "title_align": title_align,
+            "show_n": show_n,
             "freq": freq,
             "freq_suffix": freq_suffix,
             "freq_size": freq_size,
@@ -714,6 +866,7 @@ class OncoPlot(BasePlot):
 
         # Sample (column) tick labels are unreadable for large cohorts; auto-hide
         # them past _SAMPLE_LABEL_LIMIT unless the caller forces show_sample_labels.
+        sample_labels_auto = show_sample_labels is None
         if show_sample_labels is None:
             show_sample_labels = self.pivot_table.shape[1] <= self._SAMPLE_LABEL_LIMIT
 
@@ -726,47 +879,81 @@ class OncoPlot(BasePlot):
         sample_labels = self._resolve_labels(
             sample_labels, self.pivot_table.columns, "sample"
         )
-        show_feature_labels = bool(getattr(main_track, "yticklabels", False))
+        original_yticklabels = getattr(main_track, "yticklabels", False)
+        show_feature_labels = bool(original_yticklabels)
         main_track.yticklabels = False
+        self._render_info = {
+            "show_sample_labels": bool(show_sample_labels),
+            "sample_labels_auto_hidden": bool(
+                sample_labels_auto and not show_sample_labels
+            ),
+            "show_feature_labels": show_feature_labels,
+        }
         self._sample_gutter_axes = []  # collected by the layout, restyled by add_xticklabel
 
-        # Size the feature gutter to roughly the longest gene name so names hug
-        # the matrix without a wide left blank (which would push a left track far
-        # from the matrix). Right-aligned, so a tight width keeps everything snug.
-        # Overridable via feature_gutter_size.
+        self._pin_bar_scales(top, bottom, left, right)
+
+        # Size the left gutter between any left-side tracks/titles and the main
+        # matrix from the actual rendered text widths of BOTH feature names and
+        # horizontal top/bottom track row labels (CategoricalTrack / NumericTrack
+        # / BarTrack ticks). Right-aligned labels stay completely inside this
+        # corridor so bottom sample-metadata titles never collide with rotated
+        # left-track column titles. Overridable via feature_gutter_size.
+        has_horizontal_left_labels = any(
+            isinstance(t, (CategoricalTrack, NumericTrack)) for t in (*top, *bottom)
+        )
+        show_ft = bool(self._feature_groups and self._feature_groups["show_titles"])
+        reserve_left_gutter = bool(
+            show_feature_labels or ((left or show_ft) and has_horizontal_left_labels)
+        )
         if feature_gutter_size is None:
-            max_len = (
-                max((len(str(x)) for x in feature_labels), default=1)
-                if show_feature_labels
-                else 1
+            other_width_sum = (
+                sum(t.size for t in left)
+                + main_w
+                + sum(t.size for t in right)
+                + (legend_pad if legend_pad > 0 else 0)
+                + legend_width
+                + (1.0 if show_ft else 0.0)
             )
-            feature_gutter_size = max(1.5, max_len * 0.2)
+            req_pt = self._estimate_left_gutter_pt(
+                feature_labels=feature_labels,
+                show_feature_labels=show_feature_labels,
+                top=top,
+                bottom=bottom,
+            )
+            feature_gutter_size = self._pts_to_width_ratio(
+                req_pt, fig, other_width_sum, min_ratio=1.2
+            )
 
         layout = (
             self._render_sectioned
             if (self._feature_groups or self._sample_groups)
             else self._render_simple
         )
-        layout(
-            fig,
-            main_track,
-            top,
-            bottom,
-            left,
-            right,
-            main_w=main_w,
-            main_h=main_h,
-            legend_width=legend_width,
-            legend_pad=legend_pad,
-            wspace=wspace,
-            hspace=hspace,
-            show_sample_labels=show_sample_labels,
-            show_feature_labels=show_feature_labels,
-            feature_labels=feature_labels,
-            sample_labels=sample_labels,
-            feature_gutter_size=feature_gutter_size,
-            sample_gutter_size=sample_gutter_size,
-        )
+        try:
+            layout(
+                fig,
+                main_track,
+                top,
+                bottom,
+                left,
+                right,
+                main_w=main_w,
+                main_h=main_h,
+                legend_width=legend_width,
+                legend_pad=legend_pad,
+                wspace=wspace,
+                hspace=hspace,
+                show_sample_labels=show_sample_labels,
+                show_feature_labels=show_feature_labels,
+                reserve_left_gutter=reserve_left_gutter,
+                feature_labels=feature_labels,
+                sample_labels=sample_labels,
+                feature_gutter_size=feature_gutter_size,
+                sample_gutter_size=sample_gutter_size,
+            )
+        finally:
+            main_track.yticklabels = original_yticklabels
 
         # legends: single source of truth, gathered from every track —
         # categorical swatches plus any numeric tracks set to colorbar="legend".
@@ -796,6 +983,143 @@ class OncoPlot(BasePlot):
                 )
             self.plot_all_legends(colorbar_width=colorbar_width)
         return self
+
+    _SUMMARY_TOP_FEATURES = 20
+
+    def _plot_summary(self, dpi: float) -> dict:
+        """OncoPlot facts for :meth:`BasePlot.summary`: matrix shape, fill,
+        top features, hidden labels, tracks and estimated cell size."""
+        table = self.pivot_table
+        n_features, n_samples = table.shape
+        main_track = next((t for t in self.tracks if t.side == "main"), None)
+        numeric_main = isinstance(main_track, NumericMatrixTrack)
+        values = pd.DataFrame(table)
+        if numeric_main:
+            numeric = values.apply(pd.to_numeric, errors="coerce")
+            drawn = numeric.notna() & numeric.ne(0)
+        else:
+            drawn = pd.DataFrame(table.to_binary_table()).astype(bool)
+        obs_mask = getattr(table, "observation_mask", None)
+        if obs_mask is not None:
+            observed = (
+                obs_mask.to_frame()
+                .reindex(index=drawn.index, columns=drawn.columns)
+                .fillna(False)
+                .astype(bool)
+            )
+            drawn = drawn & observed
+            n_observed = int(observed.to_numpy().sum())
+            n_unobserved = int((~observed).to_numpy().sum())
+            obs_per_feature = observed.sum(axis=1)
+            feature_fraction = (
+                drawn.sum(axis=1).div(obs_per_feature.replace(0, np.nan)).fillna(0.0)
+            )
+        else:
+            n_observed = int(drawn.size)
+            n_unobserved = 0
+            feature_fraction = (
+                drawn.mean(axis=1) if n_samples else pd.Series(0.0, index=drawn.index)
+            )
+        n_drawn = int(drawn.to_numpy().sum())
+        top = feature_fraction.sort_values(ascending=False, kind="stable").head(
+            self._SUMMARY_TOP_FEATURES
+        )
+        record: dict = {
+            "matrix_kind": "numeric" if numeric_main else "mutation",
+            "n_features": int(n_features),
+            "n_samples": int(n_samples),
+            "n_nonempty_cells": n_drawn,
+            "fill_fraction": (n_drawn / n_observed) if n_observed else 0.0,
+            "features": [str(f) for f in table.index[: self._SUMMARY_TOP_FEATURES]],
+            "top_features": [
+                {"feature": str(name), "fraction_samples_nonempty": float(value)}
+                for name, value in top.items()
+            ],
+            "tracks": [
+                {
+                    "side": t.side,
+                    "type": type(t).__name__,
+                    **getattr(t, "summary_info", {}),
+                }
+                for t in self.tracks
+            ],
+            "feature_group_by": str(self._feature_groups["by"])
+            if self._feature_groups
+            else None,
+            "feature_groups": [
+                str(label) for label, _ in self._axis_sections("feature")
+            ]
+            if self._feature_groups
+            else None,
+            "sample_group_by": str(self._sample_groups["by"])
+            if self._sample_groups
+            else None,
+            "sample_groups": [str(label) for label, _ in self._axis_sections("sample")]
+            if self._sample_groups
+            else None,
+        }
+        if obs_mask is not None:
+            record["n_unobserved_cells"] = n_unobserved
+        decoded_from = getattr(self, "decoded_from", None)
+        if decoded_from:
+            record["decoded_from"] = dict(decoded_from)
+        record.update(getattr(self, "_render_info", {}))
+        warnings_list = []
+        if n_features == 0 or n_samples == 0:
+            warnings_list.append(
+                f"main matrix is {n_features} x {n_samples}: nothing to show"
+            )
+        elif n_drawn == 0:
+            warnings_list.append(
+                "main matrix has no non-empty cell: the heatmap is blank "
+                "(check filtering / variant classes)"
+            )
+        for track_record in record["tracks"]:
+            column = track_record.get("column")
+            n_values = track_record.get("n_values", 0)
+            if column is None or not n_values:
+                continue
+            n_missing = track_record["n_missing"]
+            if n_missing == n_values:
+                warnings_list.append(
+                    f"{track_record['side']} track {column!r} is entirely missing "
+                    "(NaN): drawn blank"
+                )
+            elif n_missing / n_values > 0.5:
+                warnings_list.append(
+                    f"{track_record['side']} track {column!r} is missing for "
+                    f"{n_missing} of {n_values} items"
+                )
+            elif track_record["n_distinct"] == 1 and n_values > 1:
+                warnings_list.append(
+                    f"{track_record['side']} track {column!r} has a single value: "
+                    "it carries no information"
+                )
+        if record.get("sample_labels_auto_hidden"):
+            warnings_list.append(
+                f"sample labels auto-hidden ({n_samples} samples > "
+                f"{self._SAMPLE_LABEL_LIMIT}); pass render(show_sample_labels=True) "
+                "to force them"
+            )
+        ax = getattr(self, "ax_heatmap", None)
+        sectioned = bool(self._feature_groups or self._sample_groups)
+        # Sectioned layouts split the matrix over several axes, so the first
+        # axes alone cannot give a per-cell size; only estimate the simple case.
+        if ax is not None and n_samples and n_features and not sectioned:
+            bbox = ax.get_window_extent().transformed(
+                self.fig.dpi_scale_trans.inverted()
+            )
+            cell_w = bbox.width * dpi / n_samples
+            cell_h = bbox.height * dpi / n_features
+            record["cell_size_px"] = [round(cell_w, 2), round(cell_h, 2)]
+            if cell_w < 1:
+                warnings_list.append(
+                    f"each sample column is ~{cell_w:.2f} px wide at {dpi:g} dpi; "
+                    "cells may not be individually visible (raise figsize/dpi "
+                    "or plot fewer samples)"
+                )
+        record["warnings"] = warnings_list
+        return record
 
     @staticmethod
     def _resolve_labels(override, default, kind: str) -> list:
@@ -844,7 +1168,7 @@ class OncoPlot(BasePlot):
                 )
         else:
             ax.set_ylim(0, 1)
-            ax.set_xlim(-0.5, n - 0.5)
+            ax.set_xlim(0, n)  # same data limits as the heatmap (cells span [i, i+1])
             trans = blended_transform_factory(ax.transData, ax.transAxes)
             for i, label in enumerate(labels):
                 ax.text(
@@ -859,8 +1183,119 @@ class OncoPlot(BasePlot):
                 )
         ax.set_xticks([])
         ax.set_yticks([])
+        ax.patch.set_visible(False)
         for spine in ax.spines.values():
             spine.set_visible(False)
+
+    @staticmethod
+    def _text_width_pt(
+        text: str, fontsize: float, *, fontweight: str = "normal"
+    ) -> float:
+        """Exact single- or multi-line maximum line width in typographic points."""
+        lines = [line for line in str(text).split("\n") if line.strip()]
+        if not lines:
+            return 0.0
+        prop = FontProperties(size=fontsize, weight=fontweight)
+        return max(
+            float(TextPath((0, 0), line, prop=prop).get_extents().width)
+            for line in lines
+        )
+
+    @staticmethod
+    def _pts_to_width_ratio(
+        req_pt: float,
+        fig,
+        other_width_sum: float,
+        *,
+        min_ratio: float = 0.6,
+        max_frac: float = 0.45,
+    ) -> float:
+        """Convert a horizontal requirement in points to GridSpec width-ratio units."""
+        sp = fig.subplotpars
+        usable_pt = max(fig.get_figwidth() * (sp.right - sp.left) * 72.0, 1.0)
+        frac = min(max(req_pt, 0.0) / usable_pt, max_frac)
+        ratio = other_width_sum * frac / max(1.0 - frac, 1e-6)
+        return max(min_ratio, ratio)
+
+    @classmethod
+    def _estimate_left_gutter_pt(
+        cls,
+        *,
+        feature_labels,
+        show_feature_labels: bool,
+        top: list[Track],
+        bottom: list[Track],
+    ) -> float:
+        """Estimate required horizontal width (points) left of the main matrix.
+
+        Covers both feature tick labels drawn in the gutter and left-protruding
+        row labels of top/bottom horizontal tracks so bottom sample-metadata
+        labels never collide with rotated left-track column titles.
+        """
+        req_pt = 0.0
+        if show_feature_labels and feature_labels:
+            feat_pt = max(cls._text_width_pt(lbl, 10) for lbl in feature_labels)
+            req_pt = max(req_pt, feat_pt + 10.0)
+        for track in (*top, *bottom):
+            if isinstance(track, (CategoricalTrack, NumericTrack)):
+                fs = getattr(track, "ytick_fontsize", 10)
+                labels = list(track.data.index)
+                if labels:
+                    track_pt = max(cls._text_width_pt(lbl, fs) for lbl in labels)
+                    # Tick pad (~7 pt) + clean separation (~9 pt) from left tracks.
+                    req_pt = max(req_pt, track_pt + 16.0)
+            elif isinstance(track, BarTrack):
+                vmax = track._axis_max()
+                tick_str = f"{int(round(vmax))}" if vmax >= 1 else "1.0"
+                tick_pt = cls._text_width_pt(tick_str, track.fontsize)
+                req_pt = max(req_pt, tick_pt + 12.0)
+        return req_pt
+
+    @classmethod
+    def _estimate_feature_title_width(
+        cls,
+        fsecs,
+        fcfg: dict,
+        fig,
+        other_width_sum: float,
+    ) -> float:
+        """Tight GridSpec width for rotated 90-degree feature-group titles."""
+        max_lines = max((str(lbl).count("\n") + 1 for lbl, _ in fsecs), default=1)
+        fs = float(fcfg["title_fontsize"])
+        # Rotated 90 degrees: horizontal footprint equals stacked line height.
+        req_pt = max_lines * fs * 1.3 + 8.0
+        return cls._pts_to_width_ratio(req_pt, fig, other_width_sum, min_ratio=0.8)
+
+    @classmethod
+    def _titles_with_n(
+        cls, sections: list[tuple], axes: list, top: list[Track], group_config: dict
+    ) -> tuple[list[str], float]:
+        """Group titles with sample counts, and how far to lift them (points).
+
+        ``LUAD (n=424)``, or every count on a second line if one section is
+        narrower than that. The label of a bar track right below is centred over
+        the first section at title height, so titles that would reach it are
+        lifted above it."""
+
+        def width_pt(text: str) -> float:
+            size = group_config["title_fontsize"]
+            return cls._text_width_pt(text, size, fontweight="bold")
+
+        counts = [(str(label), f"(n={len(pos)})") for label, pos in sections]
+        room = [ax.get_position().width * ax.figure.get_figwidth() * 72 for ax in axes]
+        titles = [f"{label} {count}" for label, count in counts]
+        if any(width_pt(title) > width for title, width in zip(titles, room)):
+            titles = [f"{label}\n{count}" for label, count in counts]
+
+        if not (top and isinstance(top[0], BarTrack) and top[0].label):
+            return titles, 0.0
+        label_size = top[0].ylabel_size
+        beside_label = (room[0] - cls._text_width_pt(top[0].title, label_size)) / 2
+        clear = (
+            group_config["title_align"] != "center"
+            and width_pt(titles[0]) + label_size <= beside_label
+        )
+        return titles, 0.0 if clear else 1.5 * label_size
 
     def _render_simple(
         self,
@@ -879,6 +1314,7 @@ class OncoPlot(BasePlot):
         hspace,
         show_sample_labels=True,
         show_feature_labels=True,
+        reserve_left_gutter=None,
         feature_labels=None,
         sample_labels=None,
         feature_gutter_size=3.0,
@@ -891,7 +1327,9 @@ class OncoPlot(BasePlot):
         """
         n_feat, n_samp = self.pivot_table.shape
         has_pad = legend_pad > 0
-        fgut = 1 if show_feature_labels else 0  # feature-label gutter column
+        if reserve_left_gutter is None:
+            reserve_left_gutter = bool(show_feature_labels)
+        fgut = 1 if reserve_left_gutter else 0  # feature-label / clearance gutter
         sgut = 1 if show_sample_labels else 0  # sample-label gutter row
 
         # Columns: [left tracks] [feature gutter?] [main] [right tracks] [pad?] [legend]
@@ -934,13 +1372,15 @@ class OncoPlot(BasePlot):
             t.render(fig.add_subplot(self.gs[i, main_col]))
         for i, t in enumerate(bottom):
             t.render(fig.add_subplot(self.gs[main_row + 1 + i, main_col]))
-        # left[0] sits adjacent to the matrix (just left of the feature gutter)
+        # Registration order runs outside-in: left[0] is the outermost track.
+        # Keeping track placement in the same order as width_ratios also means a
+        # track's requested size applies to its own GridSpec column.
         for i, t in enumerate(left):
-            t.render(fig.add_subplot(self.gs[main_row, len(left) - 1 - i]))
+            t.render(fig.add_subplot(self.gs[main_row, i]))
         for i, t in enumerate(right):
             t.render(fig.add_subplot(self.gs[main_row, right_cols[i]]))
 
-        if fgut:
+        if show_feature_labels and gut_col is not None:
             self._draw_label_gutter(
                 fig.add_subplot(self.gs[main_row, gut_col]),
                 feature_labels,
@@ -964,6 +1404,8 @@ class OncoPlot(BasePlot):
             else:
                 main_track.vmin = float(tbl.min().min())
                 main_track.vmax = float(tbl.max().max())
+        if isinstance(main_track, NumericMatrixTrack):
+            # Also when vmin/vmax were given: the legend colorbar reads _vmin.
             main_track._vmin, main_track._vmax = main_track.vmin, main_track.vmax
         for t in [*top, *bottom, *left, *right]:
             if isinstance(t, NumericTrack) and t.vmin is None:
@@ -976,9 +1418,49 @@ class OncoPlot(BasePlot):
             elif isinstance(t, FreqTrack) and t.vmin is None:
                 d = t.freq_data
                 t.vmin, t.vmax = float(d.min().min()), float(d.max().max())
-            elif isinstance(t, BarTrack):
-                totals = t.frame.sum(axis=1)
-                t._shared_max = float(totals.max()) if len(totals) else 1.0
+
+    @staticmethod
+    def _pin_bar_scales(top, bottom, left, right) -> None:
+        """Pin every BarTrack's value axis: one scale per ``unit`` among bars on
+        the same matrix axis, otherwise each track's own scale. Warn when bars
+        on one side differ in scale and nobody said whether they compare."""
+        for sides in ((top, bottom), (left, right)):
+            bars = [t for side in sides for t in side if isinstance(t, BarTrack)]
+            by_unit: dict = {}
+            for t in bars:
+                t._shared_max = None
+                key = id(t) if t.unit is None else t.unit
+                by_unit.setdefault(key, []).append(t)
+            for same_unit in by_unit.values():
+                if len({t.scale for t in same_unit}) > 1:
+                    raise ValueError(
+                        f"BarTracks {[t.label for t in same_unit]} share "
+                        f"unit={same_unit[0].unit!r} but mix linear and log axes, so "
+                        "equal lengths would mean different values. Pass the same "
+                        "scale= to all of them, or give them different unit= values."
+                    )
+                shared = max(t._axis_max() for t in same_unit)
+                for t in same_unit:
+                    t._shared_max = shared
+
+            for side in sides:
+                adjacent = [t for t in side if isinstance(t, BarTrack)]
+                if (
+                    any(t.unit is None for t in adjacent)
+                    and len({t._shared_max for t in adjacent}) > 1
+                ):
+                    scales = ", ".join(
+                        f"{t.label!r} (0-{t._shared_max:g})" for t in adjacent
+                    )
+                    warnings.warn(
+                        f"BarTracks on the {adjacent[0].side} side use different "
+                        f"scales: {scales}; equal bar lengths mean different "
+                        "values. Pass the same unit= (e.g. unit='%') to tracks "
+                        "that should share a scale, or different unit= values if "
+                        "they are not comparable.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
 
     def _render_sectioned(
         self,
@@ -997,6 +1479,7 @@ class OncoPlot(BasePlot):
         hspace,
         show_sample_labels=True,
         show_feature_labels=True,
+        reserve_left_gutter=None,
         feature_labels=None,
         sample_labels=None,
         feature_gutter_size=3.0,
@@ -1012,6 +1495,8 @@ class OncoPlot(BasePlot):
         samp_gap = scfg["gap"] if scfg else 0.0
         show_ft = bool(fcfg and fcfg["show_titles"])
         show_st = bool(scfg and scfg["show_titles"])
+        if reserve_left_gutter is None:
+            reserve_left_gutter = bool(show_feature_labels)
         n_feat, n_samp = self.pivot_table.shape
 
         self._fix_shared_scales(main_track, top, bottom, left, right)
@@ -1055,13 +1540,30 @@ class OncoPlot(BasePlot):
                     "pt.add_freq(groups={'LUAD': luad_subset, ...})."
                 )
 
-        # Wider title column so multi-line rotated group titles (e.g.
-        # "Large\n(>20kb)") sit clear of the heatmap's gene tick labels.
-        ftitle_col = add_col(5.0) if show_ft else None
+        # Size the feature-group title column tightly around the rotated group
+        # labels; gene names and horizontal track labels already live inside
+        # fgut_col, so ftitle_col only needs room for the rotated title lines.
+        if show_ft:
+            other_w = (
+                sum(t.size for t in left)
+                + (feature_gutter_size if reserve_left_gutter else 0.0)
+                + main_w
+                + (scfg["freq_size"] * gs_ if sfreq else 0.0)
+                + samp_gap * max(gs_ - 1, 0)
+                + (samp_gap if (sfreq and right) else 0.0)
+                + sum(t.size for t in right)
+                + (legend_pad if legend_pad > 0 else 0.0)
+                + legend_width
+            )
+            ftitle_col = add_col(
+                self._estimate_feature_title_width(fsecs, fcfg, fig, other_w)
+            )
+        else:
+            ftitle_col = None
         left_cols = [add_col(t.size) for t in left]
-        # feature-label gutter: between the left tracks and the matrix, so gene
-        # names hug the matrix instead of overflowing a left track.
-        fgut_col = add_col(feature_gutter_size) if show_feature_labels else None
+        # feature-label / clearance gutter: between the left tracks/titles and
+        # the matrix so gene names and horizontal track labels stay clear.
+        fgut_col = add_col(feature_gutter_size) if reserve_left_gutter else None
         samp_cols = []
         sfreq_cols: list[int | None] = []
         for si, (_lbl, pos) in enumerate(ssecs):
@@ -1123,24 +1625,24 @@ class OncoPlot(BasePlot):
                 if si > 0:
                     ax.set_yticks([])
                     ax.set_ylabel("")
+                    ax.spines["left"].set_visible(False)
                 ax.set_xticks([])  # sample names live in the bottom gutter
 
-        # left / right tracks (feature sections)
-        for ti, t in enumerate(left):
+        # left / right tracks (feature sections): label above the first section,
+        # value axis below the last one.
+        for col, t in [*zip(left_cols, left), *zip(right_cols, right)]:
             for fi, (_flbl, fpos) in enumerate(fsecs):
-                fig_ax = fig.add_subplot(self.gs[feat_rows[fi], left_cols[ti]])
-                t.subset(feat=fpos).render(fig_ax)
-                if fi < gf - 1:
-                    fig_ax.set_xticks([])
-        for ti, t in enumerate(right):
-            for fi, (_flbl, fpos) in enumerate(fsecs):
-                ax = fig.add_subplot(self.gs[feat_rows[fi], right_cols[ti]])
-                t.subset(feat=fpos).render(ax)
+                ax = fig.add_subplot(self.gs[feat_rows[fi], col])
+                sub = t.subset(feat=fpos)
+                if isinstance(sub, BarTrack):
+                    sub.show_label = fi == 0
+                sub.render(ax)
                 if fi < gf - 1:
                     ax.set_xticks([])
+                    ax.spines["bottom"].set_visible(False)
 
         # label gutters: one per section, labels sliced to the section
-        if fgut_col is not None:
+        if show_feature_labels and fgut_col is not None:
             for fi, (_flbl, fpos) in enumerate(fsecs):
                 ax = fig.add_subplot(self.gs[feat_rows[fi], fgut_col])
                 self._draw_label_gutter(
@@ -1178,13 +1680,17 @@ class OncoPlot(BasePlot):
                 "center": (0.5, "center"),
                 "end": (1.0, "right"),
             }[scfg["title_align"]]
-            for si, (slbl, _spos) in enumerate(ssecs):
-                ax = fig.add_subplot(self.gs[stitle_row, samp_cols[si]])
+            title_axes = [fig.add_subplot(self.gs[stitle_row, c]) for c in samp_cols]
+            titles, lift = [str(slbl) for slbl, _spos in ssecs], 0.0
+            if scfg["show_n"]:
+                titles, lift = self._titles_with_n(ssecs, title_axes, top, scfg)
+            for ax, title in zip(title_axes, titles):
                 ax.axis("off")
                 ax.text(
                     x,
                     0.0,
-                    str(slbl),
+                    title,
+                    transform=offset_copy(ax.transData, fig, y=lift, units="points"),
                     ha=ha,
                     va="bottom",
                     fontsize=scfg["title_fontsize"],
@@ -1200,11 +1706,11 @@ class OncoPlot(BasePlot):
                 ax = fig.add_subplot(self.gs[feat_rows[fi], ftitle_col])
                 ax.axis("off")
                 ax.text(
-                    0.25,
+                    0.85,
                     y,
                     str(flbl),
                     rotation=90,
-                    ha="center",
+                    ha="right",
                     va=va,
                     fontsize=fcfg["title_fontsize"],
                     fontweight="bold",
@@ -1219,11 +1725,11 @@ class OncoPlot(BasePlot):
         self,
         fontsize: int = 6,
         bar_value: bool = False,
-        bar_col: str = "TMB",
+        bar_col: str = "mutations_count",
         ylabel_size: int = 8,
     ) -> OncoPlot:
         """
-        Plot bar chart showing values (typically TMB) for each sample.
+        Plot a sample-metadata bar chart (mutation count by default).
 
         Legacy shorthand for the canonical ``add_bar()``; prefer ``add_bar()``
         in new code.
@@ -1234,7 +1740,7 @@ class OncoPlot(BasePlot):
             Font size for bar value annotations
         bar_value : bool, default False
             Whether to show values on top of bars
-        bar_col : str, default "TMB"
+        bar_col : str, default "mutations_count"
             Column name in sample_metadata to use for bar values
         ylabel_size : int, default 8
             Font size for y-axis label
@@ -1246,7 +1752,8 @@ class OncoPlot(BasePlot):
         """
         if bar_col == "TMB" and bar_col not in self.sample_metadata.columns:
             raise ValueError(
-                f"Column '{bar_col}' not found in sample metadata. Please do table.calculate_tmb() first."
+                f"Column '{bar_col}' not found in sample metadata. Attach audited "
+                "TMB from MAF.calculate_tmb_audit().summary first."
             )
         if bar_col not in self.sample_metadata.columns:
             raise ValueError(f"Column '{bar_col}' not found in sample metadata.")
@@ -1292,6 +1799,9 @@ class OncoPlot(BasePlot):
             Returns self for method chaining
         """
         freq_columns = ["freq"] if freq_columns is None else list(freq_columns)
+        self._require_columns(
+            self.feature_metadata, freq_columns, "feature_metadata", self._FREQ_HINT
+        )
         self.tracks.append(
             FreqTrack(
                 self.feature_metadata[freq_columns],
@@ -1470,7 +1980,7 @@ class OncoPlot(BasePlot):
         Create a default oncoplot with standard components.
 
         Convenience constructor that registers the main mutation heatmap, the
-        frequency column and the TMB bar, then renders.
+        frequency column and a raw mutation-count bar, then renders.
 
         Parameters
         ----------
@@ -1484,10 +1994,15 @@ class OncoPlot(BasePlot):
         oncoplot : OncoPlot
             Configured and rendered OncoPlot instance
         """
+        table = pivot_table.copy()
+        if "mutations_count" not in table.sample_metadata.columns:
+            table.sample_metadata["mutations_count"] = (
+                table.to_binary_table().sum(axis=0).astype(int)
+            )
         return (
-            OncoPlot(pivot_table=pivot_table, figsize=figsize)
+            OncoPlot(pivot_table=table, figsize=figsize)
             .main()
-            .add_bar("TMB", side="top")
+            .add_bar("mutations_count", side="top")
             .add_freq(side="right")
             .render()
             .add_xticklabel()

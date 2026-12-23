@@ -26,7 +26,8 @@ Start simple
 ------------
 
 The smallest useful oncoplot is the mutation matrix with a frequency strip and a
-TMB bar. This runs as-is on the bundled example MAF:
+mutation-count bar. This runs as-is on the bundled example MAF; the fixture does
+not contain callable-territory metadata and therefore must not display TMB:
 
 .. code-block:: python
 
@@ -37,19 +38,26 @@ TMB bar. This runs as-is on the bundled example MAF:
    table = (
        maf.to_gene_table()
        .add_freq()
-       .calculate_tmb(default_capture_size=40)
        .sort_features(by="freq", ascending=False)
        .sort_samples_by_mutations()
    )
+   plot_table = table.subset(features=table.index[:20])
 
    op = (
-       table.plot.oncoplot(figsize=(12, 8))
+       plot_table.plot.oncoplot(figsize=(12, 8))
        .main()                    # the mutation matrix
-       .add_bar("TMB", side="top")
+       .add_bar("mutations_count", side="top")
        .add_freq(side="right")    # feature_metadata["freq"] as a strip
        .render()
    )
    op.save("oncoplot.png", dpi=300)
+
+The explicit 20-gene subset keeps the first plot readable without changing the
+full ``table`` used for downstream analysis.
+
+Every mutated cell gets a colour and a legend entry, including classes outside
+the colour map such as ``Silent`` or ``Splice_Region``. To leave those out, build
+the table from ``maf.filter_maf(MAF.nonsynonymous_types)``.
 
 .. note::
 
@@ -58,7 +66,7 @@ TMB bar. This runs as-is on the bundled example MAF:
    once, last.
 
 .. image:: ../img/demo_oncoplot_default.png
-   :alt: Basic oncoplot — mutation matrix, frequency strip, TMB bar
+   :alt: Basic oncoplot — mutation matrix, frequency strip, mutation-count bar
    :width: 100%
 
 Add metadata strips
@@ -74,7 +82,7 @@ track with a colorbar, categorical columns a discrete colour strip.
    op = (
        table.plot.oncoplot(figsize=(13, 9))
        .main()
-       .add_bar("TMB", side="top")
+       .add_bar("mutations_count", side="top")
        .add_freq(side="right")
        .add_feature_annotation(["pathway"], side="right")          # row strip
        .add_sample_annotation(["subtype", "sex"], side="bottom")   # categorical
@@ -104,6 +112,38 @@ track with a colorbar, categorical columns a discrete colour strip.
        .add_feature_annotation(["log2OR"], side="right",
                                cmap_dict={"log2OR": "coolwarm"}, annotate=True)
 
+Compare bars side by side
+-------------------------
+
+Each bar track normally ends at its own largest bar, so equal lengths in two
+tracks mean different values. Give the tracks you want to compare the same
+``unit`` and they are drawn on one scale. This runs on the bundled TCGA table:
+
+.. code-block:: python
+
+   from pymaftools import load_example_table
+   from pymaftools.plot import BarTrack
+
+   table = load_example_table()
+   table = table.subset(features=table.index[:20])
+   rates = table.feature_metadata[["LUAD_freq", "LUSC_freq"]] * 100
+
+   op = (
+       table.plot.oncoplot(figsize=(14, 7))
+       .main()
+       .add_track(BarTrack(rates["LUAD_freq"], "LUAD %", side="right", size=2,
+                           color="#4C78A8", unit="%"))
+       .add_track(BarTrack(rates["LUSC_freq"], "LUSC %", side="right", size=2,
+                           color="#F58518", unit="%"))
+       .render()
+   )
+
+Tracks with different units (say ``"%"`` and ``"mutations"``) keep separate
+scales, because one scale would flatten the smaller of the two. If bars on the
+same side differ in scale and a ``unit`` is missing, ``render()`` warns. Use
+``vmax=`` to end the axis at a round number or to leave room for
+``bar_value=True`` labels; one ``vmax`` applies to every track with that unit.
+
 Group rows and columns
 ----------------------
 
@@ -131,7 +171,7 @@ first so each group is contiguous, then call ``group_features`` /
    op = (
        grouped.plot.oncoplot(figsize=(13, 9))
        .main()
-       .add_bar("TMB", side="top")
+       .add_bar("mutations_count", side="top")
        .add_freq(side="right")
        .group_features(by="pathway")     # row sections + rotated titles
        .group_samples(by="subtype")      # column sections + titles
@@ -153,6 +193,63 @@ frequency strip (``LUAD_freq`` next to the LUAD block, ...), populated by
 .. image:: ../img/demo_oncoplot_grouped_freq.png
    :alt: Grouped oncoplot with per-section frequency strips
    :width: 100%
+
+Coarser classes, percent bars, group sizes and a log axis
+---------------------------------------------------------
+
+Four options, all off by default, for a figure that has to be read quickly.
+This runs on the bundled TCGA table:
+
+.. code-block:: python
+
+   from pymaftools import load_example_table
+
+   table = load_example_table()
+   table = (
+       table.subset(features=table.index[:20])
+       .collapse_classes()                       # Missense, Truncating, ...
+       .add_freq(group_col="subtype")
+       .sort_features(by="freq")
+       .sort_samples_by_group(group_col="subtype", group_order=["LUAD", "LUSC"])
+   )
+
+   op = (
+       table.plot.oncoplot(figsize=(14, 7), cmap="collapsed")
+       .main()
+       .add_bar("mutations_count", scale="log")              # long tail
+       .add_freq(["LUAD_freq", "LUSC_freq"], style="bar")    # "46%" labels
+       .group_samples(by="subtype", show_n=True)             # "LUAD (n=490)"
+       .render()
+   )
+
+**Collapsed classes.** ``collapse_classes()`` returns a new table labelled
+``Missense``, ``Truncating`` (nonsense, frameshift, splice site, nonstop,
+translation start site), ``In-frame`` and ``Multi_Hit``. Mutated cells always
+stay mutated, so frequencies do not change:
+
+- a class outside the mapping, such as ``Silent`` or ``Splice_Region``, becomes
+  ``Other``, and a warning counts the cells per class;
+- a mutation without a class stays ``Unknown``;
+- ``Multi_Hit`` does not say which classes it holds; count them with
+  ``maf.to_variant_class_counts()``.
+
+Pass your own ``{class: group}`` mapping to change the groups. To adjust the
+default, extend it::
+
+    from pymaftools.core.class_counts import COLLAPSED_GROUP
+
+    table.collapse_classes(COLLAPSED_GROUP | {"Splice_Region": "Truncating"})
+
+**Frequency bars.** ``style="bar"`` draws the same ``feature_metadata`` columns
+as the heat strip, with the same rounding. All columns share one percent scale.
+
+**Group sizes.** ``show_n=True`` counts the samples drawn in each section. The
+count moves to a second line when a section is too narrow.
+
+**Log axis.** ``scale="log"`` draws ``log(1 + value)`` with ticks in original
+units, and adds ``(log)`` to the label. Zero is the labelled baseline, where a
+plain log axis would have no place for it. Negative values and stacked bars
+raise an error.
 
 Putting it together: a real cohort
 -----------------------------------

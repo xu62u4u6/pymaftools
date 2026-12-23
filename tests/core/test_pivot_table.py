@@ -2,6 +2,9 @@
 Tests for PivotTable core functionality
 """
 
+import sys
+import types
+import warnings
 from typing import get_type_hints
 
 import pytest
@@ -13,6 +16,8 @@ from typing_extensions import Self
 from pymaftools.core.PivotTable import PivotTable
 from pymaftools.core.CopyNumberVariationTable import CopyNumberVariationTable
 from pymaftools.core.SmallVariationTable import SmallVariationTable
+from pymaftools.core.ObservationMask import ObservationMask
+from pymaftools.core.SampleManifest import SampleManifest
 
 
 class TestPivotTableBasics:
@@ -131,6 +136,130 @@ class TestPivotTableBasics:
 
         assert len(connections) == 2
         assert all(connection.was_closed for connection in connections)
+
+    def test_sqlite_preserves_numeric_zeros_booleans_and_legacy_wt(self, tmp_path):
+        from pymaftools.core.CopyNumberVariationTable import CopyNumberVariationTable
+
+        # Numeric zeros (int and float) must never be coerced to False.
+        numeric = PivotTable(
+            pd.DataFrame({"s1": [0, 1], "s2": [2.0, 0.0]}, index=["g1", "g2"])
+        )
+        numeric_db = tmp_path / "numeric.db"
+        with pytest.warns(DeprecationWarning, match="to_h5"):
+            numeric.to_sqlite(str(numeric_db))
+        with pytest.warns(DeprecationWarning, match="read_h5"):
+            restored_num = PivotTable.read_sqlite(str(numeric_db))
+        assert restored_num.loc["g1", "s1"] == 0
+        assert not isinstance(restored_num.loc["g1", "s1"], (bool, np.bool_))
+        assert restored_num.loc["g2", "s2"] == pytest.approx(0.0)
+        assert not isinstance(restored_num.loc["g2", "s2"], (bool, np.bool_))
+
+        # Object columns containing numeric values stay numeric/non-False;
+        # true booleans in mixed or bool columns round-trip cleanly.
+        mixed = PivotTable(
+            pd.DataFrame(
+                {
+                    "snv": pd.Series(
+                        [False, "Missense_Mutation", True],
+                        index=["g1", "g2", "g3"],
+                        dtype=object,
+                    ),
+                    "pure_bool": [False, True, False],
+                    "obj_num": pd.Series(
+                        [2.0, 0, 1], index=["g1", "g2", "g3"], dtype=object
+                    ),
+                },
+                index=["g1", "g2", "g3"],
+            )
+        )
+        mixed_db = tmp_path / "mixed.db"
+        with pytest.warns(DeprecationWarning, match="to_h5"):
+            mixed.to_sqlite(str(mixed_db))
+        with pytest.warns(DeprecationWarning, match="read_h5"):
+            restored_mixed = PivotTable.read_sqlite(str(mixed_db))
+
+        assert restored_mixed.loc["g1", "snv"] is False
+        assert restored_mixed.loc["g2", "snv"] == "Missense_Mutation"
+        assert restored_mixed.loc["g3", "snv"] is True
+        assert restored_mixed.dtypes["pure_bool"] == bool
+        assert pd.DataFrame(restored_mixed)["pure_bool"].tolist() == [False, True, False]
+        assert pd.DataFrame(restored_mixed)["obj_num"].tolist() == [2.0, 0.0, 1.0]
+
+        # Object columns mixing numbers with strings or booleans cannot round-trip
+        # through SQLite without silently coercing 0.0 -> "0.0"; fail loud and
+        # point to to_h5(), which preserves exact Python types.
+        for bad_col_name, bad_values in [
+            ("obj_mixed", [0.0, "x", 2.0]),
+            ("num_bool", [0.0, False, 1.0]),
+        ]:
+            bad_table = PivotTable(
+                pd.DataFrame(
+                    {bad_col_name: pd.Series(bad_values, index=["g1", "g2", "g3"], dtype=object)},
+                    index=["g1", "g2", "g3"],
+                )
+            )
+            bad_db = tmp_path / f"{bad_col_name}.db"
+            with pytest.warns(DeprecationWarning, match="to_h5"):
+                with pytest.raises(ValueError, match=f"{bad_col_name}.*to_h5"):
+                    bad_table.to_sqlite(str(bad_db))
+            assert not bad_db.exists()
+
+        # HDF5 preserves mixed numeric + string object columns without coercion.
+        h5_mixed = PivotTable(
+            pd.DataFrame(
+                {"s1": pd.Series([0.0, "x", 2.0], index=["g1", "g2", "g3"], dtype=object)},
+                index=["g1", "g2", "g3"],
+            )
+        )
+        h5_path = tmp_path / "mixed.h5"
+        h5_mixed.to_h5(h5_path)
+        restored_h5 = PivotTable.read_h5(h5_path)
+        assert restored_h5.loc["g1", "s1"] == 0.0
+        assert isinstance(restored_h5.loc["g1", "s1"], float)
+        assert restored_h5.loc["g2", "s1"] == "x"
+        assert restored_h5.loc["g3", "s1"] == 2.0
+
+        # Legacy SQLite files encoding False as "WT" still decode to False.
+        from contextlib import closing
+
+        legacy_db = tmp_path / "legacy.db"
+        with closing(sqlite3.connect(str(legacy_db))) as conn:
+            with conn:
+                pd.DataFrame(
+                    {"s1": ["WT", "Missense_Mutation"]},
+                    index=pd.Index(["g1", "g2"], name="feature"),
+                ).to_sql("data", conn, index=True)
+                pd.DataFrame(index=pd.Index(["s1"], name="sample")).to_sql(
+                    "sample_metadata", conn, index=True
+                )
+                pd.DataFrame(index=pd.Index(["g1", "g2"], name="feature")).to_sql(
+                    "feature_metadata", conn, index=True
+                )
+        with pytest.warns(DeprecationWarning, match="read_h5"):
+            legacy_table = PivotTable.read_sqlite(str(legacy_db))
+        assert legacy_table.loc["g1", "s1"] is False
+        assert legacy_table.loc["g2", "s1"] == "Missense_Mutation"
+
+        # Warn loudly if unpersisted attributes (like value_scale) are attached.
+        cnv = CopyNumberVariationTable(
+            {"s1": [0, 2]}, index=["g1", "g2"], value_scale="absolute_cn"
+        )
+        import warnings
+
+        cnv_db = tmp_path / "cnv.db"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cnv.to_sqlite(str(cnv_db))
+        assert any(
+            issubclass(w.category, DeprecationWarning) and "to_h5" in str(w.message)
+            for w in caught
+        )
+        assert any(
+            issubclass(w.category, UserWarning)
+            and "value_scale" in str(w.message)
+            and "to_h5" in str(w.message)
+            for w in caught
+        )
     
     def test_subset_functionality(self, sample_pivot_table):
         """Test subset method"""
@@ -179,31 +308,16 @@ class TestPivotTableFrequencyCalculations:
         assert frequencies['KRAS'] == 0.5
     
     def test_add_freq_method(self, sample_pivot_table):
-        """Test add_freq method"""
+        """Test add_freq writes exact feature frequencies into feature_metadata."""
         table = sample_pivot_table
         table_with_freq = table.add_freq()
-        
-        assert 'freq' in table_with_freq.feature_metadata.columns
-        assert len(table_with_freq.feature_metadata['freq']) == table.shape[0]
-        assert all(0 <= freq <= 1 for freq in table_with_freq.feature_metadata['freq'])
-    
-    def test_add_freq_with_groups(self, sample_pivot_table):
-        """Test add_freq with group-specific frequencies"""
-        table = sample_pivot_table
-        
-        # Create group subsets
-        luad_samples = table.sample_metadata['subtype'] == 'LUAD'
-        lusc_samples = table.sample_metadata['subtype'] == 'LUSC'
-        
-        luad_table = table.subset(samples=luad_samples)
-        lusc_table = table.subset(samples=lusc_samples)
-        
-        groups = {'LUAD': luad_table, 'LUSC': lusc_table}
-        table_with_group_freq = table.add_freq(groups=groups)
-        
-        assert 'LUAD_freq' in table_with_group_freq.feature_metadata.columns
-        assert 'LUSC_freq' in table_with_group_freq.feature_metadata.columns
-        assert 'freq' in table_with_group_freq.feature_metadata.columns
+
+        assert "freq" in table_with_freq.feature_metadata.columns
+        pd.testing.assert_series_equal(
+            table_with_freq.feature_metadata["freq"],
+            table.calculate_feature_frequency(),
+            check_names=False,
+        )
 
     def test_add_freq_raises_on_drifted_feature_metadata_index(self, sample_pivot_table):
         """add_freq must fail loud, not produce a silently all-NaN freq column.
@@ -219,53 +333,47 @@ class TestPivotTableFrequencyCalculations:
             table.add_freq()
 
     def test_filter_by_freq(self, sample_pivot_table):
-        """Test frequency-based filtering"""
+        """Test frequency-based filtering actually drops below-threshold features."""
         table = sample_pivot_table.add_freq()
-        
-        # Filter features with frequency >= 0.5
-        filtered = table.filter_by_freq(threshold=0.5)
-        
-        assert all(table.feature_metadata.loc[filtered.index, 'freq'] >= 0.5)
-        assert filtered.shape[0] <= table.shape[0]
+
+        # TP53=0.5, KRAS=0.5, EGFR=0.75, PIK3CA=0.5 -> only EGFR passes >= 0.6.
+        filtered = table.filter_by_freq(threshold=0.6)
+
+        assert list(filtered.index) == ["EGFR"]
+        assert list(filtered.feature_metadata.index) == ["EGFR"]
+        assert filtered.feature_metadata.loc["EGFR", "freq"] == pytest.approx(0.75)
 
 
 class TestPivotTableSorting:
     """Test sorting functionality"""
-    
+
     def test_sort_features(self, sample_pivot_table):
         """Test feature sorting by metadata"""
         table = sample_pivot_table.add_freq()
-        
+
         # Sort by frequency (descending)
-        sorted_table = table.sort_features(by='freq', ascending=False)
-        
-        freq_values = sorted_table.feature_metadata['freq'].values
-        assert all(freq_values[i] >= freq_values[i+1] for i in range(len(freq_values)-1))
-    
-    def test_sort_samples_by_group(self, sample_pivot_table):
-        """Test sample sorting by group"""
-        table = sample_pivot_table
-        
-        group_order = ['LUAD', 'ASC', 'LUSC']
-        sorted_table = table.sort_samples_by_group(
-            group_col='subtype', 
-            group_order=group_order, 
-            top=2
+        sorted_table = table.sort_features(by="freq", ascending=False)
+
+        assert sorted_table.index[0] == "EGFR"
+        freq_values = sorted_table.feature_metadata["freq"].values
+        assert all(
+            freq_values[i] >= freq_values[i + 1] for i in range(len(freq_values) - 1)
         )
-        
-        # Check that samples are grouped by subtype
-        subtypes = sorted_table.sample_metadata['subtype'].tolist()
-        
-        # Should have groups in order (though within groups may vary)
-        luad_indices = [i for i, s in enumerate(subtypes) if s == 'LUAD']
-        asc_indices = [i for i, s in enumerate(subtypes) if s == 'ASC']
-        lusc_indices = [i for i, s in enumerate(subtypes) if s == 'LUSC']
-        
-        # Check that groups appear in order
-        if luad_indices and asc_indices:
-            assert max(luad_indices) < min(asc_indices)
-        if asc_indices and lusc_indices:
-            assert max(asc_indices) < min(lusc_indices)
+
+    def test_sort_samples_by_group(self, sample_pivot_table):
+        """Test sample sorting by group preserves exact group order."""
+        table = sample_pivot_table
+
+        group_order = ["LUAD", "ASC", "LUSC"]
+        sorted_table = table.sort_samples_by_group(
+            group_col="subtype",
+            group_order=group_order,
+            top=2,
+        )
+
+        subtypes = sorted_table.sample_metadata["subtype"].tolist()
+        assert subtypes == ["LUAD", "LUAD", "ASC", "LUSC"]
+        assert set(sorted_table.columns) == set(table.columns)
 
     def test_sort_samples_by_group_preserves_unlisted_and_missing_groups(
         self, sample_pivot_table
@@ -301,17 +409,26 @@ class TestPivotTableSorting:
 
 class TestPivotTableStatistics:
     """Test statistical methods"""
-    
-    def test_to_binary_table(self, sample_pivot_table):
-        """Test conversion to binary format"""
-        table = sample_pivot_table
+
+    def test_to_binary_table(self):
+        """Test conversion of mixed string/False/None mutation calls to boolean."""
+        table = PivotTable(
+            pd.DataFrame(
+                {
+                    "S1": ["Missense_Mutation", False, None],
+                    "S2": ["Multi_Hit", "Nonsense_Mutation", False],
+                },
+                index=["TP53", "KRAS", "EGFR"],
+            )
+        )
         binary_table = table.to_binary_table()
-        
-        # Check that all columns are boolean type
+
         assert all(dtype == bool for dtype in binary_table.dtypes)
-        assert binary_table.shape == table.shape
-        expected = table.notna() & table.ne(False)
-        assert binary_table.equals(expected)
+        expected = pd.DataFrame(
+            {"S1": [True, False, False], "S2": [True, True, False]},
+            index=["TP53", "KRAS", "EGFR"],
+        )
+        pd.testing.assert_frame_equal(pd.DataFrame(binary_table), expected)
 
     def test_to_binary_table_treats_missing_values_as_absent(self, sample_pivot_table):
         """Missing observations must not be counted as mutations."""
@@ -354,36 +471,46 @@ class TestPivotTableStatistics:
         assert continuous.to_binary_table(threshold=0.3).equals(
             pd.DataFrame([[True, False, True]])
         )
-    
+
     def test_PCA_calculation(self, sample_pivot_table):
-        """Test PCA calculation"""
+        """Test PCA coordinates, sample alignment, and variance ordering."""
         table = sample_pivot_table
-        
-        # Test with binary conversion
-        pca_df, explained_var, pca_obj = table.PCA(to_binary=True)
-        
+
+        pca_df, explained_var, pca_obj = table.pca(to_binary=True)
+
         assert isinstance(pca_df, pd.DataFrame)
-        assert pca_df.shape == (table.shape[1], 2)  # n_samples x 2 components
-        assert 'PC1' in pca_df.columns
-        assert 'PC2' in pca_df.columns
+        assert pca_df.shape == (table.shape[1], 2)
+        assert pca_df.index.equals(table.columns)
+        assert list(pca_df.columns[:2]) == ["PC1", "PC2"]
+        assert np.all(np.isfinite(pca_df.values))
         assert len(explained_var) == 2
-        assert all(0 <= var <= 1 for var in explained_var)
-    
+        assert explained_var[0] >= explained_var[1] >= 0.0
+        assert float(np.sum(explained_var)) <= 1.0 + 1e-12
+        np.testing.assert_allclose(explained_var, pca_obj.explained_variance_ratio_)
+
     def test_compute_similarity(self, sample_pivot_table):
-        """Test similarity matrix computation"""
+        """Test exact cosine similarity values, symmetry, and unit diagonal."""
         table = sample_pivot_table
-        
-        # Test cosine similarity
-        similarity_matrix = table.compute_similarity(method='cosine')
-        
+
+        similarity_matrix = table.compute_similarity(method="cosine")
+
         assert similarity_matrix.shape == (table.shape[1], table.shape[1])
         assert similarity_matrix.index.equals(table.columns)
         assert similarity_matrix.columns.equals(table.columns)
-        
-        # Diagonal should be 1 (self-similarity)
-        np.testing.assert_array_almost_equal(
-            np.diag(similarity_matrix.values), 
-            np.ones(table.shape[1])
+
+        np.testing.assert_allclose(
+            np.diag(similarity_matrix.values), np.ones(table.shape[1])
+        )
+        np.testing.assert_allclose(
+            similarity_matrix.values, similarity_matrix.values.T, atol=1e-12
+        )
+        assert similarity_matrix.loc["sample1", "sample2"] == pytest.approx(0.5)
+        assert similarity_matrix.loc["sample1", "sample4"] == pytest.approx(0.5)
+        assert similarity_matrix.loc["sample1", "sample3"] == pytest.approx(
+            1.0 / np.sqrt(6.0)
+        )
+        assert similarity_matrix.loc["sample3", "sample4"] == pytest.approx(
+            1.0 / np.sqrt(6.0)
         )
 
 
@@ -426,36 +553,6 @@ class TestPivotTableValidation:
         assert len(table.sample_metadata) == 0
 
 
-@pytest.mark.slow
-class TestPivotTablePerformance:
-    """Performance tests for large datasets"""
-    
-    def test_large_dataset_creation(self):
-        """Test creation with large dataset"""
-        from tests.conftest import TestDataBuilder
-        
-        large_data = TestDataBuilder.create_large_mutation_matrix(
-            n_samples=1000, n_genes=5000
-        )
-        
-        table = PivotTable(large_data)
-        assert table.shape == (5000, 1000)
-    
-    def test_large_dataset_frequency_calculation(self):
-        """Test frequency calculation on large dataset"""
-        from tests.conftest import TestDataBuilder
-        
-        large_data = TestDataBuilder.create_large_mutation_matrix(
-            n_samples=500, n_genes=2000
-        )
-        
-        table = PivotTable(large_data)
-        frequencies = table.calculate_feature_frequency()
-        
-        assert len(frequencies) == 2000
-        assert all(0 <= freq <= 1 for freq in frequencies)
-
-
 class TestAnnDataInterop:
     """Test AnnData interoperability methods"""
 
@@ -484,15 +581,6 @@ class TestAnnDataInterop:
         assert "chromosome" in adata.var.columns
         assert "gene_type" in adata.var.columns
 
-    def test_from_anndata_basic(self, sample_pivot_table):
-        """Test AnnData to PivotTable conversion"""
-        pytest.importorskip("anndata")
-        adata = sample_pivot_table.to_anndata()
-        table = PivotTable.from_anndata(adata)
-
-        assert isinstance(table, PivotTable)
-        assert table.shape == sample_pivot_table.shape
-
     def test_roundtrip_numeric(self):
         """Test numeric data roundtrip preserves values"""
         pytest.importorskip("anndata")
@@ -520,6 +608,101 @@ class TestAnnDataInterop:
         original = sample_pivot_table.values.astype(float)
         recovered = table2.values.astype(float)
         assert np.allclose(original, recovered)
+
+    def test_to_anndata_rejects_out_of_order_metadata(self, sample_pivot_table):
+        sample_pivot_table.sample_metadata = sample_pivot_table.sample_metadata.iloc[
+            ::-1
+        ]
+
+        with pytest.raises(
+            ValueError, match="sample_metadata.*different order.*reindex"
+        ):
+            sample_pivot_table.to_anndata()
+
+    def test_scientific_context_roundtrips_with_anndata_contract(self, monkeypatch):
+        class StubAnnData:
+            def __init__(self, X, obs=None, var=None, layers=None, uns=None, **kwargs):
+                self.X = X
+                self.obs = obs
+                self.var = var
+                self.obs_names = obs.index
+                self.var_names = var.index
+                self.layers = {} if layers is None else layers
+                self.uns = {} if uns is None else uns
+
+        module = types.ModuleType("anndata")
+        module.AnnData = StubAnnData
+        monkeypatch.setitem(sys.modules, "anndata", module)
+        table = PivotTable([[True, False]], index=["G1"], columns=["S1", "S2"])
+        table.observation_mask = ObservationMask(
+            pd.DataFrame([[True, False]], index=table.index, columns=table.columns)
+        )
+        table.sample_manifest = SampleManifest(
+            pd.DataFrame(
+                {
+                    "patient_id": ["P1", "P2"],
+                    "eligible": [True, True],
+                },
+                index=table.columns,
+            )
+        )
+
+        adata = table.to_anndata(uns={"caller_key": "kept"})
+        restored = PivotTable.from_anndata(adata)
+
+        assert adata.uns["caller_key"] == "kept"
+        assert restored.observation_mask.to_frame().equals(
+            table.observation_mask.to_frame()
+        )
+        pd.testing.assert_frame_equal(
+            restored.sample_manifest.to_frame().astype("string"),
+            table.sample_manifest.to_frame().astype("string"),
+        )
+
+    def test_scientific_context_roundtrips_through_h5ad(self, tmp_path):
+        anndata = pytest.importorskip("anndata")
+        table = PivotTable(
+            [[1.0, 0.0], [0.0, 1.0]],
+            index=["G1", "G2"],
+            columns=["S1", "S2"],
+        )
+        table.sample_metadata["group"] = ["A", "B"]
+        table.feature_metadata["kind"] = ["driver", "passenger"]
+        table.observation_mask = ObservationMask(
+            pd.DataFrame(
+                [[True, False], [True, True]],
+                index=table.index,
+                columns=table.columns,
+            )
+        )
+        table.sample_manifest = SampleManifest(
+            pd.DataFrame(
+                {
+                    "patient_id": ["P1", "P2", "P3"],
+                    "eligible": [True, True, False],
+                    "exclusion_reason": [pd.NA, pd.NA, "failed_qc"],
+                },
+                index=["S1", "S2", "S3"],
+            )
+        )
+        adata = table.to_anndata(
+            layers={"caller_layer": np.ones((2, 2))},
+            uns={"caller_key": "kept"},
+        )
+        path = tmp_path / "context.h5ad"
+        adata.write_h5ad(path)
+
+        restored = PivotTable.from_anndata(anndata.read_h5ad(path))
+
+        assert "caller_layer" in adata.layers
+        assert adata.uns["caller_key"] == "kept"
+        assert restored.observation_mask.to_frame().equals(
+            table.observation_mask.to_frame()
+        )
+        pd.testing.assert_frame_equal(
+            restored.sample_manifest.to_frame().astype("string"),
+            table.sample_manifest.to_frame().astype("string"),
+        )
 
     def test_from_anndata_sparse(self):
         """Test conversion from sparse AnnData"""
@@ -552,6 +735,66 @@ class TestAnnDataInterop:
         monkeypatch.setattr(builtins, "__import__", mock_import)
         with pytest.raises(ImportError, match="anndata is required"):
             sample_pivot_table.to_anndata()
+
+
+def test_filter_by_statistical_test_rejects_categorical_mutations():
+    table = SmallVariationTable(
+        pd.DataFrame(
+            {
+                "S1": ["Missense_Mutation"],
+                "S2": ["Multi_Hit"],
+                "S3": [False],
+                "S4": [False],
+            },
+            index=["TP53"],
+        )
+    )
+    table.sample_metadata["group"] = ["A", "A", "B", "B"]
+
+    with pytest.raises(
+        ValueError,
+        match=r"mutation_enrichment_test\(\).*to_binary_table\(\)",
+    ):
+        table.filter_by_statistical_test("group")
+
+
+def test_filter_by_statistical_test_handles_constant_kruskal_rows():
+    samples = [f"S{i}" for i in range(8)]
+    groups = ["A"] * 4 + ["B"] * 4
+    signal_rows = pd.DataFrame(
+        [
+            [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            [0.1, 0.2, 0.1, 0.3, 0.2, 0.1, 0.3, 0.2],
+            [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ],
+        index=["G_signal", "G_null1", "G_null2"],
+        columns=samples,
+    )
+    base_table = PivotTable(signal_rows)
+    base_table.sample_metadata["group"] = groups
+    base_result = base_table.filter_by_statistical_test(
+        "group", method="kruskal", alpha=1.01
+    )
+
+    zero_rows = pd.DataFrame(
+        0.0,
+        index=[f"const_{i}" for i in range(20)],
+        columns=samples,
+    )
+    padded_table = PivotTable(pd.concat([signal_rows, zero_rows]))
+    padded_table.sample_metadata["group"] = groups
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        padded_result = padded_table.filter_by_statistical_test(
+            "group", method="kruskal", alpha=1.01
+        )
+
+    assert list(padded_result.index) == list(base_result.index)
+    pd.testing.assert_series_equal(
+        padded_result.feature_metadata["adjusted_p_value"],
+        base_result.feature_metadata["adjusted_p_value"],
+    )
 
 
 def test_add_exon_size_writes_feature_metadata(monkeypatch):

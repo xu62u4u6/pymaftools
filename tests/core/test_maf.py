@@ -55,7 +55,16 @@ _HEADER_FORMATS = [
 def _build_maf_df() -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "Hugo_Symbol": ["TP53", "TP53", "EGFR", "EGFR", "KRAS", "KRAS", "PIK3CA", "PIK3CA"],
+            "Hugo_Symbol": [
+                "TP53",
+                "TP53",
+                "EGFR",
+                "EGFR",
+                "KRAS",
+                "KRAS",
+                "PIK3CA",
+                "PIK3CA",
+            ],
             "Start_Position": [100, 101, 200, 201, 300, 301, 400, 401],
             "End_Position": [100, 101, 200, 201, 300, 301, 400, 401],
             "Reference_Allele": ["C", "G", "A", "A", "G", "G", "T", "T"],
@@ -74,7 +83,16 @@ def _build_maf_df() -> pd.DataFrame:
             "Variant_Type": ["SNP", "SNP", "DEL", "SNP", "SNP", "SNP", "INS", "SNP"],
             "Tumor_Sample_Barcode": ["s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4"],
             "sample_ID": ["s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4"],
-            "Protein_position": ["100/400", "120/400", "50/300", "60/300", "70/250", "71/250", "30/150", "31/150"],
+            "Protein_position": [
+                "100/400",
+                "120/400",
+                "50/300",
+                "60/300",
+                "70/250",
+                "71/250",
+                "30/150",
+                "31/150",
+            ],
         }
     ).reset_index(drop=True)
 
@@ -95,12 +113,79 @@ def test_to_gene_table_matches_to_pivot_table_alias():
     """to_gene_table is canonical; to_pivot_table is a backward-compatible alias."""
     maf = MAF(_build_maf_df())
 
+    from tests._helpers import assert_pivot_equal
+
     gene_table = maf.to_gene_table()
     aliased = maf.to_pivot_table()
 
     assert isinstance(gene_table, PivotTable)
-    assert set(gene_table.index) == set(aliased.index)
-    assert set(gene_table.columns) == set(aliased.columns)
+    assert_pivot_equal(gene_table, aliased)
+
+
+def test_to_gene_table_matches_explicit_mutation_level_collapse():
+    maf = MAF(_build_maf_df())
+
+    direct = maf.to_gene_table()
+    explicit = maf.to_mutation_table().to_gene_level()
+
+    pd.testing.assert_frame_equal(pd.DataFrame(direct), pd.DataFrame(explicit))
+    pd.testing.assert_frame_equal(direct.sample_metadata, explicit.sample_metadata)
+    pd.testing.assert_frame_equal(direct.feature_metadata, explicit.feature_metadata)
+
+
+def test_read_csv_preserves_hugo_symbol_and_sets_sample_id(tmp_path):
+    """Regression for read_csv treating Hugo_Symbol as a mutation index."""
+    csv_path = tmp_path / "gene-indexed-maf.csv"
+    source = _build_maf_df().rename(columns={"Tumor_Sample_Barcode": "Sample"})
+    source = source.drop(columns="sample_ID")
+    source.to_csv(csv_path, index=False)
+    maf = MAF.read_csv(csv_path, sep=",", sample_col="Sample")
+    maf = maf.filter_maf(MAF.nonsynonymous_types)
+
+    table = maf.to_pivot_table()
+
+    assert table.loc["TP53", "s1"] == "Multi_Hit"
+    assert "Hugo_Symbol" in maf.columns
+    pd.testing.assert_series_equal(maf["sample_ID"], maf["Sample"], check_names=False)
+
+
+def test_read_csv_rejects_missing_sample_column(tmp_path):
+    csv_path = tmp_path / "maf.csv"
+    _build_maf_df().to_csv(csv_path, index=False)
+
+    with pytest.raises(ValueError, match="missing requested sample column 'Missing'"):
+        MAF.read_csv(csv_path, sep=",", sample_col="Missing")
+
+
+def test_read_csv_preserves_serialized_mutation_index(tmp_path):
+    maf = MAF(_build_maf_df()).change_index_level()
+    csv_path = tmp_path / "serialized-maf.tsv"
+    maf.to_csv(csv_path)
+
+    restored = MAF.read_csv(csv_path)
+
+    pd.testing.assert_index_equal(restored.index, maf.index)
+    assert "Hugo_Symbol" in restored.columns
+
+
+def test_to_pivot_table_accepts_hugo_symbol_named_index():
+    maf = MAF(_build_maf_df().set_index("Hugo_Symbol"))
+    maf = maf.filter_maf(MAF.nonsynonymous_types)
+
+    table = maf.to_pivot_table()
+
+    assert table.loc["TP53", "s1"] == "Multi_Hit"
+    assert "Hugo_Symbol" not in maf.columns
+
+
+def test_to_mutation_table_accepts_named_mutation_index():
+    maf = MAF(_build_maf_df()).change_index_level()
+    maf.index.name = "mutation_id"
+
+    table = maf.to_mutation_table()
+
+    assert table.index.name == "mutation_id"
+    assert "Hugo_Symbol" in table.feature_metadata.columns
 
 
 def test_to_maf_canonical_and_deprecated_aliases(tmp_path):
@@ -124,8 +209,14 @@ def test_to_maf_canonical_and_deprecated_aliases(tmp_path):
 
 def test_merge_mutations_covers_false_single_and_multi_hit():
     assert MAF.merge_mutations(pd.Series([False, False])) is False
-    assert MAF.merge_mutations(pd.Series(["Splice_Site", False], index=[0, 10])) == "Splice_Site"
-    assert MAF.merge_mutations(pd.Series(["Missense_Mutation", "Nonsense_Mutation"])) == "Multi_Hit"
+    assert (
+        MAF.merge_mutations(pd.Series(["Splice_Site", False], index=[0, 10]))
+        == "Splice_Site"
+    )
+    assert (
+        MAF.merge_mutations(pd.Series(["Missense_Mutation", "Nonsense_Mutation"]))
+        == "Multi_Hit"
+    )
 
 
 def test_filter_maf_and_select_samples():
@@ -134,7 +225,9 @@ def test_filter_maf_and_select_samples():
     filtered = maf.filter_maf(MAF.nonsynonymous_types)
     selected = maf.select_samples(["s1", "s2"])
 
-    assert set(filtered["Variant_Classification"]).issubset(set(MAF.nonsynonymous_types))
+    assert set(filtered["Variant_Classification"]).issubset(
+        set(MAF.nonsynonymous_types)
+    )
     assert set(selected["sample_ID"]) == {"s1", "s2"}
 
 
@@ -153,9 +246,35 @@ def test_to_base_change_pivot_table_computes_ti_tv():
             "Hugo_Symbol": [f"G{i}" for i in range(12)],
             "Start_Position": list(range(1, 13)),
             "End_Position": list(range(1, 13)),
-            "Reference_Allele": ["A", "C", "G", "T", "A", "A", "C", "C", "G", "G", "T", "T"],
+            "Reference_Allele": [
+                "A",
+                "C",
+                "G",
+                "T",
+                "A",
+                "A",
+                "C",
+                "C",
+                "G",
+                "G",
+                "T",
+                "T",
+            ],
             "Tumor_Seq_Allele1": ["A"] * 12,
-            "Tumor_Seq_Allele2": ["G", "T", "A", "C", "C", "T", "A", "G", "C", "T", "A", "G"],
+            "Tumor_Seq_Allele2": [
+                "G",
+                "T",
+                "A",
+                "C",
+                "C",
+                "T",
+                "A",
+                "G",
+                "C",
+                "T",
+                "A",
+                "G",
+            ],
             "Variant_Classification": ["Missense_Mutation"] * 12,
             "Variant_Type": ["SNP"] * 12,
             "Tumor_Sample_Barcode": ["s1"] * 12,
@@ -168,9 +287,70 @@ def test_to_base_change_pivot_table_computes_ti_tv():
     base_change = maf.to_base_change_pivot_table()
 
     assert isinstance(base_change, PivotTable)
-    assert "ti" in base_change.sample_metadata.columns
-    assert "tv" in base_change.sample_metadata.columns
-    assert "ti/tv" in base_change.sample_metadata.columns
+    assert base_change.sample_metadata.loc["s1", "ti"] == 4
+    assert base_change.sample_metadata.loc["s1", "tv"] == 8
+    assert base_change.sample_metadata.loc["s1", "ti/tv"] == pytest.approx(0.5)
+
+
+def test_sort_by_chrom_uses_natural_genomic_order():
+    maf = MAF(
+        pd.DataFrame(
+            {
+                "Chromosome": ["chr10", "chr2", "X", "chr1", "chrM", "Y", "MT"],
+                "Start_Position": [1, 2, 1, 5, 3, 1, 4],
+                "End_Position": [1, 2, 1, 5, 3, 1, 4],
+            }
+        )
+    )
+
+    sorted_maf = maf.sort_by_chrom()
+
+    assert sorted_maf["Chromosome"].tolist() == [
+        "chr1",
+        "chr2",
+        "chr10",
+        "X",
+        "Y",
+        "chrM",
+        "MT",
+    ]
+
+
+@pytest.mark.parametrize("variant_type", ["SNP", "DEL"])
+def test_base_change_table_is_complete_and_handles_zero_transversions(variant_type):
+    maf = MAF(
+        pd.DataFrame(
+            {
+                "Reference_Allele": ["A"],
+                "Tumor_Seq_Allele2": ["G"],
+                "Variant_Type": [variant_type],
+                "sample_ID": ["s1"],
+            }
+        )
+    )
+
+    base_change = maf.to_base_change_pivot_table()
+
+    assert base_change.shape == (12, 1)
+    assert base_change.loc["A→G", "s1"] == (1 if variant_type == "SNP" else 0)
+    assert base_change.loc["T→C", "s1"] == 0
+    assert base_change.sample_metadata.loc["s1", "tv"] == 0
+    assert pd.isna(base_change.sample_metadata.loc["s1", "ti/tv"])
+
+
+def test_gene_level_annotations_accept_string_gene_pheno_and_match_paths():
+    maf = MAF(_build_maf_df().iloc[:2].copy())
+    maf["GENE_PHENO"] = ["0", "1"]
+    maf["hotspot"] = ["N", "Y"]
+    maf["COSMIC"] = [pd.NA, "COSM1"]
+
+    direct = maf.to_gene_table()
+    collapsed = maf.to_mutation_table().to_gene_level()
+
+    for table in (direct, collapsed):
+        assert bool(table.feature_metadata.loc["TP53", "GENE_PHENO"])
+        assert bool(table.feature_metadata.loc["TP53", "hotspot"])
+        assert bool(table.feature_metadata.loc["TP53", "COSMIC"])
 
 
 def test_read_csv_reindex_and_sigprofiler_export(tmp_path):
@@ -197,7 +377,9 @@ def test_get_protein_info_returns_mutation_summary():
     assert all({"position", "type", "count"}.issubset(m.keys()) for m in mutations)
 
 
-@pytest.mark.parametrize("fmt_id, comment_lines", _HEADER_FORMATS, ids=[f[0] for f in _HEADER_FORMATS])
+@pytest.mark.parametrize(
+    "fmt_id, comment_lines", _HEADER_FORMATS, ids=[f[0] for f in _HEADER_FORMATS]
+)
 def test_read_maf_handles_varying_comment_lines(tmp_path, fmt_id, comment_lines):
     """read_maf must parse files with 0, 1, or many leading comment lines."""
     maf_path = _write_maf(tmp_path / f"{fmt_id}.maf", comment_lines)
@@ -226,29 +408,6 @@ def test_read_maf_is_identical_across_header_formats(tmp_path):
         pd.testing.assert_frame_equal(frames[0], other)
 
 
-def test_read_maf_multi_comment_regression(tmp_path):
-    """Regression for the reported 'Expected 1 fields ... saw N' ParserError.
-
-    The old reader hardcoded skiprows=1, so multiple comment lines left a
-    '#'-comment as the header (1 field) and the real header (N fields) on a
-    later line, raising pandas.errors.ParserError. It must now read cleanly.
-    """
-    maf_path = _write_maf(
-        tmp_path / "multi.maf",
-        ["#version 2.4", "#filedate 20240101", "#annotator vcf2maf"],
-    )
-
-    maf = MAF.read_maf(maf_path, sample_ID="s1")
-
-    assert list(maf["Hugo_Symbol"]) == ["TP53", "TP53", "EGFR", "KRAS"]
-
-
-def test_count_leading_comment_lines(tmp_path):
-    for fmt_id, comment_lines in _HEADER_FORMATS:
-        path = _write_maf(tmp_path / f"{fmt_id}.maf", comment_lines)
-        assert MAF._count_leading_comment_lines(path) == len(comment_lines)
-
-
 def test_read_maf_supports_gzip_with_leading_comments(tmp_path):
     path = tmp_path / "mutations.maf.gz"
     lines = ["#version 2.4", "#filedate 20240101", _MAF_HEADER] + _MAF_ROWS
@@ -261,6 +420,44 @@ def test_read_maf_supports_gzip_with_leading_comments(tmp_path):
     assert len(maf) == 4
     assert (maf["sample_ID"] == "sample-gz").all()
     assert "TP53|7577120|7577120|C|C|T" in maf.index
+
+
+def test_read_maf_auto_detects_comma_separated_input(tmp_path):
+    path = tmp_path / "mutations.csv"
+    pd.DataFrame(
+        {
+            "Hugo_Symbol": ["TP53"],
+            "Start_Position": [100],
+            "End_Position": [100],
+            "Reference_Allele": ["C"],
+            "Tumor_Seq_Allele1": ["C"],
+            "Tumor_Seq_Allele2": ["T"],
+            "Tumor_Sample_Barcode": ["sample-1"],
+        }
+    ).to_csv(path, index=False)
+
+    maf = MAF.read_maf(path)
+
+    assert list(maf["Hugo_Symbol"]) == ["TP53"]
+    assert list(maf["sample_ID"]) == ["sample-1"]
+
+
+def test_read_maf_reports_actionable_delimiter_mismatch(tmp_path):
+    path = tmp_path / "mutations.csv"
+    pd.DataFrame(
+        {
+            "Hugo_Symbol": ["TP53"],
+            "Start_Position": [100],
+            "End_Position": [100],
+            "Reference_Allele": ["C"],
+            "Tumor_Seq_Allele1": ["C"],
+            "Tumor_Seq_Allele2": ["T"],
+            "Tumor_Sample_Barcode": ["sample-1"],
+        }
+    ).to_csv(path, index=False)
+
+    with pytest.raises(ValueError, match="Delimiter mismatch"):
+        MAF.read_maf(path, sep="\t")
 
 
 def test_read_maf_to_pivot_table_and_tmb_end_to_end(tmp_path):
@@ -288,9 +485,7 @@ def test_read_maf_to_pivot_table_and_tmb_end_to_end(tmp_path):
     assert "TMB" not in pivot.sample_metadata.columns
     assert "TMB" in with_tmb.sample_metadata.columns
 
-    expected = (
-        with_tmb.sample_metadata["mutations_count"] / 40
-    )
+    expected = with_tmb.sample_metadata["mutations_count"] / 40
     pd.testing.assert_series_equal(
         with_tmb.sample_metadata["TMB"], expected, check_names=False
     )
@@ -384,5 +579,198 @@ def test_read_maf_reports_missing_index_columns(tmp_path):
         MAF.read_maf(path)
 
 
-def test_correct_variant_classification_name_keeps_legacy_alias():
-    assert MAF.valid_variant_classification is MAF.vaild_variant_classfication
+def test_funcotator_normalization_and_filter_maf_alias_warning():
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "KRAS", "EGFR", "TTN"],
+            "Chromosome": ["chr17", "chr12", "chr7", "chr2"],
+            "Start_Position": [10, 20, 30, 40],
+            "End_Position": [10, 20, 31, 40],
+            "Reference_Allele": ["C", "G", "AT", "G"],
+            "Tumor_Seq_Allele1": ["C", "G", "AT", "G"],
+            "Tumor_Seq_Allele2": ["T", "A", "-", "A"],
+            "Variant_Classification": [
+                "MISSENSE",
+                "NONSENSE",
+                "FRAME_SHIFT_DEL",
+                "SILENT",
+            ],
+            "sample_ID": ["S1", "S1", "S1", "S1"],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="normalize_variant_classifications"):
+        dropped = maf.filter_maf(MAF.nonsynonymous_types)
+    assert len(dropped) == 0
+
+    normalized = maf.normalize_variant_classifications()
+    assert normalized["Variant_Classification"].tolist() == [
+        "Missense_Mutation",
+        "Nonsense_Mutation",
+        "Frame_Shift_Del",
+        "Silent",
+    ]
+    kept = normalized.filter_maf(MAF.nonsynonymous_types)
+    assert kept["Hugo_Symbol"].tolist() == ["TP53", "KRAS", "EGFR"]
+
+
+def test_filter_events_and_tmb_audit_qc_thresholds():
+    from pymaftools.core.SampleManifest import SampleManifest
+
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "KRAS", "EGFR", "BRAF", "PIK3CA"],
+            "Chromosome": ["chr17", "chr12", "chr7", "chr7", "chr3"],
+            "Start_Position": [1, 2, 3, 4, 5],
+            "End_Position": [1, 2, 3, 4, 5],
+            "Reference_Allele": ["C", "G", "A", "T", "G"],
+            "Tumor_Seq_Allele1": ["C", "G", "A", "T", "G"],
+            "Tumor_Seq_Allele2": ["T", "A", "G", "A", "C"],
+            "Variant_Classification": ["Missense_Mutation"] * 5,
+            "FILTER": ["PASS"] * 5,
+            "t_alt_count": [10, 2, 1, 15, 8],
+            "t_depth": [100, 100, 10, 100, 40],
+            "gnomAD_AF": [0.0, 0.0, 0.0, 0.02, float("nan")],
+            "sample_ID": ["S1"] * 5,
+        }
+    )
+
+    filtered = maf.filter_events(min_vaf=0.05, min_depth=20, max_gnomad_af=0.001)
+    # TP53 (VAF=0.10, depth=100, gnomAD=0) and PIK3CA (VAF=0.20, depth=40, gnomAD=NaN) pass
+    assert filtered["Hugo_Symbol"].tolist() == ["TP53", "PIK3CA"]
+
+    manifest = SampleManifest(
+        pd.DataFrame(
+            {"patient_id": ["P1"], "eligible": [True], "callable_mb": [2.0]},
+            index=pd.Index(["S1"], name="sample_ID"),
+        )
+    )
+    audit = maf.calculate_tmb_audit(
+        manifest,
+        min_vaf=0.05,
+        min_depth=20,
+        max_gnomad_af=0.001,
+    )
+    assert audit.summary.loc["S1", "mutation_count"] == 2
+    assert audit.summary.loc["S1", "TMB"] == pytest.approx(1.0)
+    reasons = dict(
+        zip(audit.events["Hugo_Symbol"], audit.events["exclusion_reason"])
+    )
+    assert pd.isna(reasons["TP53"])
+    assert pd.isna(reasons["PIK3CA"])
+    assert reasons["KRAS"] == "low_vaf"
+    assert reasons["EGFR"] == "low_depth"
+    assert reasons["BRAF"] == "population_af"
+    assert audit.provenance.parameters["min_vaf"] == 0.05
+    assert audit.provenance.parameters["min_depth"] == 20
+    assert audit.provenance.parameters["max_gnomad_af"] == 0.001
+
+
+def test_counts_by_functional_group_and_tmb_prefix_compat():
+    from pymaftools.core.variant_groups import FUNCTIONAL_ORDER
+
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "KRAS", "EGFR", "TTN"],
+            "Chromosome": ["chr17", "chr12", "chr7", "chr2"],
+            "Start_Position": [1, 2, 3, 4],
+            "End_Position": [1, 2, 3, 4],
+            "Reference_Allele": ["C", "G", "A", "T"],
+            "Tumor_Seq_Allele1": ["C", "G", "A", "T"],
+            "Tumor_Seq_Allele2": ["T", "A", "G", "C"],
+            "Variant_Classification": [
+                "Missense_Mutation",
+                "Nonsense_Mutation",
+                "Silent",
+                "Missense_Mutation",
+            ],
+            "sample_ID": ["S1", "S1", "S1", "S2"],
+        }
+    )
+
+    counts = maf.counts_by_functional_group
+    assert list(counts.columns) == list(FUNCTIONAL_ORDER)
+    assert counts.loc["S1", "Missense"] == 1
+    assert counts.loc["S1", "Truncating"] == 1
+    assert counts.loc["S1", "Silent"] == 1
+    assert counts.loc["S2", "Missense"] == 1
+    assert counts.loc["S2", "Truncating"] == 0
+
+    prefixed = maf.tmb_by_functional_group
+    assert list(prefixed.columns) == [f"tmb_{col}" for col in FUNCTIONAL_ORDER]
+    assert prefixed.loc["S1", "tmb_Missense"] == 1
+    assert prefixed.loc["S1", "tmb_Truncating"] == 1
+
+
+def test_de_novo_start_maps_to_five_prime_utr_not_coding():
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "KRAS"],
+            "Chromosome": ["chr17", "chr12"],
+            "Start_Position": [10, 20],
+            "End_Position": [10, 20],
+            "Reference_Allele": ["C", "G"],
+            "Tumor_Seq_Allele1": ["C", "G"],
+            "Tumor_Seq_Allele2": ["T", "A"],
+            "Variant_Classification": [
+                "De_novo_Start_InFrame",
+                "De_novo_Start_OutOfFrame",
+            ],
+            "sample_ID": ["S1", "S1"],
+        }
+    )
+    normalized = maf.normalize_variant_classifications()
+    assert normalized["Variant_Classification"].tolist() == ["5'UTR", "5'UTR"]
+    assert len(normalized.filter_maf(MAF.nonsynonymous_types)) == 0
+    assert normalized.counts_by_functional_group.loc["S1", "Truncating"] == 0
+
+
+def test_filter_events_ignores_vep_population_af_when_tumor_counts_present():
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "KRAS"],
+            "Chromosome": ["chr17", "chr12"],
+            "Start_Position": [1, 2],
+            "End_Position": [1, 2],
+            "Reference_Allele": ["C", "G"],
+            "Tumor_Seq_Allele1": ["C", "G"],
+            "Tumor_Seq_Allele2": ["T", "A"],
+            "Variant_Classification": ["Missense_Mutation", "Missense_Mutation"],
+            "AF": [float("nan"), float("nan")],  # VEP 1000G population AF
+            "t_alt_count": [20, 1],
+            "t_depth": [100, 100],
+            "sample_ID": ["S1", "S1"],
+        }
+    )
+    kept = maf.filter_events(min_vaf=0.05)
+    assert kept["Hugo_Symbol"].tolist() == ["TP53"]
+
+
+def test_sliced_maf_does_not_resurrect_dropped_manifest_samples():
+    from pymaftools.core.SampleManifest import SampleManifest
+
+    maf = MAF(
+        {
+            "Hugo_Symbol": ["TP53", "TP53", "KRAS"],
+            "Chromosome": ["chr17", "chr17", "chr12"],
+            "Start_Position": [1, 1, 2],
+            "End_Position": [1, 1, 2],
+            "Reference_Allele": ["C", "C", "G"],
+            "Tumor_Seq_Allele1": ["C", "C", "G"],
+            "Tumor_Seq_Allele2": ["T", "T", "A"],
+            "Variant_Classification": ["Missense_Mutation"] * 3,
+            "sample_ID": ["A", "C", "B"],
+        }
+    )
+    maf.sample_manifest = SampleManifest(
+        pd.DataFrame(
+            {"patient_id": ["P1", "P2", "P3", "P4"], "eligible": [True] * 4},
+            index=pd.Index(["A", "B", "C", "D"], name="sample_ID"),
+        )
+    )
+
+    sub = maf[maf["sample_ID"].isin(["A", "B"])]
+    with pytest.warns(UserWarning, match="sliced subsets never resurrect"):
+        gene_table = sub.to_gene_table()
+    assert list(gene_table.columns) == ["A", "B"]
+    assert gene_table.calculate_feature_frequency()["TP53"] == pytest.approx(0.5)

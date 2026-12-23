@@ -7,8 +7,12 @@ Reachable via ``signature_table.plot``.
 
 from __future__ import annotations
 
+import warnings
+
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+from matplotlib.colors import ListedColormap
 
 from .PivotStatsPlot import PivotStatsPlot
 
@@ -18,7 +22,7 @@ class SignatureTablePlot(PivotStatsPlot):
     Plotting interface for SignatureTable objects.
 
     Inherits the shared plotters from :class:`PivotStatsPlot` (``oncoplot``,
-    ``plot_pca_samples``, ``plot_boxplot_with_annot``) and adds the
+    ``pca``, ``boxplot``) and adds the
     signature-specific exposure landscape (:meth:`stacked_bar`).
 
     A :class:`~pymaftools.core.SignatureTable.SignatureTable` is oriented
@@ -85,7 +89,22 @@ class SignatureTablePlot(PivotStatsPlot):
         # Explicit colour per signature, so the stacked bars and the legend card
         # share one mapping.
         cmap = plt.get_cmap(colormap)
-        sig_colors = {sig: to_hex(cmap(i % cmap.N)) for i, sig in enumerate(df.columns)}
+        if isinstance(cmap, ListedColormap) and cmap.N <= 20:
+            if len(df.columns) > cmap.N:
+                warnings.warn(
+                    f"Qualitative colormap {colormap!r} provides only {cmap.N} "
+                    f"distinct colors for {len(df.columns)} signatures; colors "
+                    "will repeat. Pass colormap='tab20' or a continuous colormap "
+                    "(e.g. 'viridis') for distinct colors.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            color_values = [cmap(i % cmap.N) for i in range(len(df.columns))]
+        else:
+            color_values = cmap(np.linspace(0, 1, len(df.columns)))
+        sig_colors = {
+            sig: to_hex(color) for sig, color in zip(df.columns, color_values)
+        }
 
         legend_ax = None
         if ax is None:

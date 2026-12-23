@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import closing
 import pandas as pd
 import copy
@@ -7,8 +8,18 @@ import warnings
 
 from .PivotTable import PivotTable
 from ._atomic import atomic_output_path
+from .._deprecation import deprecated_alias, warn_deprecated
+from .pivot_io import check_encoding_schema
 import sqlite3
 from pathlib import Path
+
+
+def _encoding_fields(table: PivotTable) -> dict[str, str]:
+    """Bit-layout fields for the HDF5 table registry ("" for plain tables)."""
+    fields = {"encoding_version": "", "class_slots_json": ""}
+    if hasattr(table, "_encoding_schema"):
+        fields.update(table._encoding_schema())
+    return fields
 
 
 class Cohort:
@@ -124,16 +135,33 @@ class Cohort:
                 f"got {type(table).__name__}."
             )
 
-        if self.sample_IDs is None:
-            self.sample_IDs = table.sample_metadata.index
-            self.tables[table_name] = table
-        else:
-            table = table.subset(samples=self.sample_IDs)
-            self.tables[table_name] = table
+        if not isinstance(table_name, str) or not table_name:
+            raise ValueError("table_name must be a non-empty string.")
+        if table_name in self.tables:
+            raise ValueError(f"Cohort already contains a table named '{table_name}'.")
+        if not table.columns.is_unique:
+            raise ValueError(
+                f"Table '{table_name}' contains duplicate sample identifiers."
+            )
+        table._validate_metadata()
 
-        # Reindex sample_metadata to cohort's sample_IDs before merging
-        # (table may have fewer samples after subset)
-        meta = table.sample_metadata.reindex(self.sample_IDs)
+        if self.sample_IDs is None:
+            self.sample_IDs = table.columns.copy()
+            table_to_add = table.copy()
+        else:
+            expected = pd.Index(self.sample_IDs)
+            actual = pd.Index(table.columns)
+            missing = expected.difference(actual).tolist()
+            extra = actual.difference(expected).tolist()
+            if missing or extra:
+                raise ValueError(
+                    f"Table '{table_name}' sample identifiers do not exactly "
+                    f"match the cohort (missing={missing}, extra={extra})."
+                )
+            table_to_add = table.reindex(columns=expected)
+
+        # Reindex sample_metadata to the cohort's canonical sample order.
+        meta = table_to_add.sample_metadata.reindex(self.sample_IDs)
 
         # Rename columns that would conflict with existing metadata by prefixing table_name
         if self.sample_metadata is not None:
@@ -161,6 +189,8 @@ class Cohort:
                 )
 
         self.add_sample_metadata(meta, source=table_name)
+        self.tables[table_name] = table_to_add
+        table_to_add.sample_metadata = self.sample_metadata.copy()
 
     def _is_index_matched(self, table: PivotTable) -> bool:
         """
@@ -191,7 +221,7 @@ class Cohort:
         if table_name in self.tables:
             del self.tables[table_name]
 
-    def subset(self, samples: list[str] | None = None) -> Cohort:
+    def subset(self, samples: Iterable[object] | pd.Series | None = None) -> Cohort:
         """
         Create a new Cohort containing only the specified samples.
 
@@ -213,7 +243,11 @@ class Cohort:
 
         if cohort.sample_metadata is not None:
             cohort.sample_metadata = cohort.sample_metadata.loc[samples, :].copy()
-        cohort.sample_IDs = samples
+            cohort.sample_IDs = cohort.sample_metadata.index.copy()
+        elif cohort.tables:
+            cohort.sample_IDs = next(iter(cohort.tables.values())).columns.copy()
+        else:
+            cohort.sample_IDs = pd.Index(samples)
         return cohort
 
     def copy(self, deep: bool = True) -> Cohort:
@@ -244,9 +278,112 @@ class Cohort:
         return new_instance
 
     def __getattr__(self, name: str) -> PivotTable:
-        if name in self.tables:
-            return self.tables[name]
+        # Read ``tables`` straight from ``__dict__``: during pickle.load /
+        # copy.deepcopy the instance exists before ``__dict__`` is restored,
+        # and ``self.tables`` would re-enter __getattr__ forever.
+        tables = object.__getattribute__(self, "__dict__").get("tables")
+        if tables is not None and name in tables:
+            return tables[name]
         raise AttributeError(f"'Cohort' object has no attribute '{name}'")
+
+    def gene(
+        self,
+        symbol: str,
+        tables: Iterable[str] | str | None = None,
+        *,
+        gene_column: str = "gene_name",
+        missing: str = "omit",
+    ) -> pd.DataFrame:
+        """
+        Pull one gene across tables as a sample-aligned DataFrame.
+
+        Each table is resolved independently: first an exact match of
+        ``symbol`` in ``table.index`` (e.g. a mutation table keyed by HGNC
+        symbol), otherwise ``table.feature_metadata[gene_column] == symbol``
+        (e.g. expression / CNV tables keyed by Ensembl ID).
+
+        Parameters
+        ----------
+        symbol : str
+            Gene symbol to look up.
+        tables : iterable of str, optional
+            Table names to search, in output column order. Default: all tables.
+        gene_column : str, default "gene_name"
+            ``feature_metadata`` column holding gene symbols.
+        missing : {"omit", "raise"}, default "omit"
+            What to do with a table that does not contain ``symbol``:
+            ``"omit"`` skips it, ``"raise"`` raises ``KeyError``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Index = ``self.sample_IDs``; one column per table that contains
+            ``symbol``. ``df.attrs["feature_ids"]`` maps each column to the
+            feature ID it was read from.
+
+        Raises
+        ------
+        KeyError
+            Unknown table name, ``symbol`` absent from every searched table,
+            or absent from one table with ``missing="raise"``.
+        ValueError
+            ``symbol`` maps to more than one feature in a table, or
+            ``missing`` is not ``"omit"``/``"raise"``.
+        """
+        if missing not in {"omit", "raise"}:
+            raise ValueError(f"missing must be 'omit' or 'raise', got {missing!r}.")
+        available = list(self.tables)
+        if tables is None:
+            table_names = available
+        else:
+            table_names = [tables] if isinstance(tables, str) else list(tables)
+            unknown = [name for name in table_names if name not in self.tables]
+            if unknown:
+                raise KeyError(
+                    f"Unknown table(s) {unknown} in Cohort('{self.name}'). "
+                    f"Available tables: {available}."
+                )
+
+        columns: dict[str, pd.Series] = {}
+        feature_ids: dict[str, object] = {}
+        for table_name in table_names:
+            table = self.tables[table_name]
+            candidates = table.index[table.index == symbol]
+            if len(candidates) == 0 and gene_column in table.feature_metadata:
+                symbols = table.feature_metadata[gene_column]
+                candidates = symbols.index[symbols == symbol]
+            if len(candidates) > 1:
+                raise ValueError(
+                    f"Gene symbol '{symbol}' maps to {len(candidates)} features "
+                    f"in table '{table_name}': {list(candidates)}. Select one "
+                    f"explicitly, e.g. cohort.{table_name}.loc['{candidates[0]}']."
+                )
+            if len(candidates) == 0:
+                if missing == "raise":
+                    raise KeyError(
+                        f"Gene symbol '{symbol}' not found in table "
+                        f"'{table_name}' (searched index and "
+                        f"feature_metadata['{gene_column}']). Pass "
+                        "missing='omit' to skip tables without it."
+                    )
+                continue
+            feature_id = candidates[0]
+            row = table.loc[feature_id]
+            columns[table_name] = pd.Series(
+                row.to_numpy(), index=table.columns, name=table_name
+            ).reindex(self.sample_IDs)
+            feature_ids[table_name] = feature_id
+
+        if not columns:
+            raise KeyError(
+                f"Gene symbol '{symbol}' not found in any of tables "
+                f"{table_names} (searched index and "
+                f"feature_metadata['{gene_column}']). Check the symbol, or pass "
+                "gene_column=... if symbols live in another metadata column."
+            )
+        result = pd.DataFrame(columns, index=self.sample_IDs)
+        result.attrs["feature_ids"] = feature_ids
+        return result
 
     def info(self) -> str:
         """
@@ -302,7 +439,8 @@ class Cohort:
         Returns
         -------
         pd.DataFrame
-            Registry with columns: sql_table_name, cohort_name, table_name, type
+            Registry with columns: sql_table_name, cohort_name, table_name,
+            type, class_name
         """
         records = [
             {
@@ -310,6 +448,7 @@ class Cohort:
                 "cohort_name": self.name,
                 "table_name": table_name,
                 "type": type_name,
+                "class_name": type(self.tables[table_name]).__name__,
             }
             for table_name in self.tables.keys()
             for suffix, type_name in [
@@ -325,8 +464,8 @@ class Cohort:
         Save Cohort to SQLite database format.
 
         .. deprecated:: 0.4.0
-            ``to_sqlite`` will be removed in a future version.
-            Use :meth:`to_hdf5` instead, which supports larger datasets
+            ``to_sqlite`` will be removed in pymaftools 1.0.
+            Use :meth:`to_h5` instead, which supports larger datasets
             without column limits.
 
         Parameters
@@ -334,13 +473,23 @@ class Cohort:
         db_path : str
             Path to the output SQLite database file.
         """
-        warnings.warn(
-            "to_sqlite is deprecated and will be removed in a future version. "
-            "Use to_hdf5() instead, which supports larger datasets.",
-            DeprecationWarning,
-            stacklevel=2,
+        from .pivot_io import encode_sqlite_data, warn_sqlite_unpersisted_attributes
+
+        warn_deprecated(
+            "Cohort.to_sqlite()",
+            "Cohort.to_h5()",
+            "HDF5 supports larger datasets.",
         )
         db_path = Path(db_path)
+
+        for table_name, table in self.tables.items():
+            if hasattr(table, "_encoding_schema"):
+                raise NotImplementedError(
+                    f"Table '{table_name}' is a {type(table).__name__} of "
+                    "bit-packed codes, which SQLite cannot store safely (signed "
+                    "64-bit INTEGER, no class_slots). Use cohort.to_h5(path)."
+                )
+            warn_sqlite_unpersisted_attributes(table, table_name=table_name)
 
         registry = self.to_sql_registry()
         with atomic_output_path(db_path) as temporary_path:
@@ -355,7 +504,7 @@ class Cohort:
                         )
 
                         if kind == "data":
-                            table.to_sql(
+                            encode_sqlite_data(table).to_sql(
                                 sql_table_name, conn, if_exists="replace", index=True
                             )
                         elif kind == "sample_metadata":
@@ -376,8 +525,8 @@ class Cohort:
         Load Cohort from SQLite database format.
 
         .. deprecated:: 0.4.0
-            ``read_sqlite`` will be removed in a future version.
-            Use :meth:`read_hdf5` instead.
+            ``read_sqlite`` will be removed in pymaftools 1.0.
+            Use :meth:`read_h5` instead.
 
         Parameters
         ----------
@@ -389,12 +538,9 @@ class Cohort:
         Cohort
             Loaded Cohort object.
         """
-        warnings.warn(
-            "read_sqlite is deprecated and will be removed in a future version. "
-            "Use read_hdf5() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        from .pivot_io import decode_sqlite_data, quote_sql_identifier
+
+        warn_deprecated("Cohort.read_sqlite()", "Cohort.read_h5()")
         with closing(sqlite3.connect(db_path)) as conn:
             registry_df = pd.read_sql("SELECT * FROM registry", conn)
 
@@ -402,29 +548,51 @@ class Cohort:
             cohort = cls(cohort_name)
 
             for table_name in registry_df["table_name"].unique():
-                data = pd.read_sql(
-                    f"SELECT * FROM '{table_name}'", conn, index_col="feature"
+                table_rows = registry_df[registry_df["table_name"] == table_name]
+                sql_names = dict(zip(table_rows["type"], table_rows["sql_table_name"]))
+                data_sql = quote_sql_identifier(sql_names.get("data", table_name))
+                sample_meta_sql = quote_sql_identifier(
+                    sql_names.get("sample_metadata", f"{table_name}__sample_metadata")
                 )
+                feature_meta_sql = quote_sql_identifier(
+                    sql_names.get("feature_metadata", f"{table_name}__feature_metadata")
+                )
+
+                data = pd.read_sql(
+                    f"SELECT * FROM {data_sql}", conn, index_col="feature"
+                )
+                data.columns.name = "sample"
+                data = decode_sqlite_data(data)
+
                 sample_metadata = pd.read_sql(
-                    f"SELECT * FROM '{table_name}__sample_metadata'",
+                    f"SELECT * FROM {sample_meta_sql}",
                     conn,
                     index_col="sample",
                 )
                 feature_metadata = pd.read_sql(
-                    f"SELECT * FROM '{table_name}__feature_metadata'",
+                    f"SELECT * FROM {feature_meta_sql}",
                     conn,
                     index_col="feature",
                 )
 
-                pivot = PivotTable(data)
+                table_cls = PivotTable
+                if "class_name" in table_rows.columns:
+                    raw_class_name = table_rows["class_name"].iloc[0]
+                    if pd.notna(raw_class_name):
+                        table_cls = PivotTable._subclass_registry.get(
+                            str(raw_class_name), PivotTable
+                        )
+
+                pivot = table_cls(data)
                 pivot.sample_metadata = sample_metadata
                 pivot.feature_metadata = feature_metadata
+                pivot._validate_metadata()
 
                 cohort.add_table(pivot, table_name)
         print(f"[Cohort] loaded from {db_path}")
         return cohort
 
-    def to_hdf5(self, h5_path: str) -> None:
+    def to_h5(self, h5_path: str) -> None:
         """
         Save Cohort to HDF5 format.
 
@@ -451,10 +619,19 @@ class Cohort:
                             "table_name": table_name,
                             "class_name": type(table).__name__,
                             "storage_key": f"tables/table_{index:06d}",
+                            "value_scale": getattr(table, "value_scale", None) or "",
+                            **_encoding_fields(table),
                         }
                         for index, (table_name, table) in enumerate(self.tables.items())
                     ],
-                    columns=["table_name", "class_name", "storage_key"],
+                    columns=[
+                        "table_name",
+                        "class_name",
+                        "storage_key",
+                        "value_scale",
+                        "encoding_version",
+                        "class_slots_json",
+                    ],
                 )
                 store.put("table_registry", table_registry)
 
@@ -463,18 +640,30 @@ class Cohort:
                 ):
                     storage_key = row["storage_key"]
                     table_copy = table.copy().rename_index_and_columns()
-                    store.put(f"{storage_key}/data", table_copy.T)
+                    store.put(f"{storage_key}/data", pd.DataFrame(table_copy).T)
                     store.put(
                         f"{storage_key}/sample_metadata", table_copy.sample_metadata
                     )
                     store.put(
                         f"{storage_key}/feature_metadata", table_copy.feature_metadata
                     )
+                    if table_copy.sample_manifest is not None:
+                        store.put(
+                            f"{storage_key}/sample_manifest",
+                            table_copy.sample_manifest.to_frame(),
+                        )
+                    if table_copy.observation_mask is not None:
+                        store.put(
+                            f"{storage_key}/observation_mask",
+                            table_copy.observation_mask.to_frame(),
+                        )
 
         print(f"[Cohort] saved to {h5_path}")
 
     @classmethod
-    def read_hdf5(cls, h5_path: str) -> Cohort:
+    def read_h5(
+        cls, h5_path: str, *, tables: Iterable[str] | str | None = None
+    ) -> Cohort:
         """
         Load Cohort from HDF5 format.
 
@@ -482,6 +671,14 @@ class Cohort:
         ----------
         h5_path : str
             Path to the HDF5 file.
+        tables : iterable of str, optional
+            Load only these tables (in this order); unselected tables are not
+            read from disk. Default: all tables.
+
+        Raises
+        ------
+        KeyError
+            If ``tables`` names a table that is not in the file.
 
         Returns
         -------
@@ -501,9 +698,26 @@ class Cohort:
                 warnings.warn(
                     f"HDF5 file '{h5_path}' was written without class info; "
                     "all tables will be loaded as PivotTable. Re-save with "
-                    "to_hdf5() to preserve subclass type.",
+                    "to_h5() to preserve subclass type.",
                     UserWarning,
                     stacklevel=2,
+                )
+
+            if tables is not None:
+                requested = list(
+                    dict.fromkeys([tables] if isinstance(tables, str) else tables)
+                )
+                stored = table_registry["table_name"].tolist()
+                unknown = [name for name in requested if name not in stored]
+                if unknown:
+                    raise KeyError(
+                        f"Table(s) {unknown} not found in '{h5_path}'. "
+                        f"Tables in file: {stored}."
+                    )
+                table_registry = (
+                    table_registry.set_index("table_name", drop=False)
+                    .loc[requested]
+                    .reset_index(drop=True)
                 )
 
             for _, row in table_registry.iterrows():
@@ -516,6 +730,9 @@ class Cohort:
                 data = store.get(f"{storage_key}/data").T
                 sample_metadata = store.get(f"{storage_key}/sample_metadata")
                 feature_metadata = store.get(f"{storage_key}/feature_metadata")
+                keys = set(store.keys())
+                sample_manifest_key = f"/{storage_key}/sample_manifest"
+                observation_mask_key = f"/{storage_key}/observation_mask"
 
                 table_cls = PivotTable
                 if has_class_info:
@@ -531,14 +748,46 @@ class Cohort:
                         )
                         table_cls = PivotTable
 
+                check_encoding_schema(
+                    table_cls,
+                    {key: row[key] for key in table_registry.columns},
+                    source=f"Cohort table '{table_name}' in '{h5_path}'",
+                )
                 pivot = table_cls(data)
+                if "value_scale" in table_registry.columns and hasattr(
+                    pivot, "value_scale"
+                ):
+                    raw_scale = row["value_scale"]
+                    if pd.notna(raw_scale) and str(raw_scale):
+                        pivot.value_scale = str(raw_scale)
                 pivot.sample_metadata = sample_metadata
                 pivot.feature_metadata = feature_metadata
+                if sample_manifest_key in keys:
+                    from .SampleManifest import SampleManifest
+
+                    pivot.sample_manifest = SampleManifest(
+                        store.get(sample_manifest_key)
+                    )
+                if observation_mask_key in keys:
+                    from .ObservationMask import ObservationMask
+
+                    pivot.observation_mask = ObservationMask(
+                        store.get(observation_mask_key).reindex(
+                            index=pivot.index,
+                            columns=pivot.columns,
+                        )
+                    )
+                pivot._validate_metadata()
 
                 cohort.add_table(pivot, table_name)
 
         print(f"[Cohort] loaded from {h5_path}")
         return cohort
+
+    to_hdf5 = deprecated_alias(to_h5, "Cohort.to_hdf5()", "Cohort.to_h5()")
+    read_hdf5 = classmethod(
+        deprecated_alias(read_h5.__func__, "Cohort.read_hdf5()", "Cohort.read_h5()")
+    )
 
 
 # cohort = Cohort(name="ASC")

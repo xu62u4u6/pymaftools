@@ -8,12 +8,25 @@ from ...core.ExpressionTable import ExpressionTable
 from .base import TCGATableBuilder
 
 # GDC STAR-Counts files include four QC summary rows before the gene rows.
+# Only raw count columns contain values for these rows; normalized columns
+# (TPM/FPKM) leave them blank/NaN.
 _QC_ROWS = ["N_unmapped", "N_multimapping", "N_noFeature", "N_ambiguous"]
+_RAW_COUNT_COLUMNS = ("unstranded", "stranded_first", "stranded_second")
 
 
 def _zero_if_missing(value):
     """Return zero for missing STAR QC counters without evaluating pd.NA."""
     return 0 if pd.isna(value) else value
+
+
+def _resolve_qc_column(df: pd.DataFrame, count_column: str) -> str | None:
+    """Return the raw count column to read STAR QC metrics from, or ``None``."""
+    if count_column in _RAW_COUNT_COLUMNS and count_column in df.columns:
+        return count_column
+    for candidate in _RAW_COUNT_COLUMNS:
+        if candidate in df.columns:
+            return candidate
+    return None
 
 
 class TCGAExpressionBuilder(TCGATableBuilder):
@@ -36,7 +49,10 @@ class TCGAExpressionBuilder(TCGATableBuilder):
         via :func:`pymaftools.utils.geneinfo.load_ensembl_map`.
         The first call downloads and caches the map; subsequent calls are fast.
     sample_type : str or None, default "Primary Tumor"
-        Sample type to retain in the case-level matrix.
+        Sample type to retain in the matrix.
+    sample_key : {"case_id", "sample_id"}, default "case_id"
+        Identifier used for matrix columns. Use ``sample_id`` for exact
+        specimen-level cross-omics alignment.
     """
 
     file_pattern = "*.rna_seq.augmented_star_gene_counts.tsv"
@@ -48,8 +64,11 @@ class TCGAExpressionBuilder(TCGATableBuilder):
         count_column: str = "unstranded",
         enrich_coordinates: bool = True,
         sample_type: str | None = "Primary Tumor",
+        sample_key: str = "case_id",
     ):
-        super().__init__(data_dir, mapping, sample_type=sample_type)
+        super().__init__(
+            data_dir, mapping, sample_type=sample_type, sample_key=sample_key
+        )
         self.count_column = count_column
         self.enrich_coordinates = enrich_coordinates
 
@@ -63,32 +82,42 @@ class TCGAExpressionBuilder(TCGATableBuilder):
 
             # --- Separate QC summary rows from gene rows ---
             is_qc = df["gene_id"].isin(_QC_ROWS)
-            qc_rows = df[is_qc].set_index("gene_id")[self.count_column]
             gene_rows = df[~is_qc]
+            qc_column = _resolve_qc_column(df, self.count_column)
 
-            qc_record = {row: qc_rows.get(row, pd.NA) for row in _QC_ROWS}
-            # Derive mapped_reads = sum of per-gene counts for this sample
-            qc_record["mapped_reads"] = gene_rows[self.count_column].sum()
-            total = (
-                qc_record["mapped_reads"]
-                + _zero_if_missing(qc_record["N_unmapped"])
-                + _zero_if_missing(qc_record["N_multimapping"])
-                + _zero_if_missing(qc_record["N_noFeature"])
-                + _zero_if_missing(qc_record["N_ambiguous"])
-            )
-            qc_record["mapping_rate"] = (
-                qc_record["mapped_reads"] / total if total > 0 else pd.NA
-            )
-            qc_dict[f["case_id"]] = qc_record
+            if qc_column is None:
+                qc_record: dict[str, object] = {row: pd.NA for row in _QC_ROWS}
+                qc_record["mapped_reads"] = pd.NA
+                qc_record["mapping_rate"] = pd.NA
+            else:
+                qc_rows = df[is_qc].set_index("gene_id")[qc_column]
+                qc_record = {row: qc_rows.get(row, pd.NA) for row in _QC_ROWS}
+                qc_record["mapped_reads"] = gene_rows[qc_column].sum()
+                has_qc_rows = any(pd.notna(qc_record[row]) for row in _QC_ROWS)
+                if has_qc_rows:
+                    total = (
+                        qc_record["mapped_reads"]
+                        + _zero_if_missing(qc_record["N_unmapped"])
+                        + _zero_if_missing(qc_record["N_multimapping"])
+                        + _zero_if_missing(qc_record["N_noFeature"])
+                        + _zero_if_missing(qc_record["N_ambiguous"])
+                    )
+                    qc_record["mapping_rate"] = (
+                        qc_record["mapped_reads"] / total if total > 0 else pd.NA
+                    )
+                else:
+                    qc_record["mapping_rate"] = pd.NA
+            identifier = self.sample_identifier(f)
+            qc_dict[identifier] = qc_record
 
             if gene_info is None:
                 gene_info = gene_rows[["gene_id", "gene_name", "gene_type"]].copy()
 
             gene_ids = gene_rows["gene_id"].str.replace(r"\.\d+$", "", regex=True)
-            series_dict[f["case_id"]] = pd.Series(
+            series_dict[identifier] = pd.Series(
                 gene_rows[self.count_column].values,
                 index=gene_ids.values,
-                name=f["case_id"],
+                name=identifier,
             )
 
         matrix = pd.DataFrame(series_dict)

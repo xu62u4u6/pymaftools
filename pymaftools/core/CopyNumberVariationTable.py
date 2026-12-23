@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from .._deprecation import deprecated_alias, warn_deprecated
 import os
-import re
 import warnings
+import re
 from typing import TYPE_CHECKING
 from .PivotTable import PivotTable
 
@@ -32,6 +33,41 @@ class CopyNumberVariationTable(PivotTable):
     PivotTable : Base class providing generic pivot-table operations.
     """
 
+    VALID_VALUE_SCALES: tuple[str, ...] = (
+        "gistic_discrete",
+        "absolute_cn",
+        "log2_ratio",
+    )
+    """Recognised CNV value encodings for :attr:`value_scale`."""
+
+    _metadata: list[str] = [*PivotTable._metadata, "_value_scale"]
+
+    def __init__(
+        self,
+        data=None,
+        *args,
+        value_scale: str | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(data, *args, **kwargs)
+        if value_scale is None and isinstance(data, CopyNumberVariationTable):
+            value_scale = data.value_scale
+        self.value_scale = value_scale
+
+    @property
+    def value_scale(self) -> str | None:
+        """Encoding of numeric values: ``'gistic_discrete'``, ``'absolute_cn'``, ``'log2_ratio'``, or ``None``."""
+        return getattr(self, "_value_scale", None)
+
+    @value_scale.setter
+    def value_scale(self, value: str | None) -> None:
+        if value is not None and value not in self.VALID_VALUE_SCALES:
+            raise ValueError(
+                f"Invalid value_scale {value!r}. Expected one of "
+                f"{list(self.VALID_VALUE_SCALES)} or None."
+            )
+        self._value_scale = value
+
     @property
     def plot(self) -> "CopyNumberVariationTablePlot":
         """Access CNV-specific plotting (e.g. ``band_ratio``) plus shared plots."""
@@ -43,12 +79,43 @@ class CopyNumberVariationTable(PivotTable):
         self,
         threshold: float | None = None,
         comparison: str = "abs_gt",
+        *,
+        ploidy: str | pd.Series | None = None,
+        sex: str | pd.Series | None = None,
+        chrom_col: str | None = None,
     ) -> PivotTable:
-        """Convert discrete GISTIC calls or thresholded numeric CNV values.
+        """Convert discrete GISTIC calls, integer absolute CN, or thresholded CNV values.
 
-        Standard GISTIC calls (-2 through 2) are events whenever non-zero.
-        Continuous copy-number values require an explicit threshold.
+        Behaviour when ``threshold=None`` depends on :attr:`value_scale`:
+
+        - ``'gistic_discrete'``: values in ``{-2, -1, 0, 1, 2}`` are events when
+          ``!= 0`` (``0`` = diploid/neutral).
+        - ``'absolute_cn'``: non-negative integer copy numbers (e.g. ASCAT3) are
+          compared against a neutral copy-number baseline. By default this
+          assumes a diploid autosomal baseline (``2``); pass ``ploidy`` (sample
+          column, Series, or mapping) for non-diploid / whole-genome-doubled
+          tumors (autosomal neutral = ``max(1, floor(ploidy + 0.5))`` using
+          half-up rounding) and ``sex`` plus chromosome metadata (``chrom_col``
+          or ``feature_metadata['chromosome']``) for sex-chromosome baselines
+          (male chrX/chrY = ``max(1, floor(ploidy / 2 + 0.5))``, female chrX =
+          ``max(1, floor(ploidy + 0.5))``, female chrY = ``0``). Note that
+          pseudoautosomal region (PAR1/PAR2) genes on male chrX/chrY are
+          normally diploid (CN=2) and should be handled separately if present.
+          Fractional absolute CN requires an explicit ``threshold``.
+        - ``'log2_ratio'``: always requires an explicit ``threshold``.
+        - ``None`` (unspecified): ``{-2, -1, 0, 1, 2}`` containing at least one
+          negative call is treated as GISTIC discrete (``!= 0``); ``{0, 1}``
+          delegates to binary conversion; non-negative values containing ``2``
+          (e.g. ``{0, 1, 2}``) raise ``ValueError`` because GISTIC (``0`` =
+          neutral) and absolute CN (``2`` = diploid) have opposite semantics.
         """
+        if ploidy is not None or sex is not None or chrom_col is not None:
+            if threshold is not None or self.value_scale != "absolute_cn":
+                raise ValueError(
+                    "ploidy, sex, and chrom_col are only supported when "
+                    "value_scale='absolute_cn' and threshold=None."
+                )
+
         if threshold is None:
             numeric_columns = [
                 column
@@ -60,17 +127,296 @@ class CopyNumberVariationTable(PivotTable):
                 pd.DataFrame(self.loc[:, numeric_columns]).to_numpy().ravel()
             )
             numeric_values = numeric_values[pd.notna(numeric_values)]
-            if len(numeric_values) and set(numeric_values).issubset({-2, -1, 0, 1, 2}):
-                binary_data = self.notna() & self.ne(0)
-                return self._from_dataframe(
-                    binary_data.astype(bool),
-                    self.feature_metadata,
-                    self.sample_metadata,
+
+            if len(numeric_values):
+                scale = self.value_scale
+                if scale == "absolute_cn":
+                    numeric_arr = np.asarray(numeric_values, dtype=float)
+                    if (
+                        np.all(np.isfinite(numeric_arr))
+                        and np.all(numeric_arr >= 0)
+                        and np.all(np.isclose(numeric_arr, np.round(numeric_arr)))
+                    ):
+                        baseline = self._absolute_cn_neutral_baseline(
+                            ploidy=ploidy,
+                            sex=sex,
+                            chrom_col=chrom_col,
+                        )
+                        binary_data = self.notna() & self.ne(baseline)
+                        result = self._from_dataframe(
+                            binary_data.astype(bool),
+                            self.feature_metadata,
+                            self.sample_metadata,
+                            observation_mask=self.observation_mask,
+                            sample_manifest=self.sample_manifest,
+                        )
+                        result.value_scale = None
+                        return result
+                    raise ValueError(
+                        "Continuous absolute copy-number data requires an explicit "
+                        "threshold, for example to_binary_table(threshold=2.5, "
+                        "comparison='gt') or to_binary_table(threshold=1.5, "
+                        "comparison='lt')."
+                    )
+                if scale == "log2_ratio":
+                    raise ValueError(
+                        "Log2-ratio CNV data requires an explicit threshold, "
+                        "for example to_binary_table(threshold=0.3, "
+                        "comparison='abs_gt')."
+                    )
+                if scale == "gistic_discrete":
+                    if not set(numeric_values).issubset({-2, -1, 0, 1, 2}):
+                        raise ValueError(
+                            "Table marked value_scale='gistic_discrete' contains "
+                            "values outside {-2, -1, 0, 1, 2}; pass an explicit "
+                            "threshold=... or update table.value_scale."
+                        )
+                    binary_data = self.notna() & self.ne(0)
+                    result = self._from_dataframe(
+                        binary_data.astype(bool),
+                        self.feature_metadata,
+                        self.sample_metadata,
+                        observation_mask=self.observation_mask,
+                        sample_manifest=self.sample_manifest,
+                    )
+                    result.value_scale = None
+                    return result
+
+                # scale is None: infer only when unambiguous.
+                val_set = set(numeric_values)
+                if val_set.issubset({-2, -1, 0, 1, 2}) and not val_set.issubset({0, 1}):
+                    if any(v < 0 for v in val_set):
+                        binary_data = self.notna() & self.ne(0)
+                        result = self._from_dataframe(
+                            binary_data.astype(bool),
+                            self.feature_metadata,
+                            self.sample_metadata,
+                            observation_mask=self.observation_mask,
+                            sample_manifest=self.sample_manifest,
+                        )
+                        result.value_scale = None
+                        return result
+                    display_values = [
+                        v.item() if hasattr(v, "item") else v for v in sorted(val_set)
+                    ]
+                    raise ValueError(
+                        f"Ambiguous non-negative CNV values {display_values} with "
+                        "value_scale=None: these could be GISTIC discrete calls "
+                        "(0 = neutral, 2 = amplification) or absolute copy numbers "
+                        "(2 = diploid, 0 = homozygous deletion). Set "
+                        "table.value_scale = 'gistic_discrete' or 'absolute_cn', "
+                        "or call to_binary_table(threshold=..., comparison=...) "
+                        "explicitly."
+                    )
+
+        result = super().to_binary_table(threshold=threshold, comparison=comparison)
+        if isinstance(result, CopyNumberVariationTable):
+            result.value_scale = None
+        return result
+
+    def _absolute_cn_neutral_baseline(
+        self,
+        *,
+        ploidy: str | pd.Series | None = None,
+        sex: str | pd.Series | None = None,
+        chrom_col: str | None = None,
+    ) -> pd.DataFrame:
+        """Compute expected neutral integer copy number per (feature, sample)."""
+        resolved_chrom_col = chrom_col
+        if resolved_chrom_col is not None:
+            if resolved_chrom_col not in self.feature_metadata.columns:
+                raise ValueError(
+                    f"chrom_col={resolved_chrom_col!r} not found in feature_metadata; "
+                    f"available columns: {list(self.feature_metadata.columns)}."
                 )
-        return super().to_binary_table(threshold=threshold, comparison=comparison)
+        else:
+            for candidate in ("chromosome", "Chromosome", "chr", "chrom"):
+                if candidate in self.feature_metadata.columns:
+                    resolved_chrom_col = candidate
+                    break
+
+        from collections.abc import Mapping
+
+        if ploidy is not None:
+            if isinstance(ploidy, str):
+                if ploidy not in self.sample_metadata.columns:
+                    raise ValueError(
+                        f"ploidy={ploidy!r} not found in sample_metadata; "
+                        f"available columns: {list(self.sample_metadata.columns)}."
+                    )
+                ploidy_series = self.sample_metadata[ploidy].reindex(self.columns)
+            elif isinstance(ploidy, (pd.Series, Mapping)):
+                ploidy_input = (
+                    ploidy if isinstance(ploidy, pd.Series) else pd.Series(ploidy)
+                )
+                missing = pd.Index(self.columns).difference(ploidy_input.index)
+                if not missing.empty:
+                    raise ValueError(
+                        f"ploidy is missing for sample(s): {missing.tolist()}."
+                    )
+                ploidy_series = ploidy_input.reindex(self.columns)
+            else:
+                raise TypeError(
+                    "ploidy must be a sample_metadata column name, Series, or mapping."
+                )
+            ploidy_numeric = pd.to_numeric(ploidy_series, errors="coerce")
+            invalid = (
+                ploidy_numeric.isna()
+                | ~np.isfinite(ploidy_numeric)
+                | (ploidy_numeric <= 0)
+            )
+            if invalid.any():
+                bad = ploidy_numeric.index[invalid].tolist()
+                raise ValueError(
+                    f"ploidy must be positive finite numbers for every sample; "
+                    f"invalid sample(s): {bad}."
+                )
+            autosomal_neutral = np.maximum(1, np.floor(ploidy_numeric + 0.5)).astype(
+                int
+            )
+            haploid_neutral = np.maximum(
+                1, np.floor(ploidy_numeric / 2.0 + 0.5)
+            ).astype(int)
+        else:
+            autosomal_neutral = pd.Series(2, index=self.columns, dtype=int)
+            haploid_neutral = pd.Series(1, index=self.columns, dtype=int)
+            if "ploidy" in self.sample_metadata.columns:
+                meta_ploidy = pd.to_numeric(
+                    self.sample_metadata["ploidy"].reindex(self.columns),
+                    errors="coerce",
+                )
+                if (
+                    meta_ploidy.notna().any()
+                    and (np.floor(meta_ploidy.dropna() + 0.5) != 2).any()
+                ):
+                    warnings.warn(
+                        "to_binary_table() assumes a diploid autosomal baseline (CN=2), "
+                        "but sample_metadata['ploidy'] contains non-diploid samples. "
+                        "Pass ploidy='ploidy' to adjust neutral baselines per sample.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+            else:
+                numeric_df = pd.DataFrame(self).apply(pd.to_numeric, errors="coerce")
+                medians = numeric_df.median(axis=0, skipna=True)
+                high_ploidy_samples = medians[medians >= 3].index.tolist()
+                if high_ploidy_samples:
+                    warnings.warn(
+                        "to_binary_table() assumes a diploid autosomal baseline (CN=2), "
+                        f"but sample(s) {high_ploidy_samples[:5]} have median copy number >= 3 "
+                        "(possible whole-genome doubling). Pass ploidy=... to use "
+                        "per-sample ploidy baselines.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+
+        baseline = pd.DataFrame(
+            np.tile(autosomal_neutral.to_numpy(dtype=int), (len(self.index), 1)),
+            index=self.index,
+            columns=self.columns,
+            dtype=int,
+        )
+
+        if sex is not None:
+            if resolved_chrom_col is None:
+                raise ValueError(
+                    "sex-aware absolute_cn binarization requires chromosome metadata "
+                    "in feature_metadata (e.g. feature_metadata['chromosome']) or "
+                    "an explicit chrom_col=..., available columns: "
+                    f"{list(self.feature_metadata.columns)}."
+                )
+            if isinstance(sex, str):
+                if sex not in self.sample_metadata.columns:
+                    raise ValueError(
+                        f"sex={sex!r} not found in sample_metadata; "
+                        f"available columns: {list(self.sample_metadata.columns)}."
+                    )
+                sex_series = self.sample_metadata[sex].reindex(self.columns)
+            elif isinstance(sex, (pd.Series, Mapping)):
+                sex_input = sex if isinstance(sex, pd.Series) else pd.Series(sex)
+                missing = pd.Index(self.columns).difference(sex_input.index)
+                if not missing.empty:
+                    raise ValueError(
+                        f"sex is missing for sample(s): {missing.tolist()}."
+                    )
+                sex_series = sex_input.reindex(self.columns)
+            else:
+                raise TypeError(
+                    "sex must be a sample_metadata column name, Series, or mapping."
+                )
+
+            normalized_sex = {}
+            for sample_id, raw_value in sex_series.items():
+                if pd.isna(raw_value):
+                    raise ValueError(
+                        f"sex value for sample {sample_id!r} is missing; expected "
+                        "'male'/'M'/'XY' or 'female'/'F'/'XX'."
+                    )
+                token = str(raw_value).strip().lower()
+                if token in {"m", "male", "xy"}:
+                    normalized_sex[sample_id] = "male"
+                elif token in {"f", "female", "xx"}:
+                    normalized_sex[sample_id] = "female"
+                else:
+                    raise ValueError(
+                        f"Unrecognized sex value {raw_value!r} for sample {sample_id!r}; "
+                        "expected 'male'/'M'/'XY' or 'female'/'F'/'XX'."
+                    )
+
+            chrom_norm = (
+                self.feature_metadata[resolved_chrom_col]
+                .reindex(self.index)
+                .astype(str)
+                .str.strip()
+                .str.lower()
+                .str.removeprefix("chr")
+            )
+            is_x = chrom_norm.eq("x")
+            is_y = chrom_norm.eq("y")
+            male_cols = [s for s, v in normalized_sex.items() if v == "male"]
+            female_cols = [s for s, v in normalized_sex.items() if v == "female"]
+            if male_cols:
+                if is_x.any():
+                    baseline.loc[is_x, male_cols] = haploid_neutral.loc[
+                        male_cols
+                    ].to_numpy(dtype=int)
+                if is_y.any():
+                    baseline.loc[is_y, male_cols] = haploid_neutral.loc[
+                        male_cols
+                    ].to_numpy(dtype=int)
+            if female_cols and is_y.any():
+                baseline.loc[is_y, female_cols] = 0
+        elif resolved_chrom_col is not None:
+            chrom_norm = (
+                self.feature_metadata[resolved_chrom_col]
+                .reindex(self.index)
+                .astype(str)
+                .str.strip()
+                .str.lower()
+                .str.removeprefix("chr")
+            )
+            if chrom_norm.isin({"x", "y"}).any():
+                hint = (
+                    "Pass sex='sex' "
+                    if "sex" in self.sample_metadata.columns
+                    else "Pass sex=... "
+                )
+                warnings.warn(
+                    "to_binary_table() assumes a diploid autosomal baseline (CN=2) "
+                    "for chrX/chrY features, which marks normal male hemizygous "
+                    f"calls (CN=1) as events. {hint}to apply sex-chromosome baselines.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+        return baseline
 
     @classmethod
-    def from_pivot_table(cls, table: PivotTable) -> "CopyNumberVariationTable":
+    def from_pivot_table(
+        cls,
+        table: PivotTable,
+        value_scale: str | None = None,
+    ) -> "CopyNumberVariationTable":
         """
         Create a CopyNumberVariationTable object from a PivotTable object, preserving all metadata.
 
@@ -78,6 +424,10 @@ class CopyNumberVariationTable(PivotTable):
         ----------
         table : PivotTable
             A PivotTable object containing sample_metadata and feature_metadata attributes.
+        value_scale : str, optional
+            Explicit value scale (``'gistic_discrete'``, ``'absolute_cn'``,
+            ``'log2_ratio'``). Defaults to ``table.value_scale`` when ``table``
+            is already a ``CopyNumberVariationTable``, otherwise ``None``.
 
         Returns
         -------
@@ -91,9 +441,29 @@ class CopyNumberVariationTable(PivotTable):
                 "PivotTable must have sample_metadata and feature_metadata attributes."
             )
 
-        cnv_table = cls(table.values, index=table.index, columns=table.columns)
+        resolved_scale = (
+            value_scale
+            if value_scale is not None
+            else (
+                table.value_scale
+                if isinstance(table, CopyNumberVariationTable)
+                else None
+            )
+        )
+        cnv_table = cls(
+            table.values,
+            index=table.index,
+            columns=table.columns,
+            value_scale=resolved_scale,
+        )
         cnv_table.sample_metadata = table.sample_metadata.copy()
         cnv_table.feature_metadata = table.feature_metadata.copy()
+        cnv_table.observation_mask = (
+            None if table.observation_mask is None else table.observation_mask.copy()
+        )
+        cnv_table.sample_manifest = (
+            None if table.sample_manifest is None else table.sample_manifest.copy()
+        )
         cnv_table._validate_metadata()
         return cnv_table
 
@@ -113,13 +483,22 @@ class CopyNumberVariationTable(PivotTable):
         Returns
         -------
         CopyNumberVariationTable
-            A CopyNumberVariationTable object with arm-level copy number data.
+            Arm-level copy number data with one row per arm present in the
+            file (including X/Y), in genomic order 1p..22q, Xp..Yq. Arms the
+            file does not report (e.g. acrocentric p-arms) are not added.
         """
         df = pd.read_csv(file_path, sep="\t", index_col=0)
         df.columns = df.columns.str.replace(".call", "", regex=False)
         df = df.fillna(0)
-        order = [arm for i in range(1, 23) for arm in (f"{i}p", f"{i}q")]
-        table = CopyNumberVariationTable(df).reindex(index=order, fill_value=0)
+        canonical = [
+            arm for c in (*range(1, 23), "X", "Y") for arm in (f"{c}p", f"{c}q")
+        ]
+        order = [arm for arm in canonical if arm in df.index] + [
+            arm for arm in df.index if arm not in canonical
+        ]
+        table = CopyNumberVariationTable(df, value_scale="log2_ratio").reindex(
+            index=order
+        )
         table.feature_metadata["Chromosome"] = table.index.str.replace(
             "p", ""
         ).str.replace("q", "")
@@ -206,9 +585,14 @@ class CopyNumberVariationTable(PivotTable):
         table.feature_metadata = metadata_columns.copy()
 
         # Process sample metadata - extract case_ID and sample_type from column names
-        table.sample_metadata[["case_ID", "sample_type"]] = (
-            table.columns.to_series().str.rsplit("_", n=1).apply(pd.Series)
-        )
+        # "LUAD_001_T" -> ("LUAD_001", "T"). IDs without "_" (e.g. TCGA
+        # barcodes) used to crash here; keep the whole ID as case_ID.
+        parts = [
+            name.rsplit("_", 1) if "_" in name else [name, pd.NA]
+            for name in table.columns.astype(str)
+        ]
+        table.sample_metadata["case_ID"] = [case_id for case_id, _ in parts]
+        table.sample_metadata["sample_type"] = [sample_type for _, sample_type in parts]
 
         # Process chromosome information - parse cytoband into components
         if "Cytoband" in table.feature_metadata.columns:
@@ -226,8 +610,10 @@ class CopyNumberVariationTable(PivotTable):
             if available_samples:
                 table = table.subset(samples=available_samples)
             else:
-                print(
-                    f"Warning: No matching samples found from {len(samples)} specified samples"
+                warnings.warn(
+                    f"No matching samples found from {len(samples)} specified samples",
+                    UserWarning,
+                    stacklevel=2,
                 )
 
         return table.rename_index_and_columns()
@@ -386,6 +772,7 @@ class CopyNumberVariationTable(PivotTable):
         thresholded_cnv = self.apply(
             lambda col: classify_cnv_column(col, cutoffs), axis=0
         )
+        thresholded_cnv.value_scale = "gistic_discrete"
         return thresholded_cnv
 
     @staticmethod
@@ -422,11 +809,13 @@ class CopyNumberVariationTable(PivotTable):
         all_data_by_genes_table = CopyNumberVariationTable.read_gistic_gene_level(
             all_data_by_genes_file
         )
+        all_data_by_genes_table.value_scale = "log2_ratio"
         sample_cutoff_df = read_sample_cutoff_file(sample_cutoffs_file)
         thresholded_cnv_table = CopyNumberVariationTable.read_gistic_gene_level(
             all_thresholded_by_genes_file,
             feature_columns=["Gene Symbol", "Gene ID", "Cytoband", "Locus ID"],
         )
+        thresholded_cnv_table.value_scale = "gistic_discrete"
         broad_values_by_arm_table = CopyNumberVariationTable.read_gistic_arm_level(
             broad_values_by_arm_file
         )
@@ -500,10 +889,9 @@ class CopyNumberVariationTable(PivotTable):
 
     def plot_cnv_band_ratio(self, *args, **kwargs) -> pd.DataFrame:
         """Deprecated alias for ``.plot.band_ratio()``."""
-        warnings.warn(
-            "plot_cnv_band_ratio is deprecated; use .plot.band_ratio() instead.",
-            DeprecationWarning,
-            stacklevel=2,
+        warn_deprecated(
+            "CopyNumberVariationTable.plot_cnv_band_ratio()",
+            "CopyNumberVariationTable.plot.band_ratio()",
         )
         return self._cnv_band_ratio(*args, **kwargs)
 
@@ -533,7 +921,8 @@ class CopyNumberVariationTable(PivotTable):
         sample_type : str
             Sample type to subset (default: "T").
         subtype_order : list of str, optional
-            Order of subtypes to show in columns. If None, uses ["LUAD", "ASC", "LUSC"].
+            Order of subtypes to show in columns. If None, all subtypes present
+            are shown in sorted order.
         ax : matplotlib Axes, optional
             If provided, plot on this Axes object.
         cmap : str, optional
@@ -556,10 +945,6 @@ class CopyNumberVariationTable(PivotTable):
                 f"Required plotting libraries not available: {e}. "
                 "Please install matplotlib and seaborn."
             )
-
-        # Set default values
-        if subtype_order is None:
-            subtype_order = ["LUAD", "ASC", "LUSC"]
 
         # Select default colormap
         if cmap is None:
@@ -690,7 +1075,7 @@ class CopyNumberVariationTable(PivotTable):
         )[["gene_name", "chromosome", "start", "end"]]
 
         # create CopyNumberVariationTable object
-        table = CopyNumberVariationTable(cnv_matrix)
+        table = CopyNumberVariationTable(cnv_matrix, value_scale="absolute_cn")
         table = table.add_feature_metadata(feature_metadata, fill_value=np.nan)
         table._validate_metadata()
 
@@ -757,7 +1142,7 @@ def read_sample_cutoff_file(sample_cutoff_file: str) -> pd.DataFrame:
     return sample_cutoffs_df
 
 
-def TCGA_sample_type(TCGA_barcode: str) -> str:
+def tcga_sample_type(TCGA_barcode: str) -> str:
     """
     Determine the sample type from a TCGA barcode suffix.
 
@@ -797,7 +1182,7 @@ def TCGA_sample_type(TCGA_barcode: str) -> str:
         raise ValueError(f"Sample type code {sample_type} is not recognized.")
 
 
-def get_target_sample_ID(paired_sample_IDs: str, target_sample_type: str) -> str:
+def get_target_sample_id(paired_sample_IDs: str, target_sample_type: str) -> str:
     """
     Extract the sample ID matching a target type from a comma-separated list.
 
@@ -822,13 +1207,13 @@ def get_target_sample_ID(paired_sample_IDs: str, target_sample_type: str) -> str
     paired_sample_IDs_list = paired_sample_IDs.split(",")
     for sample_ID in paired_sample_IDs_list:
         sample_ID = sample_ID.strip()
-        sample_type = TCGA_sample_type(sample_ID)
+        sample_type = tcga_sample_type(sample_ID)
         if sample_type == target_sample_type:
             return sample_ID
     raise ValueError("No matching sample type found.")
 
 
-def read_TCGA_ASCAT3_CNV_file_sheet(
+def read_tcga_ascat3_cnv_file_sheet(
     file_path: str,
     file_suffix: str = "ascat3.gene_level_copy_number.v36.tsv",
 ) -> pd.DataFrame:
@@ -857,10 +1242,10 @@ def read_TCGA_ASCAT3_CNV_file_sheet(
         file_sheet["File Name"].str.contains(file_suffix, regex=True)
     ].copy()
     file_sheet["tumor_sample_ID"] = file_sheet["Sample ID"].apply(
-        lambda x: get_target_sample_ID(x, "T")
+        lambda x: get_target_sample_id(x, "T")
     )
     file_sheet["normal_sample_ID"] = file_sheet["Sample ID"].apply(
-        lambda x: get_target_sample_ID(x, "N")
+        lambda x: get_target_sample_id(x, "N")
     )
     return file_sheet
 
@@ -880,7 +1265,7 @@ def read_cnv_files(base_dir: str, file_sheet: pd.DataFrame) -> pd.DataFrame:
             Directory containing the individual CNV files.
     file_sheet : pd.DataFrame
             DataFrame with at least ``File Name`` and ``tumor_sample_ID``
-            columns (as produced by :func:`read_TCGA_ASCAT3_CNV_file_sheet`).
+            columns (as produced by :func:`read_tcga_ascat3_cnv_file_sheet`).
 
     Returns
     -------
@@ -898,3 +1283,16 @@ def read_cnv_files(base_dir: str, file_sheet: pd.DataFrame) -> pd.DataFrame:
         all_samples.append(cnv_df)
     all_sample_df = pd.concat(all_samples, axis=0)
     return all_sample_df
+
+
+TCGA_sample_type = deprecated_alias(
+    tcga_sample_type, "TCGA_sample_type()", "tcga_sample_type()"
+)
+get_target_sample_ID = deprecated_alias(
+    get_target_sample_id, "get_target_sample_ID()", "get_target_sample_id()"
+)
+read_TCGA_ASCAT3_CNV_file_sheet = deprecated_alias(
+    read_tcga_ascat3_cnv_file_sheet,
+    "read_TCGA_ASCAT3_CNV_file_sheet()",
+    "read_tcga_ascat3_cnv_file_sheet()",
+)

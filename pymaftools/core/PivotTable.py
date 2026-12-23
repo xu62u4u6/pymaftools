@@ -8,12 +8,15 @@ Specifically designed for mutation analysis and genomic data visualization.
 from __future__ import annotations
 
 import warnings
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 # Third-party imports
 import numpy as np
 import pandas as pd
+
+from .._deprecation import deprecated_alias, warn_deprecated
 from sklearn.decomposition import PCA
 from sklearn.metrics import pairwise_distances
 from sklearn.metrics.pairwise import cosine_similarity
@@ -27,7 +30,69 @@ if TYPE_CHECKING:
 
     from ..plot.PivotStatsPlot import PivotStatsPlot
     from .MAF import MAF
+    from .ObservationMask import ObservationMask
     from .PairwiseMatrix import CooccurrenceMatrix, SimilarityMatrix
+    from .SampleManifest import SampleManifest
+
+
+def _coerce_metadata_frame(metadata: Any, arg_name: str) -> pd.DataFrame:
+    """Accept a DataFrame or a *named* Series as metadata; fail loudly otherwise."""
+    if isinstance(metadata, pd.Series):
+        if metadata.name is None:
+            raise ValueError(
+                f"{arg_name} is an unnamed Series; give it a column name, e.g. "
+                "series.rename('subtype'), or pass series.to_frame('subtype')."
+            )
+        return metadata.to_frame()
+    if not isinstance(metadata, pd.DataFrame):
+        raise TypeError(
+            f"{arg_name} must be a pandas DataFrame or named Series, "
+            f"got {type(metadata).__name__}."
+        )
+    return metadata
+
+
+def _metadata_mismatch_message(
+    name: str, metadata_index: pd.Index, axis: pd.Index, axis_name: str, fix: str
+) -> str:
+    """Explain how a metadata index differs from the matrix axis it must mirror."""
+    only_metadata = metadata_index.difference(axis)
+    only_axis = axis.difference(metadata_index)
+    if (
+        only_metadata.empty
+        and only_axis.empty
+        and len(metadata_index) == len(axis)
+        and metadata_index.is_unique
+    ):
+        return (
+            f"{name} has the same IDs as the table's {axis_name} but in a different "
+            f"order (first table IDs: {list(axis[:3])}; first metadata IDs: "
+            f"{list(metadata_index[:3])}). Realign it by ID, e.g. `{fix}`; "
+            "add_sample_metadata()/add_feature_metadata() do this automatically."
+        )
+    parts = [f"{name} index does not match the table's {axis_name}"]
+    if not only_axis.empty:
+        parts.append(
+            f"{len(only_axis)} table ID(s) missing from {name}, e.g. "
+            f"{list(only_axis[:3])}"
+        )
+    if not only_metadata.empty:
+        parts.append(
+            f"{len(only_metadata)} {name} ID(s) not in the table, e.g. "
+            f"{list(only_metadata[:3])}"
+        )
+    if not metadata_index.is_unique:
+        parts.append(f"{name} has duplicate IDs")
+    return "; ".join(parts) + f". Realign it by ID, e.g. `{fix}`."
+
+
+def _carry_inputs_attr(source, target) -> None:
+    """Copy the source-file fingerprint (``attrs["pymaftools_inputs"]``, see
+    :mod:`pymaftools.provenance`) from ``source`` to a derived ``target`` table.
+    Metadata only; values are never touched."""
+    source_attrs = getattr(source, "attrs", None)
+    if source_attrs and "pymaftools_inputs" in source_attrs:
+        target.attrs.setdefault("pymaftools_inputs", source_attrs["pymaftools_inputs"])
 
 
 class PivotTable(pd.DataFrame):
@@ -56,10 +121,15 @@ class PivotTable(pd.DataFrame):
     """
 
     # Store metadata attribute names for pandas inheritance
-    _metadata: List[str] = ["feature_metadata", "sample_metadata"]
+    _metadata: List[str] = [
+        "feature_metadata",
+        "sample_metadata",
+        "observation_mask",
+        "sample_manifest",
+    ]
 
     # Registry of PivotTable subclasses keyed by class name. Populated
-    # automatically via __init_subclass__ so that Cohort.read_hdf5 can
+    # automatically via __init_subclass__ so that Cohort.read_h5 can
     # restore the correct concrete type from a serialized table.
     _subclass_registry: dict[str, type] = {}
 
@@ -82,6 +152,7 @@ class PivotTable(pd.DataFrame):
             Additional arguments passed to pandas DataFrame constructor.
         """
         super().__init__(data, *args, **kwargs)
+        _carry_inputs_attr(data, self)
 
         # Check if data is a PivotTable with existing metadata
         if hasattr(data, "feature_metadata") and hasattr(data, "sample_metadata"):
@@ -96,6 +167,16 @@ class PivotTable(pd.DataFrame):
             # Initialize empty metadata DataFrames with matching indices
             self.feature_metadata: pd.DataFrame = pd.DataFrame(index=self.index)
             self.sample_metadata: pd.DataFrame = pd.DataFrame(index=self.columns)
+
+        self.observation_mask: ObservationMask | None = None
+        self.sample_manifest: SampleManifest | None = None
+        if getattr(data, "observation_mask", None) is not None:
+            self.observation_mask = data.observation_mask.reindex(
+                features=self.index,
+                samples=self.columns,
+            )
+        if getattr(data, "sample_manifest", None) is not None:
+            self.sample_manifest = data.sample_manifest.copy()
 
     def info(self) -> str:
         """Return a summary string of the PivotTable structure."""
@@ -152,6 +233,7 @@ class PivotTable(pd.DataFrame):
 
     def _copy_metadata(self, source):
         """Safely copy metadata attributes from another object."""
+        _carry_inputs_attr(source, self)
         for attr in self._metadata:
             if hasattr(source, attr):
                 source_val = getattr(source, attr)
@@ -169,9 +251,54 @@ class PivotTable(pd.DataFrame):
                             attr,
                             source_val.reindex(self.columns, fill_value=pd.NA),
                         )
+                    elif attr == "observation_mask":
+                        source_frame = source_val.to_frame()
+                        if (
+                            self.index.isin(source_frame.index).all()
+                            and self.columns.isin(source_frame.columns).all()
+                        ):
+                            setattr(
+                                self,
+                                attr,
+                                source_val.reindex(
+                                    features=self.index,
+                                    samples=self.columns,
+                                ),
+                            )
+                        else:
+                            setattr(self, attr, None)
+                    elif attr == "sample_manifest":
+                        if self.columns.isin(source_val.eligible_samples).all():
+                            setattr(self, attr, source_val.copy())
+                        else:
+                            setattr(self, attr, None)
                     else:
-                        # For any other metadata attributes, just copy
-                        setattr(self, attr, source_val.copy())
+                        setattr(
+                            self,
+                            attr,
+                            source_val.copy()
+                            if hasattr(source_val, "copy")
+                            else source_val,
+                        )
+                elif attr in {"observation_mask", "sample_manifest"}:
+                    setattr(self, attr, None)
+                elif attr not in {"feature_metadata", "sample_metadata"}:
+                    setattr(self, attr, source_val)
+
+    def _carry_subclass_metadata(self, target: "PivotTable") -> None:
+        """Propagate subclass-specific scalar ``_metadata`` fields (e.g. ``_value_scale``)."""
+        if type(target) is not type(self):
+            return
+        base_attrs = {
+            "feature_metadata",
+            "sample_metadata",
+            "observation_mask",
+            "sample_manifest",
+        }
+        for attr in self._metadata:
+            if attr not in base_attrs and hasattr(self, attr):
+                val = getattr(self, attr)
+                setattr(target, attr, val.copy() if hasattr(val, "copy") else val)
 
     @property
     def plot(self) -> "PivotStatsPlot":
@@ -187,10 +314,10 @@ class PivotTable(pd.DataFrame):
         Examples
         --------
         >>> # PCA plot colored by subtype
-        >>> pivot_table.plot.plot_pca_samples(group_col="subtype")
+        >>> pivot_table.plot.pca(color_col="subtype")
 
         >>> # Boxplot with statistical annotations
-        >>> pivot_table.plot.plot_boxplot_with_annot(
+        >>> pivot_table.plot.boxplot(
         ...     test_col="TMB",
         ...     group_col="subtype"
         ... )
@@ -206,10 +333,68 @@ class PivotTable(pd.DataFrame):
     def _validate_metadata(self) -> None:
         """Validate that metadata indices match DataFrame structure."""
         if not self.feature_metadata.index.equals(self.index):
-            raise ValueError("feature_metadata index does not match PivotTable index.")
+            raise ValueError(
+                _metadata_mismatch_message(
+                    "feature_metadata",
+                    self.feature_metadata.index,
+                    self.index,
+                    "index (features)",
+                    "table.feature_metadata = "
+                    "table.feature_metadata.reindex(table.index)",
+                )
+            )
 
         if not self.sample_metadata.index.equals(self.columns):
-            raise ValueError("sample_metadata index does not match PivotTable columns.")
+            raise ValueError(
+                _metadata_mismatch_message(
+                    "sample_metadata",
+                    self.sample_metadata.index,
+                    self.columns,
+                    "columns (samples)",
+                    "table.sample_metadata = "
+                    "table.sample_metadata.reindex(table.columns)",
+                )
+            )
+
+        if self.observation_mask is not None:
+            self.observation_mask.validate_for(self)
+
+        if self.sample_manifest is not None:
+            unknown = self.columns.difference(self.sample_manifest.eligible_samples)
+            if not unknown.empty:
+                raise ValueError(
+                    "PivotTable contains sample(s) outside the eligible "
+                    f"SampleManifest universe: {unknown.tolist()}."
+                )
+
+    def with_scientific_context(
+        self,
+        *,
+        sample_manifest: "SampleManifest | None" = None,
+        observation_mask: "ObservationMask | None" = None,
+    ) -> Self:
+        """Attach validated sample-universe and observation-state contracts."""
+        from .ObservationMask import ObservationMask
+        from .SampleManifest import SampleManifest
+
+        if sample_manifest is not None and not isinstance(
+            sample_manifest, SampleManifest
+        ):
+            raise TypeError("sample_manifest must be a SampleManifest.")
+        if observation_mask is not None and not isinstance(
+            observation_mask, ObservationMask
+        ):
+            raise TypeError("observation_mask must be an ObservationMask.")
+
+        table = self.copy()
+        table.sample_manifest = (
+            None if sample_manifest is None else sample_manifest.copy()
+        )
+        table.observation_mask = (
+            None if observation_mask is None else observation_mask.copy()
+        )
+        table._validate_metadata()
+        return table
 
     def rename_index_and_columns(
         self, index_name: str = "feature", columns_name: str = "sample"
@@ -251,11 +436,10 @@ class PivotTable(pd.DataFrame):
         """
         from . import pivot_io
 
-        warnings.warn(
-            "PivotTable.to_sqlite() is deprecated; use to_h5() instead. "
+        warn_deprecated(
+            "PivotTable.to_sqlite()",
+            "PivotTable.to_h5()",
             "SQLite cannot reliably store high-dimensional omics matrices.",
-            DeprecationWarning,
-            stacklevel=2,
         )
         pivot_io.to_sqlite(self, db_path)
 
@@ -302,11 +486,7 @@ class PivotTable(pd.DataFrame):
         """
         from . import pivot_io
 
-        warnings.warn(
-            "PivotTable.read_sqlite() is deprecated; use read_h5() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        warn_deprecated("PivotTable.read_sqlite()", "PivotTable.read_h5()")
         return pivot_io.read_sqlite(cls, db_path)
 
     @classmethod
@@ -505,6 +685,13 @@ class PivotTable(pd.DataFrame):
         pivot_table = super().copy(deep=deep)
         pivot_table.feature_metadata = self.feature_metadata.copy(deep=deep)
         pivot_table.sample_metadata = self.sample_metadata.copy(deep=deep)
+        pivot_table.observation_mask = (
+            None if self.observation_mask is None else self.observation_mask.copy()
+        )
+        pivot_table.sample_manifest = (
+            None if self.sample_manifest is None else self.sample_manifest.copy()
+        )
+        self._carry_subclass_metadata(pivot_table)
         return pivot_table
 
     @classmethod
@@ -516,6 +703,8 @@ class PivotTable(pd.DataFrame):
         *,
         feature_fill: Any = np.nan,
         sample_fill: Any = np.nan,
+        observation_mask: "ObservationMask | None" = None,
+        sample_manifest: "SampleManifest | None" = None,
     ) -> "PivotTable":
         """
         Create a PivotTable from a DataFrame with synchronized metadata.
@@ -553,6 +742,15 @@ class PivotTable(pd.DataFrame):
         new.sample_metadata = sample_meta_src.reindex(
             df.columns, fill_value=sample_fill
         )
+        new.observation_mask = (
+            None
+            if observation_mask is None
+            else observation_mask.reindex(features=df.index, samples=df.columns)
+        )
+        new.sample_manifest = (
+            None if sample_manifest is None else sample_manifest.copy()
+        )
+        new._validate_metadata()
         return new
 
     def __getitem__(
@@ -639,11 +837,16 @@ class PivotTable(pd.DataFrame):
                 result = result.to_frame().T
 
         # Always wrap as PivotTable with metadata
-        return self._from_dataframe(
+        new = self._from_dataframe(
             result,
             self.feature_metadata,
             self.sample_metadata,
+            observation_mask=self.observation_mask,
+            sample_manifest=self.sample_manifest,
         )
+        _carry_inputs_attr(self, new)
+        self._carry_subclass_metadata(new)
+        return new
 
     def subset(
         self,
@@ -746,7 +949,19 @@ class PivotTable(pd.DataFrame):
                 missing_str = ", ".join(map(str, missing[:10]))
                 if len(missing) > 10:
                     missing_str += ", ..."
-                raise KeyError(f"Unknown {axis_name} labels: {missing_str}")
+                candidates = [str(label) for label in available]
+                close = [
+                    match
+                    for label in missing[:3]
+                    for match in get_close_matches(str(label), candidates)
+                ]
+                hint = f" Did you mean: {', '.join(close)}?" if close else ""
+                axis_attribute = "index" if axis_name == "feature" else "columns"
+                raise KeyError(
+                    f"Unknown {axis_name} labels: {missing_str}.{hint} See "
+                    f"table.{axis_attribute} for valid labels, or pass "
+                    "errors='ignore' to skip unknown ones."
+                )
             return labels
 
         if features is None:
@@ -766,8 +981,13 @@ class PivotTable(pd.DataFrame):
         result = self[features, samples]
         if type(result) is not type(self):
             result = type(self)._from_dataframe(
-                result, result.feature_metadata, result.sample_metadata
+                result,
+                result.feature_metadata,
+                result.sample_metadata,
+                observation_mask=result.observation_mask,
+                sample_manifest=result.sample_manifest,
             )
+            self._carry_subclass_metadata(result)
         return result
 
     def reindex(
@@ -855,13 +1075,18 @@ class PivotTable(pd.DataFrame):
             **kwargs,
         )
 
-        return self._from_dataframe(
+        new = self._from_dataframe(
             reindexed_df,
             self.feature_metadata,
             self.sample_metadata,
             feature_fill=feature_fill_value,
             sample_fill=sample_fill_value,
+            observation_mask=self.observation_mask,
+            sample_manifest=self.sample_manifest,
         )
+        _carry_inputs_attr(self, new)
+        self._carry_subclass_metadata(new)
+        return new
 
     @staticmethod
     def merge(
@@ -922,11 +1147,63 @@ class PivotTable(pd.DataFrame):
         >>> # Fill missing values with 0
         >>> merged = PivotTable.merge([table_A, table_B], fill_value=0)
         """
+        from .VariantClassCountTable import VariantClassCountTable
+
+        if any(isinstance(table, VariantClassCountTable) for table in tables):
+            raise TypeError(
+                "PivotTable.merge() would turn VariantClassCountTable codes "
+                "into floats. Use VariantClassCountTable.merge(tables), which "
+                "keeps uint64 codes and requires every input to be a "
+                "VariantClassCountTable."
+            )
+        return PivotTable._merge(
+            tables,
+            fill_value=fill_value,
+            feature_fill_value=feature_fill_value,
+            sample_fill_value=sample_fill_value,
+            join=join,
+        )
+
+    def _merge_frame(self, features: pd.Index) -> pd.DataFrame:
+        """Data block for :meth:`merge`, aligned to ``features`` (gaps are NaN)."""
+        frame = pd.DataFrame(self)
+        if frame.index.equals(features):
+            return frame
+        return frame.reindex(index=features)
+
+    @staticmethod
+    def _merge(
+        tables: List["PivotTable"],
+        fill_value: Any,
+        feature_fill_value: Any,
+        sample_fill_value: Any,
+        join: Literal["inner", "outer"],
+    ) -> "PivotTable":
+        """Body of :meth:`merge`, shared with ``VariantClassCountTable.merge``."""
         if join not in {"inner", "outer"}:
             raise ValueError("join must be either 'inner' or 'outer'.")
+        if not tables:
+            raise ValueError("tables must contain at least one PivotTable.")
 
-        # Step 1: merge main data (along sample axis)
-        merged_data = pd.concat(tables, axis=1)
+        masks = [table.observation_mask for table in tables]
+        manifests = [table.sample_manifest for table in tables]
+        if any(mask is not None for mask in masks) and not all(
+            mask is not None for mask in masks
+        ):
+            raise ValueError("Cannot merge tables with mixed ObservationMask coverage.")
+        if any(manifest is not None for manifest in manifests) and not all(
+            manifest is not None for manifest in manifests
+        ):
+            raise ValueError("Cannot merge tables with mixed SampleManifest coverage.")
+
+        # Step 1: merge main data (along sample axis). Each table aligns its own
+        # rows to the union first, so a subclass can fill gaps without NaN.
+        feature_union = pd.concat(
+            [pd.DataFrame(index=table.index) for table in tables], axis=1
+        ).index
+        merged_data = pd.concat(
+            [table._merge_frame(feature_union) for table in tables], axis=1
+        )
 
         if not merged_data.columns.is_unique:
             duplicated = merged_data.columns[merged_data.columns.duplicated()].tolist()
@@ -965,15 +1242,53 @@ class PivotTable(pd.DataFrame):
             sample_fill_value=sample_fill_value,
         )
 
+        merged_mask = None
+        if all(mask is not None for mask in masks):
+            from .ObservationMask import ObservationMask
+
+            mask_frame = pd.concat(
+                [
+                    mask.to_frame().reindex(index=features, fill_value=False)
+                    for mask in masks
+                ],
+                axis=1,
+            ).reindex(index=features, columns=samples, fill_value=False)
+            merged_mask = ObservationMask(mask_frame)
+
+        merged_manifest = None
+        if all(manifest is not None for manifest in manifests):
+            from .SampleManifest import SampleManifest
+
+            manifest_frame = pd.concat(
+                [manifest.to_frame() for manifest in manifests], axis=0
+            )
+            duplicate_ids = manifest_frame.index[
+                manifest_frame.index.duplicated(keep=False)
+            ].unique()
+            for sample_id in duplicate_ids:
+                rows = manifest_frame.loc[[sample_id]]
+                first = rows.iloc[0]
+                equal = rows.eq(first) | (rows.isna() & first.isna())
+                if not equal.all(axis=None):
+                    raise ValueError(
+                        f"Conflicting SampleManifest rows for sample '{sample_id}'."
+                    )
+            manifest_frame = manifest_frame.loc[
+                ~manifest_frame.index.duplicated(keep="first")
+            ]
+            merged_manifest = SampleManifest(manifest_frame)
+
+        if merged_mask is not None or merged_manifest is not None:
+            merged = merged.with_scientific_context(
+                sample_manifest=merged_manifest,
+                observation_mask=merged_mask,
+            )
+
         return merged
 
     def calculate_TMB(self, *args: Any, **kwargs: Any) -> "PivotTable":
         """Deprecated alias for :meth:`calculate_tmb`."""
-        warnings.warn(
-            "calculate_TMB is deprecated; use calculate_tmb() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        warn_deprecated("PivotTable.calculate_TMB()", "PivotTable.calculate_tmb()")
         return self.calculate_tmb(*args, **kwargs)
 
     def calculate_tmb(
@@ -983,7 +1298,12 @@ class PivotTable(pd.DataFrame):
         capture_size_dict: Optional[Dict[str, float]] = None,
     ) -> "PivotTable":
         """
-        Compute Tumor Mutation Burden (TMB) per sample.
+        Compute a legacy normalized mutation count per sample.
+
+        .. deprecated:: 0.6.0
+            This convenience method cannot audit event filters or callable
+            territory and must not be used for comparable scientific TMB.
+            Use :meth:`MAF.calculate_tmb_audit` with a ``SampleManifest``.
 
         TMB is ``mutations_count / capture_size`` (mutations per Mb) and is
         stored as a new ``sample_metadata["TMB"]`` column on the returned copy.
@@ -1014,6 +1334,13 @@ class PivotTable(pd.DataFrame):
             populated by :meth:`MAF.to_mutation_table`; for tables built another
             way, set it manually before calling.
         """
+        warnings.warn(
+            "PivotTable.calculate_tmb() is a legacy normalized count and cannot "
+            "audit event filters or callable territory. Use "
+            "MAF.calculate_tmb_audit() for scientific TMB.",
+            FutureWarning,
+            stacklevel=2,
+        )
         if "mutations_count" not in self.sample_metadata.columns:
             raise KeyError(
                 "calculate_tmb requires sample_metadata['mutations_count'], which "
@@ -1034,7 +1361,10 @@ class PivotTable(pd.DataFrame):
         )
         return table
 
-    def calculate_feature_frequency(self) -> pd.Series[float]:
+    def calculate_feature_frequency(
+        self,
+        observation_mask: "ObservationMask | None" = None,
+    ) -> pd.Series[float]:
         """
         Calculate mutation frequency for each feature.
 
@@ -1092,12 +1422,15 @@ class PivotTable(pd.DataFrame):
         """
         from . import pivot_frequency
 
-        return pivot_frequency.calculate_feature_frequency(self)
+        return pivot_frequency.calculate_feature_frequency(
+            self, observation_mask=observation_mask
+        )
 
     def add_freq(
         self,
         groups: Optional[Dict[str, "PivotTable"]] = None,
         group_col: Optional[str] = None,
+        observation_mask: "ObservationMask | None" = None,
     ) -> "PivotTable":
         """
         Add mutation frequency columns to feature_metadata.
@@ -1179,7 +1512,11 @@ class PivotTable(pd.DataFrame):
         from . import pivot_frequency
 
         return pivot_frequency.add_freq(
-            self, PivotTable, groups=groups, group_col=group_col
+            self,
+            PivotTable,
+            groups=groups,
+            group_col=group_col,
+            observation_mask=observation_mask,
         )
 
     def add_exon_size(
@@ -1224,6 +1561,88 @@ class PivotTable(pd.DataFrame):
         sizes = get_exon_size(table.index, metric=metric, force_download=force_download)
         table.feature_metadata[col] = sizes.reindex(table.index).values
         return table
+
+    def add_mutation_density(
+        self,
+        col: str = "mutation_density_per_kb",
+        size_col: str | None = None,
+        metric: str = "cds_length",
+        observation_mask=None,
+        force_download: bool = False,
+    ) -> "PivotTable":
+        """Add length-normalized mutation density (mutated-sample frequency per kb).
+
+        Normalizes each feature's mutated-sample frequency by its coding or
+        exon length in kilobases (``freq / (size_bp / 1000)``), helping
+        separate compact drivers (e.g. ``TP53``, ``KRAS``) from long
+        passenger genes (e.g. ``TTN``, ``MUC16``).
+
+        Parameters
+        ----------
+        col : str, default "mutation_density_per_kb"
+            ``feature_metadata`` column to write the density values into.
+        size_col : str or None, default None
+            ``feature_metadata`` column holding gene length in bp. Defaults to
+            ``metric`` (e.g. ``"cds_length"`` or ``"transcript_length"``) so
+            calling :meth:`add_exon_size` with ``"transcript_length"`` never
+            silently overrides a ``metric="cds_length"`` density calculation.
+            Populated via :meth:`add_exon_size` if not already present.
+        metric : str, default "cds_length"
+            Size metric passed to :meth:`add_exon_size` when ``size_col`` is
+            not already present (``"cds_length"`` or ``"transcript_length"``).
+        observation_mask : ObservationMask or None, default None
+            Optional observation mask overriding the table's attached mask.
+        force_download : bool, default False
+            Passed to :meth:`add_exon_size` when fetching gene sizes.
+
+        Returns
+        -------
+        PivotTable
+            A copy with ``feature_metadata[col]`` populated (``NaN`` for genes
+            with missing or non-positive size) and provenance recorded in
+            ``table.attrs["mutation_density"]``.
+        """
+        from . import pivot_frequency
+
+        return pivot_frequency.add_mutation_density(
+            self,
+            col=col,
+            size_col=size_col,
+            metric=metric,
+            observation_mask=observation_mask,
+            force_download=force_download,
+        )
+
+    def add_flags_annotation(
+        self,
+        col: str = "is_flag_gene",
+        flags_genes: Optional[List[str]] = None,
+    ) -> "PivotTable":
+        """Annotate whether each feature is in the FLAGS gene list.
+
+        Uses the bundled Shyr et al. (2014) FLAGS (frequently mutated genes in
+        public exomes) list by default, or a custom ``flags_genes`` iterable.
+
+        Parameters
+        ----------
+        col : str, default "is_flag_gene"
+            Boolean ``feature_metadata`` column to write.
+        flags_genes : list of str or None, default None
+            Optional custom list of gene symbols. Defaults to the bundled
+            Shyr et al. (2014) FLAGS list.
+
+        Returns
+        -------
+        PivotTable
+            A copy with boolean ``feature_metadata[col]`` populated.
+        """
+        from . import pivot_frequency
+
+        return pivot_frequency.add_flags_annotation(
+            self,
+            col=col,
+            flags_genes=flags_genes,
+        )
 
     def sort_features(
         self,
@@ -1351,13 +1770,13 @@ class PivotTable(pd.DataFrame):
             self, group_col=group_col, group_order=group_order, top=top
         )
 
-    def PCA(self, to_binary: bool) -> Tuple[pd.DataFrame, np.ndarray, PCA]:
+    def pca(self, to_binary: bool = False) -> Tuple[pd.DataFrame, np.ndarray, PCA]:
         """
         Perform Principal Component Analysis on the PivotTable.
 
         Parameters
         ----------
-        to_binary : bool
+        to_binary : bool, default False
             Whether to convert the data to binary format before PCA.
 
         Returns
@@ -1369,14 +1788,31 @@ class PivotTable(pd.DataFrame):
         """
         pivot_table = self.to_binary_table() if to_binary else self
         pca = PCA(n_components=2)
-        pca_result = pca.fit_transform(
-            pivot_table.T
-        )  # Transpose since samples should be rows
+        try:
+            pca_result = pca.fit_transform(
+                pivot_table.T
+            )  # Transpose since samples should be rows
+        except (TypeError, ValueError) as exc:
+            if not to_binary and any(
+                pd.api.types.is_object_dtype(dtype)
+                or pd.api.types.is_string_dtype(dtype)
+                or isinstance(dtype, pd.CategoricalDtype)
+                for dtype in pivot_table.dtypes
+            ):
+                raise ValueError(
+                    f"{type(self).__name__} contains non-numeric (e.g. mutation "
+                    "classification string) values and cannot run PCA directly. "
+                    "Pass `to_binary=True` (e.g. `table.pca(to_binary=True)` or "
+                    "`table.plot.pca(to_binary=True)`)."
+                ) from exc
+            raise
         explained_variance = pca.explained_variance_ratio_
         pca_result_df = pd.DataFrame(
             pca_result, index=pivot_table.columns, columns=["PC1", "PC2"]
         )
         return pca_result_df, explained_variance, pca
+
+    PCA = deprecated_alias(pca, "PivotTable.PCA()", "PivotTable.pca()")
 
     def head(self, n: int = 50) -> "PivotTable":
         """
@@ -1523,23 +1959,44 @@ class PivotTable(pd.DataFrame):
         Parameters
         ----------
         freq : bool, default True
-            If True, normalize by sample count to get frequencies.
+            If True, divide each count by the number of samples that could
+            show the co-occurrence. Without an
+            :class:`~pymaftools.core.ObservationMask` that is every sample.
+            With one, it is the number of samples observed for *both* features;
+            a pair with no jointly observed sample is NaN.
             If False, return raw co-occurrence counts.
 
         Returns
         -------
         CooccurrenceMatrix
-            Matrix showing feature co-occurrence patterns.
+            Matrix showing feature co-occurrence patterns. For frequencies of a
+            masked table, ``jointly_observed`` holds the per-pair denominators.
+
+        Raises
+        ------
+        ValueError
+            If ``freq=True`` and the attached mask is misaligned with the table
+            or marks a present event as unobserved.
         """
         from .PairwiseMatrix import CooccurrenceMatrix
 
         table = self.to_binary_table()
         matrix = table.astype(int)
         cooccur_matrix = matrix.dot(matrix.T)
-        if freq:
-            cooccur_matrix = cooccur_matrix / matrix.shape[1]
+        if not freq:
+            return CooccurrenceMatrix(cooccur_matrix)
+        if self.observation_mask is None:
+            return CooccurrenceMatrix(cooccur_matrix / matrix.shape[1])
 
-        return CooccurrenceMatrix(cooccur_matrix)
+        # Validates alignment and rejects present events marked unobserved.
+        self.observation_mask.calculate_feature_frequency(table)
+        observed = self.observation_mask.to_frame().astype(int)
+        jointly_observed = observed.dot(observed.T)
+        frequency = CooccurrenceMatrix(
+            cooccur_matrix / jointly_observed.where(jointly_observed > 0)
+        )
+        frequency.jointly_observed = jointly_observed
+        return frequency
 
     def to_binary_table(
         self,
@@ -1617,6 +2074,8 @@ class PivotTable(pd.DataFrame):
             binary_data.astype(bool),
             self.feature_metadata,
             self.sample_metadata,
+            observation_mask=self.observation_mask,
+            sample_manifest=self.sample_manifest,
         )
 
     def mutation_enrichment_test(
@@ -1626,7 +2085,9 @@ class PivotTable(pd.DataFrame):
         group2: str,
         alpha: float = 0.05,
         minimum_mutations: int = 2,
-        method: Literal["chi2", "fisher"] = "chi2",
+        method: Literal["chi2", "fisher"] = "fisher",
+        analysis_unit: Literal["sample", "patient"] = "sample",
+        confidence_level: float = 0.95,
     ) -> pd.DataFrame:
         """
         Perform statistical enrichment test for mutations between two groups.
@@ -1646,12 +2107,17 @@ class PivotTable(pd.DataFrame):
         alpha : float, default 0.05
             Significance level for multiple testing correction.
         minimum_mutations : int, default 2
-            Minimum number of mutations required in either group to include
-            a feature in the analysis.
-        method : {"chi2", "fisher"}, default "chi2"
+            Minimum total number of mutated observations across both groups
+            required to include a feature in the tested family.
+        method : {"chi2", "fisher"}, default "fisher"
             Statistical test method to use:
             - "chi2": Chi-squared test of independence
             - "fisher": Fisher's exact test
+        analysis_unit : {"sample", "patient"}, default "sample"
+            Unit assumed independent. Patient-level analysis requires an
+            attached ``SampleManifest`` and rejects repeated eligible patients.
+        confidence_level : float, default 0.95
+            Confidence level for the continuity-corrected odds-ratio interval.
 
         Returns
         -------
@@ -1661,6 +2127,9 @@ class PivotTable(pd.DataFrame):
             - "{group1}_False": Count of non-mutated samples in group1
             - "{group2}_True": Count of mutated samples in group2
             - "{group2}_False": Count of non-mutated samples in group2
+            - group-specific observed denominators
+            - continuity-corrected odds ratio and confidence interval
+            - "tested": whether the feature entered the declared test family
             - "p_value": Raw p-values from statistical test
             - "adjusted_p_value": FDR-corrected p-values
             - "is_significant": Boolean indicating significance after correction
@@ -1679,8 +2148,8 @@ class PivotTable(pd.DataFrame):
             Mutated         a        b
             Not mutated     c        d
 
-        Features with fewer than `minimum_mutations` in both groups are excluded
-        to avoid testing rare mutations that may not be statistically meaningful.
+        Features with fewer than `minimum_mutations` mutated observations in
+        total across both groups are excluded from the tested family.
 
         Examples
         --------
@@ -1711,6 +2180,63 @@ class PivotTable(pd.DataFrame):
             alpha=alpha,
             minimum_mutations=minimum_mutations,
             method=method,
+            analysis_unit=analysis_unit,
+            confidence_level=confidence_level,
+        )
+
+    def somatic_interactions(
+        self,
+        top: int = 25,
+        alpha: float = 0.05,
+        *,
+        burden_strata: Optional[int] = None,
+        strata_col: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Pairwise Fisher tests for gene co-occurrence and mutual exclusivity.
+
+        Tests every unique unordered pair among the ``top`` most frequently
+        mutated features and applies Benjamini-Hochberg FDR across testable
+        pairs. When an :class:`~pymaftools.core.ObservationMask` is attached,
+        each pair uses only jointly observed samples.
+
+        Parameters
+        ----------
+        top : int, default 25
+            Number of most frequently mutated features to include.
+        alpha : float, default 0.05
+            BH-FDR significance threshold for ``is_significant``.
+        burden_strata : int or None, default None
+            Stratify by this many quantile bins of per-sample mutation burden
+            (mutated features per sample across the whole table) and use a
+            Mantel-Haenszel test instead of Fisher's exact test. Removes
+            co-occurrence driven only by hypermutated samples. Samples with
+            equal burden share a bin; if ties leave fewer bins than requested, a
+            warning is issued and the provenance records both numbers.
+        strata_col : str or None, default None
+            ``sample_metadata`` column (e.g. subtype) to stratify by, alone or
+            combined with ``burden_strata``.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per unordered feature pair with ``gene1``, ``gene2``,
+            ``odds_ratio``, ``p_value``, 2x2 counts, ``adjusted_p_value``,
+            ``interaction``, ``is_significant``, ``test_method`` and
+            ``n_strata``.
+
+        Examples
+        --------
+        >>> stats = table.somatic_interactions(top=20, burden_strata=4)  # doctest: +SKIP
+        """
+        from ..plot.wes import somatic_interactions
+
+        return somatic_interactions(
+            self,
+            top=top,
+            alpha=alpha,
+            burden_strata=burden_strata,
+            strata_col=strata_col,
+            _warning_stacklevel=3,
         )
 
     def compute_similarity(
@@ -1833,12 +2359,16 @@ class PivotTable(pd.DataFrame):
 
     def add_sample_metadata(
         self,
-        sample_metadata: pd.DataFrame,
+        sample_metadata: pd.DataFrame | pd.Series,
         fill_value: Optional[Union[str, float]] = None,
         force: bool = False,
     ) -> "PivotTable":
         """
-        Safely add sample metadata to the PivotTable.
+        Return a new table with sample metadata added (not in place).
+
+        Assign the result: ``table = table.add_sample_metadata(clinical)``.
+        Rows are matched by sample ID, so the table may be sorted or subset
+        before or after this call.
 
         This method ensures that:
         1. Only samples existing in the PivotTable are added
@@ -1847,10 +2377,12 @@ class PivotTable(pd.DataFrame):
 
         Parameters
         ----------
-        sample_metadata : pd.DataFrame
-            New metadata to add, indexed by sample names.
+        sample_metadata : pd.DataFrame or pd.Series
+            New metadata to add, indexed by sample names (the table's
+            ``columns``). A named ``Series`` is treated as one column.
         fill_value : Optional[Union[str, float]], default None
-            Value to use for missing data.
+            Value used for samples absent from ``sample_metadata``. ``None``
+            leaves them as missing (NaN).
         force : bool, default False
             If True, allow overwriting existing columns.
 
@@ -1874,16 +2406,13 @@ class PivotTable(pd.DataFrame):
         >>> table_with_meta = table.add_sample_metadata(new_meta)
         """
         pivot_table = self.copy()
+        sample_metadata = _coerce_metadata_frame(sample_metadata, "sample_metadata")
 
-        # Check for samples not in the PivotTable
-        missing_samples = set(sample_metadata.index) - set(self.columns)
-        if missing_samples:
-            print(
-                f"Warning: {len(missing_samples)} samples not found in PivotTable and will be ignored:"
-            )
-            print(
-                f"  {list(missing_samples)[:5]}{'...' if len(missing_samples) > 5 else ''}"
-            )
+        # ID mismatches between a MAF and clinical tables are usually a
+        # barcode-level mismatch (aliquot vs sample vs patient); make them loud.
+        _check_sample_id_overlap(self.columns, sample_metadata.index)
+        missing_samples = sample_metadata.index.difference(self.columns)
+        if not missing_samples.empty:
             sample_metadata = sample_metadata.loc[
                 sample_metadata.index.isin(self.columns)
             ]
@@ -1912,21 +2441,29 @@ class PivotTable(pd.DataFrame):
                 [col for col in sample_metadata.columns if col not in existing_cols]
             ]
 
-        # Combine metadata
+        # Combine metadata. ``combine_first`` returns the *sorted* union of
+        # both indexes, so realign to the table's sample order (values are
+        # matched by sample ID; only the row order is restored).
         pivot_table.sample_metadata = pivot_table.sample_metadata.combine_first(
             sample_metadata
-        ).fillna(fill_value)
+        ).reindex(pivot_table.columns)
+        if fill_value is not None:
+            pivot_table.sample_metadata = pivot_table.sample_metadata.fillna(fill_value)
 
+        pivot_table._validate_metadata()
         return pivot_table
 
     def add_feature_metadata(
         self,
-        feature_metadata: pd.DataFrame,
+        feature_metadata: pd.DataFrame | pd.Series,
         fill_value: Optional[Union[str, float]] = None,
         force: bool = False,
     ) -> "PivotTable":
         """
-        Safely add feature metadata to the PivotTable.
+        Return a new table with feature metadata added (not in place).
+
+        Assign the result: ``table = table.add_feature_metadata(annotation)``.
+        Rows are matched by feature ID, whatever the table's row order.
 
         This method ensures that:
         1. Only features existing in the PivotTable are added
@@ -1935,10 +2472,12 @@ class PivotTable(pd.DataFrame):
 
         Parameters
         ----------
-        feature_metadata : pd.DataFrame
-            New metadata to add, indexed by feature names.
+        feature_metadata : pd.DataFrame or pd.Series
+            New metadata to add, indexed by feature names (the table's
+            ``index``). A named ``Series`` is treated as one column.
         fill_value : Optional[Union[str, float]], default None
-            Value to use for missing data.
+            Value used for features absent from ``feature_metadata``. ``None``
+            leaves them as missing (NaN).
         force : bool, default False
             If True, allow overwriting existing columns.
 
@@ -1962,15 +2501,27 @@ class PivotTable(pd.DataFrame):
         >>> table_with_anno = table.add_feature_metadata(gene_anno)
         """
         pivot_table = self.copy()
+        feature_metadata = _coerce_metadata_frame(feature_metadata, "feature_metadata")
 
         # Check for features not in the PivotTable
         missing_features = set(feature_metadata.index) - set(self.index)
-        if missing_features:
-            print(
-                f"Warning: {len(missing_features)} features not found in PivotTable and will be ignored:"
+        if len(missing_features) == len(feature_metadata.index) and len(
+            missing_features
+        ):
+            raise ValueError(
+                f"None of the {len(feature_metadata.index)} feature_metadata index "
+                f"values match this table's features (index). "
+                f"Metadata index examples: {list(feature_metadata.index[:3])}; "
+                f"table features examples: {list(self.index[:3])}. "
+                "Re-index the metadata by the table's feature IDs first."
             )
-            print(
-                f"  {list(missing_features)[:5]}{'...' if len(missing_features) > 5 else ''}"
+        if missing_features:
+            warnings.warn(
+                f"{len(missing_features)} features in feature_metadata are not in the "
+                f"table and will be ignored: {sorted(map(str, missing_features))[:5]}"
+                f"{'...' if len(missing_features) > 5 else ''}",
+                UserWarning,
+                stacklevel=2,
             )
             feature_metadata = feature_metadata.loc[
                 feature_metadata.index.isin(self.index)
@@ -2000,11 +2551,17 @@ class PivotTable(pd.DataFrame):
                 [col for col in feature_metadata.columns if col not in existing_cols]
             ]
 
-        # Combine metadata
+        # Combine metadata; ``combine_first`` sorts the index, so restore the
+        # table's feature order (values stay matched by feature ID).
         pivot_table.feature_metadata = pivot_table.feature_metadata.combine_first(
             feature_metadata
-        ).fillna(fill_value)
+        ).reindex(pivot_table.index)
+        if fill_value is not None:
+            pivot_table.feature_metadata = pivot_table.feature_metadata.fillna(
+                fill_value
+            )
 
+        pivot_table._validate_metadata()
         return pivot_table
 
 
@@ -2030,3 +2587,29 @@ def capture_size(bed_path: str) -> float:
     bed.columns = ["chrom", "start", "end"]
     capture_length = bed.end - bed.start
     return capture_length.sum() / 1e6  # in MB
+
+
+def _check_sample_id_overlap(table_samples: Any, metadata_samples: Any) -> None:
+    """Raise when no IDs match; warn (with examples) when only some do."""
+    table_ids = pd.Index(table_samples)
+    metadata_ids = pd.Index(metadata_samples)
+    matched = table_ids.intersection(metadata_ids)
+    if len(table_ids) and len(metadata_ids) and matched.empty:
+        raise ValueError(
+            f"None of the {len(metadata_ids)} sample IDs in the metadata match the table "
+            f"(table e.g. {table_ids[:3].tolist()}, metadata e.g. "
+            f"{metadata_ids[:3].tolist()}). Check that both use the same "
+            "barcode level, e.g. TCGA aliquot vs sample vs patient, and "
+            "re-index the metadata by the table's sample IDs."
+        )
+    only_metadata = metadata_ids.difference(table_ids)
+    only_table = table_ids.difference(metadata_ids)
+    if not only_metadata.empty or not only_table.empty:
+        warnings.warn(
+            f"Sample ID mismatch: {len(matched)} matched, "
+            f"{len(only_metadata)} only in metadata (ignored, e.g. "
+            f"{only_metadata[:3].tolist()}), {len(only_table)} only in the "
+            f"table (left missing, e.g. {only_table[:3].tolist()}).",
+            UserWarning,
+            stacklevel=3,
+        )

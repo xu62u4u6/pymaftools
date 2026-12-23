@@ -3,7 +3,9 @@
 [![Documentation](https://img.shields.io/badge/docs-dionic.xyz%2Fpymaftools-blue)](https://dionic.xyz/pymaftools/)
 [![PyPI](https://img.shields.io/pypi/v/pymaftools)](https://pypi.org/project/pymaftools/)
 
-`pymaftools` is a Python package for handling and analyzing MAF (Mutation Annotation Format) files and multi-omics cancer genomics data. It provides classes for data manipulation, statistical analysis, machine learning, and visualization.
+`pymaftools` is a Python alternative to R's [maftools](https://bioconductor.org/packages/maftools) for common MAF analyses.
+
+It is a package for handling and analyzing MAF (Mutation Annotation Format) files and multi-omics cancer genomics data. It provides classes for data manipulation, statistical analysis, machine learning, and visualization.
 
 <p align="center">
   <img src="img/pymaftools_overview.svg" alt="pymaftools overview" />
@@ -33,13 +35,19 @@
 - **CancerCellFractionTable** — Cancer cell fraction (CCF) data from PyClone
 - **SmallVariationTable** — Specialized PivotTable for SNV/INDEL data
 - **SimilarityMatrix** — Pairwise similarity analysis (Jaccard, cosine, etc.)
+- **VariantClassCountTable** — Per-class event counts for each gene and sample (0, 1, 2, 3 or more)
+- **SampleManifest / ObservationMask** — Declare the sample universe and which cells were observed
 
 ### Filtering & Statistical Analysis
 - **filter_by_freq** — Filter features by mutation frequency
 - **filter_by_variance** — Filter by variance or median absolute deviation (MAD)
 - **filter_by_statistical_test** — Filter by statistical test (t-test, Mann-Whitney, Kruskal-Wallis, ANOVA) with FDR correction
 - **Chi-squared / Fisher's exact test** — Association testing between features and groups
-- **TMB calculation** — Tumor mutation burden per sample
+- **Somatic interactions** — Undirected co-occurrence/mutual-exclusivity tests with
+  one BH-FDR hypothesis per unique gene pair, optionally stratified by mutation
+  burden and sample metadata
+- **Kataegis detection** — `maf.detect_kataegis()`, also marked on rainfall plots
+- **Auditable TMB** — explicit event filters and sample-specific callable territory
 
 ### Visualization
 - **OncoPlot** — Mutation landscape heatmaps with frequency bars, sample metadata, and legends
@@ -54,8 +62,7 @@
 - **Model utilities** — Evaluation, cross-validation, RFECV feature selection, importance heatmaps
 
 ### Utilities
-- **PCA_CCA** — Dimensionality reduction utilities
-- **Gene set tools** — Read GMT files, fetch MSigDB gene sets
+- **PCA + CCA** — Dimensionality reduction (`pymaftools.utils.reduction.PCA_CCA`)
 - **Gene info** — NCBI gene ID lookup; Ensembl BioMart exon/transcript size lookup (`get_exon_size`, `load_gene_sizes`) for size-based gene grouping
 
 ## Requirements
@@ -64,7 +71,7 @@ Python 3.10+ with the following dependencies:
 
 - **pandas** (>2.0), **numpy**, **matplotlib**, **seaborn**, **scipy**
 - **networkx**, **scikit-learn**, **statsmodels**, **statannotations**
-- **requests**, **beautifulsoup4**, **tqdm**, **tables** (HDF5)
+- **requests**, **tqdm**, **tables** (HDF5)
 
 All dependencies are automatically installed.
 
@@ -110,7 +117,6 @@ pt = (pt
     .add_freq()
     .sort_features(by="freq")
     .sort_samples_by_mutations()
-    .calculate_tmb(default_capture_size=50)
 )
 
 # Create an oncoplot from the `table.plot` accessor. Tracks are registered with
@@ -119,7 +125,7 @@ pt = (pt
 op = (pt.head(50).plot.oncoplot(figsize=(15, 10))
     .main()                    # mutation matrix
     .add_freq(side="right")    # per-feature frequency strip
-    .add_bar("TMB", side="top")
+    .add_bar("mutations_count", side="top")
     .render()
 )
 op.save("oncoplot.png", dpi=300)
@@ -179,7 +185,7 @@ table = (table.filter_by_freq(freq)
 op = (table.plot.oncoplot(figsize=(30, 14))
     .main()                                                       # mutation matrix
     .add_freq(freq_columns=["freq", "LUAD_freq", "ASC_freq", "LUSC_freq"], side="right")
-    .add_bar("TMB", side="top")
+    .add_bar("mutations_count", side="top")
     .add_sample_annotation(["subtype", "sex", "smoke"], side="bottom")
     .render()  # draws everything + all legends in one pass
 )
@@ -193,7 +199,6 @@ op.save("mutation_oncoplot.tiff", dpi=300)
 # Continuous main matrix via .main(kind="cnv"); same declarative track API.
 op = (CNV_gene_cosmic.plot.oncoplot(figsize=(30, 10))
     .main(kind="cnv", yticklabels=False, cmap="coolwarm", vmin=-2, vmax=2)
-    .add_bar("TMB", side="top")
     .add_sample_annotation(["subtype", "sex", "smoke"], side="bottom")
     .render()
 )
@@ -217,7 +222,7 @@ accessor as the statistical plots:
 ```python
 op = (table.plot.oncoplot(figsize=(15, 10))
     .main()                                       # mutation matrix
-    .add_bar("TMB", side="top")
+    .add_bar("mutations_count", side="top")
     .add_freq(side="right")
     .add_sample_annotation(["subtype", "sex"], side="bottom")  # categorical
     .add_sample_annotation(["age"], side="bottom")             # numeric (+ colorbar)
@@ -256,7 +261,7 @@ grouped = (table
 
 op = (grouped.plot.oncoplot(figsize=(13, 9))
     .main()
-    .add_bar("TMB", side="top")
+    .add_bar("mutations_count", side="top")
     .add_freq(side="right")
     .group_features(by="pathway")           # row sections + left titles
     .group_samples(by="subtype", freq=True) # column sections + top titles
@@ -279,10 +284,10 @@ All frequency strips share one comparable 0–1 colour scale.
 # Per-group frequencies straight from a sample_metadata column (no manual dict):
 table = table.add_freq(group_col="subtype")   # adds LUAD_freq, ASC_freq, ... and freq
 
-# Annotate each gene with its canonical-transcript exon size from Ensembl BioMart,
+# Annotate each gene with its transcript size from the bundled Ensembl table,
 # then bucket genes by size so large mutation-prone genes (TTN, MUC16) group apart
-# from compact drivers. NOTE: add_exon_size / get_exon_size hit Ensembl BioMart and
-# require network access.
+# from compact drivers. Symbols missing from the table are NaN with a warning;
+# add_exon_size(force_download=True) queries Ensembl BioMart instead.
 table = table.add_exon_size()                 # writes feature_metadata["exon_size"]
 table.feature_metadata["size_group"] = pd.cut(
     table.feature_metadata["exon_size"],
@@ -300,6 +305,50 @@ op = (table.plot.oncoplot(figsize=(13, 9))
 )
 op.save("size_grouped_oncoplot.png", dpi=300)
 ```
+
+### Controlling burden-driven co-occurrence
+
+Samples with many mutations can make unrelated genes appear to co-occur.
+`burden_strata` splits samples into mutation-burden quantiles and `strata_col`
+adds a `sample_metadata` column; each gene pair is then tested with a
+Mantel-Haenszel test across the strata instead of Fisher's exact test.
+
+```python
+from pymaftools import load_example_table
+
+table = load_example_table()  # bundled TCGA lung table with a "subtype" column
+stats = table.somatic_interactions(top=15, burden_strata=4, strata_col="subtype")
+print(stats[["gene1", "gene2", "odds_ratio", "adjusted_p_value",
+             "interaction", "test_method", "n_strata"]].head())
+```
+
+Stratification adjusts only for the strata supplied; confounding within a
+stratum can remain. See the
+[task page](https://dionic.xyz/pymaftools/burden_confounding.html).
+
+### Per-class counts, gene lookup and panel coverage
+
+```python
+from pymaftools import MAF, Cohort, load_example_maf
+
+maf = load_example_maf("multisample").filter_maf(MAF.nonsynonymous_types)
+
+# Each cell keeps per-class event counts: 0, 1, 2, or 3 (meaning 3 or more).
+counts = maf.to_variant_class_counts()
+truncating_hits = counts.hit_count(counts.TRUNCATING_CLASSES)
+
+cohort = Cohort("demo")
+cohort.add_table(maf.to_gene_table(), "mutations")
+cohort.add_table(truncating_hits, "truncating_hits")
+print(cohort.gene("BRINP3"))  # one column per table, one row per sample
+
+cohort.to_h5("cohort.h5")
+mutations_only = Cohort.read_h5("cohort.h5", tables="mutations")
+```
+
+For targeted panels, `ObservationMask.from_panels()` marks which genes each
+sample's panel covered; see the
+[PivotTable guide](https://dionic.xyz/pymaftools/pivottable.html).
 
 ### Lollipop Plot
 
@@ -331,8 +380,8 @@ cohort.add_table(expr_table, "expression")
 cohort.add_sample_metadata(clinical_df)
 
 # Save/load with HDF5. Unlike SQLite, this supports high-dimensional tables.
-cohort.to_hdf5("cohort.h5")
-cohort = Cohort.read_hdf5("cohort.h5")
+cohort.to_h5("cohort.h5")
+cohort = Cohort.read_h5("cohort.h5")
 ```
 
 ### Machine Learning
@@ -347,13 +396,26 @@ omics = {
 }
 class_order = sorted(cohort.sample_metadata["subtype"].dropna().unique())
 model = OmicsStackingModel(omics, class_order=class_order)
-X = model.prepare_features()  # aligns samples and namespaces shared gene names
+X = model.prepare_features()  # requires the same sample IDs in every layer
 y = cohort.sample_metadata.loc[X.index, "subtype"]
 model.fit(X, y)
 preds = model.predict(X)
 importance = model.get_omics_feature_importance("mutations")
 weights = model.get_omics_weights()
 ```
+
+`OmicsStackingModel` fails closed when layers contain different sample IDs. To
+explicitly reproduce the legacy inner-join behavior, pass
+`sample_policy="intersection"`. For a capped feature set, pass
+`max_features=20`; the variance selector is fitted inside each stacking CV
+split. Supply a patient-grouped splitter through `cv` when repeated specimens
+could otherwise cross a validation boundary.
+
+Feature eligibility is based on finite values in each training split. Rank
+variance before feature-wise scaling, which would erase that ranking. Selected
+held-out missing values are left for the base estimator's fitted imputer or
+native missing-value support; the selector does not learn from held-out values.
+Learned preprocessing must be fitted inside the base-estimator pipeline.
 
 ## FAQ
 
@@ -395,8 +457,8 @@ op = (pivot_table.plot.oncoplot()
 pivot_table.to_h5("results.h5")
 loaded = PivotTable.read_h5("results.h5")
 
-cohort.to_hdf5("cohort.h5")
-loaded = Cohort.read_hdf5("cohort.h5")
+cohort.to_h5("cohort.h5")
+loaded = Cohort.read_h5("cohort.h5")
 
 # Save figures
 oncoplot.save("oncoplot.png", dpi=300)
@@ -419,6 +481,8 @@ consensus = VCF.merge_callers([mutect2, muse], min_callers=2)
 
 Multi-allelic records are expanded to one row per alternate allele, with the
 matching AD and AF values retained for each row.
+`caller="auto"` detects the caller from the VCF header, and
+`pymaftools.io.vcf.list_caller_adapters()` lists the registered callers.
 
 ## Development and Testing
 
@@ -447,6 +511,39 @@ make test-coverage     # With coverage report
 ### CI
 
 Tests run on GitHub Actions for Python 3.10-3.12 (stable) and 3.13-3.14 (experimental).
+
+## AI Assistants
+
+pymaftools ships reusable `bioinformatics-researcher`,
+`bioinformatics-validator`, `biostatistics-reviewer`,
+`scientific-user-tester`, `reproducibility-reviewer`, and
+`scientific-manuscript-writer` agents plus a package-specific Skill from the
+same versioned source as the library. Preview or install them with:
+
+```bash
+pymaftools-ai list
+pymaftools-ai install --target codex --dry-run
+pymaftools-ai install --target codex
+```
+
+Use `--target claude` for Claude or `--scope project` to install into a checked
+out project's `.codex` or `.claude` directory. Existing different files are not
+overwritten unless `--force` is supplied. See the
+[AI assistants documentation](https://dionic.xyz/pymaftools/ai_assistants.html)
+for the asset responsibilities and installation model.
+
+Agents can also read the documentation index at
+[`llms.txt`](https://dionic.xyz/pymaftools/llms.txt) without installing
+anything. Contributor agents (Codex, Cursor, Claude Code, ...) follow
+[`AGENTS.md`](AGENTS.md).
+
+## Related projects
+
+- [EnrichRAG](https://github.com/xu62u4u6/EnrichRAG) — interpret a gene list
+  from pymaftools with GO/KEGG enrichment, a local knowledge graph, PubMed
+  evidence and an LLM-written report. See
+  [Related projects](https://dionic.xyz/pymaftools/ecosystem.html) for the
+  hand-off and its gene-length caveat.
 
 ## License
 

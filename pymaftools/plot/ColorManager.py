@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import seaborn as sns
 import matplotlib.colors as mcolors
@@ -31,8 +32,30 @@ class ColorManager:
         "In_Frame_Del": "#ADDBEA",  # Light blue
         "Nonsense_Mutation": "#98E28F",  # Low-saturation green
         "Splice_Site": "#D0875D",  # Low-saturation brown
+        "Translation_Start_Site": "#9467BD",  # Purple
+        "Nonstop_Mutation": "#E5C14B",  # Amber
         "Multi_Hit": "#222222",  # Black (multiple mutations)
+        "Unknown": "#117A65",  # Dark teal (mutated, class missing)
     }
+
+    NOT_ASSESSED_COLOR = "#F4F4F4"
+    """Pale fill for gene-sample cells an ObservationMask marks unobserved
+    (not sequenced), paired with diagonal hatching so it stays visually
+    distinct from both solid-grey ``Missense_Mutation`` and white wild-type."""
+
+    NOT_ASSESSED_HATCH = "///"
+    """Diagonal hatch pattern drawn over unobserved (not assessed) cells."""
+
+    NOT_ASSESSED_HATCH_COLOR = "#8C8C8C"
+    """Stroke colour of the diagonal hatch lines on unobserved cells."""
+
+    NOT_ASSESSED_STYLE = {
+        "facecolor": NOT_ASSESSED_COLOR,
+        "edgecolor": NOT_ASSESSED_HATCH_COLOR,
+        "hatch": NOT_ASSESSED_HATCH,
+        "linewidth": 0.4,
+    }
+    """Legend swatch specification matching hatched ``Not assessed`` cells."""
 
     ALL_MUTATION_CMAP = NONSYNONYMOUS_CMAP | {
         "Silent": "#eeeeee",
@@ -71,12 +94,23 @@ class ColorManager:
         "Other": "#BBBBCC",  # muted non-coding
     }
 
+    # Labels written by SmallVariationTable.collapse_classes().
+    COLLAPSED_CMAP = {
+        "Missense": FUNCTIONAL_CMAP["Missense"],
+        "Truncating": FUNCTIONAL_CMAP["Truncating"],
+        "In-frame": FUNCTIONAL_CMAP["In-frame"],
+        "Multi_Hit": NONSYNONYMOUS_CMAP["Multi_Hit"],
+        "Other": FUNCTIONAL_CMAP["Other"],
+        "Unknown": NONSYNONYMOUS_CMAP["Unknown"],
+    }
+
     predefined_cmaps = {
         "all_mutation": ALL_MUTATION_CMAP,
         "nonsynonymous": NONSYNONYMOUS_CMAP,
         "cnv": CNV_CMAP,
         "titv": TITV_CMAP,
         "functional": FUNCTIONAL_CMAP,
+        "collapsed": COLLAPSED_CMAP,
     }
 
     def __init__(self):
@@ -213,6 +247,43 @@ class ColorManager:
                     default_color_dict[category] = color
 
         return default_color_dict
+
+    def extend_cmap(self, cmap: dict[str, str], labels: list) -> dict[str, str]:
+        """
+        Return ``cmap`` plus a visible color for every label it does not name.
+
+        A label with a predefined color (``COLLAPSED_CMAP``, ``FUNCTIONAL_CMAP``,
+        then ``ALL_MUTATION_CMAP``) gets that one. Any other label gets the
+        palette color that differs most from white and from the colors in use.
+
+        Parameters
+        ----------
+        cmap : dict[str, str]
+            Color mapping to extend; it is not modified.
+        labels : list
+            Labels that need a color.
+
+        Returns
+        -------
+        dict[str, str]
+            Extended color mapping.
+        """
+        # FUNCTIONAL_CMAP overrides the near-white Silent of ALL_MUTATION_CMAP,
+        # which disappears once cells are only a pixel or two wide.
+        predefined = self.ALL_MUTATION_CMAP | self.FUNCTIONAL_CMAP | self.COLLAPSED_CMAP
+        unnamed = sorted((label for label in labels if label not in cmap), key=str)
+        extended = cmap | {
+            label: predefined[label] for label in unnamed if label in predefined
+        }
+        palette = [*sns.color_palette("tab20"), *sns.color_palette("tab20b")]
+        for label in unnamed:
+            if label in extended:
+                continue
+            used = np.array([to_rgb(color) for color in ["white", *extended.values()]])
+            extended[label] = to_hex(
+                max(palette, key=lambda c: np.linalg.norm(used - c, axis=1).min())
+            )
+        return extended
 
     def apply_cmap_to_data(
         self,

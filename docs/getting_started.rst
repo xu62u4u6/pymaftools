@@ -25,20 +25,23 @@ the package, so this runs as-is after ``pip install``:
    table = (
        maf.to_gene_table()
        .add_freq()
-       .calculate_tmb(default_capture_size=40)
        .sort_features(by="freq")
        .sort_samples_by_mutations()
    )
+   plot_table = table.subset(features=table.index[:20])
 
    # Compose the oncoplot from tracks, then render once
    op = (
-       table.plot.oncoplot(figsize=(12, 8))
+       plot_table.plot.oncoplot(figsize=(12, 8))
        .main()                        # mutation matrix
-       .add_bar("TMB", side="top")
+       .add_bar("mutations_count", side="top")
        .add_freq(side="right")
        .render()
    )
    op.save("oncoplot.png", dpi=300)
+
+``plot_table`` limits only the visualization to the 20 most frequently mutated
+genes; ``table`` still contains the full gene-level result.
 
 Saving Results
 --------------
@@ -53,8 +56,8 @@ and metadata without SQLite's practical limit of roughly 2,000 columns.
    table.to_h5("mutation_table.h5")
    table = PivotTable.read_h5("mutation_table.h5")
 
-   cohort.to_hdf5("cohort.h5")
-   cohort = Cohort.read_hdf5("cohort.h5")
+   cohort.to_h5("cohort.h5")
+   cohort = Cohort.read_h5("cohort.h5")
 
 .. note::
 
@@ -81,8 +84,15 @@ work.
 - ``Variant_Classification``
 
 The first six build the per-mutation index; ``Variant_Classification`` is the
-value used by ``to_gene_table``. (``Variant_Type`` and ``Protein_position``
-are only needed for base-change / lollipop analyses.)
+value used by ``to_gene_table``. Column names are matched case-insensitively
+(``End_position`` works), and a missing ``Tumor_Seq_Allele1`` is copied from
+``Reference_Allele``. (``Variant_Type`` is needed for base-change analyses;
+lollipops use ``Protein_position``, ``HGVSp_Short`` or ``Protein_Change``.)
+
+Every read records what was detected and changed in ``maf.ingest_report``, and
+input problems that would silently change results (blank genes, duplicate
+events, mixed genome builds) raise ``MAFValidationError`` by default. See
+:doc:`quickstart` for the full checklist.
 
 **Sample identity.** By default each row's sample comes from the
 ``Tumor_Sample_Barcode`` column, so a standard multi-sample MAF keeps its
@@ -107,17 +117,42 @@ samples distinct:
 Computing TMB
 -------------
 
+Scientific TMB requires an explicit eligible sample universe, an event-filter
+policy, and sample-specific callable territory. A universal 40 Mb denominator
+is not assumed:
+
 .. code-block:: python
 
-   table = maf.to_gene_table()           # provides `mutations_count`, not TMB
-   table = table.calculate_tmb(default_capture_size=40)  # TMB = count / size (Mb)
-   table.sample_metadata["TMB"]
+   import pandas as pd
+   from pymaftools import MAF, SampleManifest
 
-.. note::
+   manifest = SampleManifest(
+       pd.DataFrame(
+           {
+               "patient_id": ["patient-1", "patient-2"],
+               "eligible": [True, True],
+               "callable_mb": [38.7, 41.2],
+           },
+           index=["sample-1", "sample-2"],
+       )
+   )
+   manifest.assert_independent("patient")
+   audit = maf.calculate_tmb_audit(
+       manifest,
+       variant_classifications=MAF.nonsynonymous_types,
+   )
+   audit.summary[["mutation_count", "callable_mb", "TMB"]]
+   audit.events[["included", "exclusion_reason"]]
 
-   ``to_gene_table`` does not compute TMB. ``calculate_tmb`` returns a **new**
-   table rather than modifying in place, so capture the return value
-   (``table = table.calculate_tmb(...)``) or the TMB column will not appear.
+``callable_mb`` must come from the callable territory for each analyzed sample
+under the same genome build and assay policy. Pass ``pass_col``,
+``somatic_col``, and ``genome_build_col`` when those event fields are available.
+
+.. warning::
+
+   ``PivotTable.calculate_tmb(default_capture_size=40)`` remains temporarily for
+   backward compatibility. It is a legacy normalized count without an event
+   audit and should not be reported as scientific TMB.
 
 Subsetting Data
 ---------------
