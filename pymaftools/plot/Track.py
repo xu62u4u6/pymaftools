@@ -436,6 +436,15 @@ class BarTrack(Track):
       series drawn in ``color`` with no legend;
     - a DataFrame stacks its columns, coloured by ``cmap`` (which also drives
       the legend), e.g. ``sample_metadata[["tmb_Truncating", ...]]``.
+
+    Each track's value axis ends at its own largest bar, so equal lengths in
+    two tracks mean different values. Give tracks that are meant to be compared
+    the same ``unit`` (any text, e.g. ``"%"``): an ``OncoPlot`` then draws them
+    on one scale, whether they sit side by side or mirrored around the matrix
+    (use the same ``size`` too, so the scale is also equally long on paper).
+    Tracks with different units keep separate scales. ``vmax`` fixes the end of
+    the value axis, for tracks sharing the unit as well; it must not be smaller
+    than the largest bar.
     """
 
     side = "top"
@@ -453,6 +462,8 @@ class BarTrack(Track):
         fontsize: int = 6,
         ylabel_size: int = 8,
         size: float = 1.0,
+        unit: str | None = None,
+        vmax: float | None = None,
     ) -> None:
         if grow not in ("out", "in"):
             raise ValueError(f"grow must be 'out' or 'in'; got {grow!r}")
@@ -469,9 +480,19 @@ class BarTrack(Track):
         # grouped rendering draws one sliced copy per section; only the first
         # keeps the value label (OncoPlot toggles this on the sliced copies).
         self.show_label = True
-        # Pinned value-axis max for grouped rendering (set by
-        # OncoPlot._fix_shared_scales so sliced sections share one scale).
+        self.unit = unit
+        self.vmax = vmax
+        # Pinned value-axis max (set by OncoPlot._pin_bar_scales so same-unit
+        # tracks and the sliced sections of one track share one scale).
         self._shared_max: float | None = None
+        if vmax is not None:
+            largest = self._largest_bar()
+            if not (np.isfinite(vmax) and vmax > 0 and vmax >= largest):
+                raise ValueError(
+                    f"vmax={vmax!r} would cut off bars of BarTrack {label!r}: its "
+                    f"largest bar is {largest:g}. Pass a positive vmax of at least "
+                    "that, or omit vmax to fit the data."
+                )
 
     @staticmethod
     def _as_frame(data) -> pd.DataFrame:
@@ -485,6 +506,19 @@ class BarTrack(Track):
     def values(self) -> np.ndarray:
         """Backward-compatible 1-D view: the per-position stacked total."""
         return self.frame.sum(axis=1).to_numpy()
+
+    def _largest_bar(self) -> float:
+        """Largest stacked total, counting missing segments as 0."""
+        if not len(self.frame):
+            return 0.0
+        return float(np.nansum(self.frame.to_numpy(dtype=float), axis=1).max())
+
+    def _axis_max(self) -> float:
+        """End of the value axis: pinned scale, else ``vmax``, else the data."""
+        limit = self._shared_max if self._shared_max is not None else self.vmax
+        if limit is None:
+            limit = self._largest_bar()
+        return limit if limit > 0 else 1.0
 
     def render(self, ax: Axes) -> Axes:
         frame = self.frame
@@ -541,12 +575,7 @@ class BarTrack(Track):
                 stacklevel=2,
             )
 
-        vmax = (
-            self._shared_max
-            if self._shared_max is not None
-            else (float(np.nanmax(offset)) if n else 1.0)
-        )
-        vmax = vmax if vmax and vmax > 0 else 1.0
+        vmax = self._axis_max()
 
         if self.bar_value and frame.shape[1] == 1:
             totals = frame.iloc[:, 0].to_numpy(dtype=float)

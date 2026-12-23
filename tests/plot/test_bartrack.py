@@ -14,7 +14,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from matplotlib.colors import to_rgba
 
+from pymaftools.core.PivotTable import PivotTable
+from pymaftools.plot.OncoPlot import OncoPlot
 from pymaftools.plot.Track import BarTrack
 
 
@@ -154,3 +157,187 @@ def test_invalid_grow_raises():
     """grow must be 'out' or 'in' — fail loud on a typo."""
     with pytest.raises(ValueError, match="grow"):
         BarTrack(_stacked_frame(), side="top", grow="up")
+
+
+# --- value scale and labels inside an OncoPlot ----------------------------- #
+
+ALL_SIDES = ("top", "bottom", "left", "right")
+
+
+def _grouped_table():
+    """6 genes in 3 groups x 8 samples in 2 groups, contiguous by group."""
+    genes = [f"G{i}" for i in range(6)]
+    samples = [f"S{i}" for i in range(8)]
+    cells = np.full((6, 8), False, dtype=object)
+    cells[::2, ::3] = "Missense_Mutation"
+    table = PivotTable(pd.DataFrame(cells, index=genes, columns=samples))
+    table.feature_metadata["pathway"] = ["A", "A", "B", "B", "C", "C"]
+    table.sample_metadata["cohort"] = ["X"] * 3 + ["Y"] * 5
+    return table
+
+
+def _bar(side, peak, label, color, **kwargs):
+    """A bar track aligned to ``side`` whose values climb to ``peak``; the peak
+    sits in the last section only, so per-section scaling would be caught."""
+    n = 8 if side in ("top", "bottom") else 6
+    values = np.linspace(peak / n, peak, n)
+    return BarTrack(values, label, side=side, color=color, **kwargs)
+
+
+def _oncoplot(*tracks, group=False):
+    op = OncoPlot(_grouped_table(), figsize=(10, 6)).main()
+    for track in tracks:
+        op.add_track(track)
+    if group:
+        op.group_features(by="pathway").group_samples(by="cohort")
+    return op.render()
+
+
+def _bar_axes(op, color):
+    """Axes of one track (identified by its bar colour), in drawing order:
+    top-to-bottom sections for left/right, left-to-right for top/bottom."""
+    axes = [
+        ax
+        for ax in op.fig.axes
+        if any(p.get_facecolor() == to_rgba(color) for p in ax.patches)
+    ]
+    return sorted(axes, key=lambda a: (-a.get_position().y0, a.get_position().x0))
+
+
+def _inches_per_unit(op, ax, side):
+    """Drawn bar length (inches) divided by the bar's value, checked to be the
+    same for every bar in the axes."""
+    horizontal = side in ("left", "right")
+    ratios = []
+    for patch in ax.patches:
+        box = patch.get_window_extent()
+        drawn = box.width if horizontal else box.height
+        value = patch.get_width() if horizontal else patch.get_height()
+        ratios.append(drawn / op.fig.dpi / value)
+    np.testing.assert_allclose(ratios, ratios[0])
+    return ratios[0]
+
+
+def _value_ticks(ax, side):
+    axis = ax.xaxis if side in ("left", "right") else ax.yaxis
+    return [t for t in axis.get_ticklabels() if t.get_text()]
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("side", ALL_SIDES)
+def test_same_unit_bars_draw_equal_values_at_equal_length(side, group):
+    """LUAD % next to LUSC %: a longer bar must mean a larger percentage."""
+    op = _oncoplot(
+        _bar(side, 80, "LUAD %", "red", unit="%"),
+        _bar(side, 20, "LUSC %", "blue", unit="%"),
+        group=group,
+    )
+    ratios = [
+        _inches_per_unit(op, ax, side)
+        for color in ("red", "blue")
+        for ax in _bar_axes(op, color)
+    ]
+    np.testing.assert_allclose(ratios, ratios[0])
+
+
+@pytest.mark.parametrize("sides", [("left", "right"), ("top", "bottom")])
+def test_same_unit_is_shared_across_the_matrix(sides):
+    """A mirrored pair around the matrix is compared like an adjacent pair."""
+    op = _oncoplot(
+        _bar(sides[0], 80, "LUAD %", "red", unit="%"),
+        _bar(sides[1], 20, "LUSC %", "blue", unit="%"),
+    )
+    (red,), (blue,) = _bar_axes(op, "red"), _bar_axes(op, "blue")
+    assert _inches_per_unit(op, red, sides[0]) == pytest.approx(
+        _inches_per_unit(op, blue, sides[1])
+    )
+
+
+def test_same_unit_is_not_shared_between_sample_and_feature_bars():
+    """Per-sample and per-gene bars are never read against each other."""
+    op = _oncoplot(
+        _bar("top", 80, "sample %", "red", unit="%"),
+        _bar("right", 20, "gene %", "blue", unit="%"),
+    )
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 20))
+
+
+def test_different_units_keep_their_own_scale_without_warning(recwarn):
+    """Sharing one scale would flatten the % bars next to counts in the 1000s."""
+    op = _oncoplot(
+        _bar("right", 4000, "Mutations", "red", unit="mutations"),
+        _bar("right", 20, "freq %", "blue", unit="%"),
+    )
+    assert _bar_axes(op, "red")[0].get_xlim() == pytest.approx((0, 4000))
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 20))
+    assert not [w for w in recwarn if "scale" in str(w.message)]
+
+
+@pytest.mark.parametrize("units", [(None, None), ("%", None)])
+def test_adjacent_bars_without_unit_warn_and_keep_their_scale(units):
+    """Undeclared units cannot be compared safely: say so, change nothing."""
+    with pytest.warns(UserWarning, match=r"LUAD.*80.*LUSC.*20.*unit="):
+        op = _oncoplot(
+            _bar("right", 80, "LUAD", "red", unit=units[0]),
+            _bar("right", 20, "LUSC", "blue", unit=units[1]),
+        )
+    assert _bar_axes(op, "red")[0].get_xlim() == pytest.approx((0, 80))
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 20))
+
+
+def test_single_bar_per_side_does_not_warn(recwarn):
+    _oncoplot(_bar("top", 80, "a", "red"), _bar("right", 20, "b", "blue"))
+    assert not [w for w in recwarn if "scale" in str(w.message)]
+
+
+def test_vmax_sets_the_axis_and_extends_to_the_shared_unit():
+    op = _oncoplot(
+        _bar("right", 80, "LUAD %", "red", unit="%", vmax=100),
+        _bar("right", 20, "LUSC %", "blue", unit="%"),
+    )
+    assert _bar_axes(op, "red")[0].get_xlim() == pytest.approx((0, 100))
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 100))
+
+    fig, ax = _render(BarTrack([1, 2, 3], vmax=10))
+    assert ax.get_ylim() == pytest.approx((0, 10))
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("vmax", [50, 0, np.nan])
+def test_vmax_that_would_cut_bars_raises(vmax):
+    with pytest.raises(ValueError, match="vmax.*80"):
+        BarTrack([10, 80], "LUAD %", vmax=vmax)
+
+
+def test_rerender_recomputes_the_shared_scale():
+    """A scale pinned by an earlier render must not leak into the next one."""
+    op = _oncoplot(_bar("right", 20, "LUSC %", "blue", unit="%"))
+    op.add_track(_bar("right", 80, "LUAD %", "red", unit="%")).render()
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 80))
+    op.tracks.pop()
+    op.render()
+    assert _bar_axes(op, "blue")[0].get_xlim() == pytest.approx((0, 20))
+
+
+@pytest.mark.parametrize("side", ALL_SIDES)
+def test_grouped_bar_shows_label_ticks_and_axis_line_once(side):
+    """Sections of one track share a scale, so one title and one value axis."""
+    op = _oncoplot(_bar(side, 80, "LUAD %", "red"), group=True)
+    axes = _bar_axes(op, "red")
+    horizontal = side in ("left", "right")
+    assert len(axes) == (3 if horizontal else 2)
+
+    limits = [sorted(ax.get_xlim() if horizontal else ax.get_ylim()) for ax in axes]
+    np.testing.assert_allclose(limits, [[0, 80]] * len(axes))
+
+    # title on the first section; value axis on the outer edge of the stack
+    # (bottom section for rows, leftmost section for columns).
+    titled = ["LUAD %" in (ax.get_title(), ax.get_xlabel()) for ax in axes]
+    assert titled == [True] + [False] * (len(axes) - 1)
+    ticked = [bool(_value_ticks(ax, side)) for ax in axes]
+    spine = "bottom" if horizontal else "left"
+    lined = [ax.spines[spine].get_visible() for ax in axes]
+    expected = [False] * len(axes)
+    expected[-1 if horizontal else 0] = True
+    assert ticked == expected
+    assert lined == expected

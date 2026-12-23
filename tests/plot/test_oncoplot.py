@@ -370,9 +370,10 @@ def test_left_track_registration_order_and_widths(sectioned):
         op.group_features(by="pathway", show_titles=False)
     op.render(show_sample_labels=False, legend_pad=0)
 
+    # only the first section of each track carries its title
     outer_axes = [ax for ax in op.fig.axes if ax.get_title() == "outer"]
     inner_axes = [ax for ax in op.fig.axes if ax.get_title() == "inner"]
-    assert len(outer_axes) == len(inner_axes) == (3 if sectioned else 1)
+    assert len(outer_axes) == len(inner_axes) == 1
     for outer_ax, inner_ax in zip(outer_axes, inner_axes):
         outer_box = outer_ax.get_position()
         inner_box = inner_ax.get_position()
