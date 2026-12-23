@@ -394,6 +394,17 @@ rendered PNG bytes verified identical to the previous `dev`).
   they stay visually distinct from solid-grey `Missense_Mutation`.
 * `FreqTrack` widens annotated strips slightly and fits annotation font size to
   cell bounds so values like `0.50` no longer overflow narrow bars.
+* **Comparable oncoplot bars.** Side-by-side `BarTrack`s each ran to their own
+  maximum, so equal bars could mean different values (e.g. `LUAD %` next to
+  `LUSC %`). `BarTrack` / `add_bar()` take `unit=`: bars with the same unit
+  share one scale, also when mirrored left/right or top/bottom of the matrix.
+  `vmax=` sets the end of the axis and raises `ValueError` if it would cut a
+  bar. Existing figures keep their scales; bars on one side with different
+  scales and an undeclared unit now emit a `UserWarning`.
+* **Default look of grouped oncoplots changed:** left/right `BarTrack`s show
+  their title once (above the first feature group) instead of over every group,
+  and only the section that carries the ticks keeps its axis line (also for
+  bottom bars under `group_samples()`).
 * Numeric heatmaps with `vmin`/`vmax` colour cells on the same scale as the
   colorbar (a forced `center=0` shifted them), and `group_samples()` with an
   explicit range no longer raises.

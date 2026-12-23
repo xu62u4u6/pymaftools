@@ -108,6 +108,38 @@ track with a colorbar, categorical columns a discrete colour strip.
        .add_feature_annotation(["log2OR"], side="right",
                                cmap_dict={"log2OR": "coolwarm"}, annotate=True)
 
+Compare bars side by side
+-------------------------
+
+Each bar track normally ends at its own largest bar, so equal lengths in two
+tracks mean different values. Give the tracks you want to compare the same
+``unit`` and they are drawn on one scale. This runs on the bundled TCGA table:
+
+.. code-block:: python
+
+   from pymaftools import load_example_table
+   from pymaftools.plot import BarTrack
+
+   table = load_example_table()
+   table = table.subset(features=table.index[:20])
+   rates = table.feature_metadata[["LUAD_freq", "LUSC_freq"]] * 100
+
+   op = (
+       table.plot.oncoplot(figsize=(14, 7))
+       .main()
+       .add_track(BarTrack(rates["LUAD_freq"], "LUAD %", side="right", size=2,
+                           color="#4C78A8", unit="%"))
+       .add_track(BarTrack(rates["LUSC_freq"], "LUSC %", side="right", size=2,
+                           color="#F58518", unit="%"))
+       .render()
+   )
+
+Tracks with different units (say ``"%"`` and ``"mutations"``) keep separate
+scales, because one scale would flatten the smaller of the two. If bars on the
+same side differ in scale and a ``unit`` is missing, ``render()`` warns. Use
+``vmax=`` to end the axis at a round number or to leave room for
+``bar_value=True`` labels; one ``vmax`` applies to every track with that unit.
+
 Group rows and columns
 ----------------------
 
