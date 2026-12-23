@@ -176,6 +176,10 @@ The full list is in `CHANGELOG.md`. The main roadmap milestones delivered were:
       table. Unify the mutation-key schema and provide a public label formatter.
 - [ ] Add feature set/group operations for shared and private events with clear
       missing-value semantics on pandas 2.2+.
+- [ ] Check patient independence in `somatic_interactions` (target 0.6.1).
+      Decision: several samples from one patient warn by default and never
+      change the numbers; `analysis_unit="patient"` raises, as the enrichment
+      test already does.
 - [ ] Define and test the SQLite removal window. Reading existing files must
       remain possible until the documented removal release.
 
@@ -238,7 +242,8 @@ a global percentage.
 - [ ] Add optional outlier handling and a raw Ti/Tv inset to the MAF overview.
 - [ ] Encoding-aware OncoPlot for `VariantClassCountTable`: split multi-class
       cells and mark two-hit (e.g. `hit_count(TRUNCATING_CLASSES) >= 2`)
-      genes instead of the lossy `Multi_Hit` summary.
+      genes instead of the lossy `Multi_Hit` summary. Target 0.7. A MAF has no
+      phase, so label these cells as candidates, not confirmed two-hit loss.
 
 ### 5. Documentation and Developer Experience
 

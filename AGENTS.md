@@ -8,6 +8,28 @@ This package is **not** "a bag of functions lifted from analysis notebooks." It 
 a layered genomics-analysis library. Read this before adding features — it
 encodes decisions that are expensive to re-derive.
 
+## 0. Start here: current progress
+
+Progress and open work live in one file, `notes/TODO.md` in the **main
+checkout**. It is local and untracked, so linked worktrees do not contain it.
+Find it from anywhere with:
+
+```bash
+echo "$(git worktree list --porcelain | sed -n '1s/^worktree //p')/notes/TODO.md"
+```
+
+- **Before starting:** read its "現況" section: the next step, who is working on
+  which branch, what waits for the maintainer, and what is not authorised yet.
+- **When you start, finish or hand over work:** update that section and tick the
+  item. This update never needs separate permission.
+- **Do not start another todo or status file.** `ROADMAP.md` holds public design
+  decisions and long-term scope, not day-to-day progress.
+- **Never commit `notes/`.** This repository is public and the notes contain
+  unpublished material.
+
+If the file does not exist (a fresh clone), use the GitHub issues and
+`ROADMAP.md`.
+
 ## 1. The mental model: three layers (the core insight)
 
 The core of pymaftools is **not MAF** — it's "matrix + metadata". Everything is
