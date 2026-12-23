@@ -168,6 +168,28 @@ removal release.
   explicit conversion to use; oncoplots and somatic interactions decode first;
   HDF5 stores and checks the encoding, and SQLite is not supported (#77).
 
+### 🎛️ OncoPlot options
+
+All are opt-in; default figures are unchanged (#86).
+
+* **`SmallVariationTable.collapse_classes(mapping=None)`** relabels variant
+  classes as `Missense`, `Truncating`, `In-frame` and `Multi_Hit`, drawn with
+  the new `"collapsed"` colour map. No mutated cell becomes wild type, so
+  frequencies stay identical: a class outside the mapping becomes `Other`, a
+  missing class stays `Unknown`, and a warning counts both. An oncoplot also
+  colours the groups of a custom mapping that its colour map does not name.
+* **`OncoPlot.add_freq(style="bar")`** draws the frequency columns as bars
+  labelled `46%` instead of a heat strip, on one shared percent scale.
+* **`OncoPlot.group_samples(show_n=True)`** titles groups `LUAD (n=424)`,
+  counting the samples drawn.
+* **`BarTrack(scale="log")`**, also through `add_bar()`, draws
+  `log(1 + value)` with ticks in original units and zero on a labelled
+  baseline. Negative values, stacked bars and mixing linear and log bars under
+  one `unit` raise an error that names the fix.
+* `BarTrack(value_format=...)` sets the text of `bar_value=True` labels. Labels
+  of bars that grow to the left are now written past the bar's end instead of
+  on top of it.
+
 ### 🧭 Error messages
 
 * Calling `.plot(...)` like pandas on a table or `MAF` lists the available plot

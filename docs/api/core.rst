@@ -29,6 +29,13 @@ PivotTable
    :members:
    :show-inheritance:
 
+SmallVariationTable
+-------------------
+
+.. automodule:: pymaftools.core.SmallVariationTable
+   :members:
+   :show-inheritance:
+
 Cohort
 ------
 
