@@ -24,6 +24,23 @@ producer-aware MAF input, and errors that say how to fix the call.
   `allow_mixed_builds=True`.
 * `read_maf()` keeps `Entrez_Gene_Id` as text; scripts that compare it numerically
   must cast it.
+* **One variant total per MAF (#91):** a variant annotated to several genes was
+  counted once per gene in `mutations_count`, `counts_by_functional_group`, the
+  `tmb_*` columns, `summary_stats()`, the overview, burden, composition, Ti/Tv,
+  VAF and rainfall plots, `to_base_change_pivot_table()`, `to_sigprofiler()` and
+  `pymaftools inspect`. All now count it once per sample, in its most damaging
+  class, as `calculate_tmb_audit()` does, and `detect_kataegis()` no longer
+  reports false clusters made of such copies. Gene-level results still include
+  every gene. A file loaded with `validate="warn"` that lists a variant twice in
+  one gene is also counted once in the totals. MAFs with one row per variant,
+  such as GDC masked MAFs, give the same results as before.
+* **Lollipops draw exactly one transcript (#85):** positions from different
+  transcripts used to be added together. The only transcript is used, or else the
+  only one with `CANONICAL == "YES"`, with a warning. Ambiguous genes, and
+  different protein lengths without a transcript column, now raise; pass
+  `transcript=` to `maf.plot.lollipop()` or `get_protein_info()`. The figure names
+  the transcript and says how many mutations it leaves out, and so does
+  `save(summary=True)`.
 * **Removed** `utils.geneset` (`read_GMT`, `read_gmt`, `fetch_msigdb_geneset`) and
   `ASCStackingModel`: unused inside the package and project-specific. Use
   `gseapy.read_gmt` / `gseapy.Msigdb().get_gmt()`, and
@@ -225,6 +242,12 @@ look different for another reason, see *Plot fixes*.
   matrix that installs the declared minimum and the latest dependency versions.
 
 ### 🐛 Correctness and usability
+
+* `read_maf(deduplicate=True)` keeps the row with the most damaging class instead
+  of the first one in the file, so the result no longer depends on row order, and
+  the ingest report says how many dropped rows had another class (#92). The
+  shared ranking, also used by `calculate_tmb_audit()`, now puts nonsynonymous
+  classes before `Splice_Region`; audited TMB values do not change.
 
 * **A missing `Variant_Classification` counts as mutated (`"Unknown"`).**
   `to_gene_table()` / `to_pivot_table()` and `to_mutation_table()` turned a
