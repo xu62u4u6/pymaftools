@@ -818,7 +818,8 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
     All three are ``None`` when unstratified. ``burden_strata`` splits samples at
     the quantiles of mutation burden. Samples with equal burden always share a
     stratum, so labels do not depend on sample order and tied quantiles give
-    fewer strata than requested (one if every burden is equal). The burden is ``sample_metadata["mutations_count"]`` when present (set by
+    fewer strata than requested (one if every burden is equal). The burden is
+    ``sample_metadata["mutations_count"]`` when present (set by
     ``MAF.to_gene_table()`` from all events, so it survives feature subsetting);
     otherwise it is the number of mutated (observed) features per sample in the
     table. ``strata_col`` adds a ``sample_metadata`` column (e.g. cancer subtype)

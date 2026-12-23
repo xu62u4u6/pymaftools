@@ -146,10 +146,10 @@ removal release.
   present, so it survives feature subsetting. Samples with equal burden always
   share a stratum, so results do not depend on sample order; when ties leave
   fewer strata than requested, a warning is issued and provenance records both
-  numbers. On 846 TCGA lung samples the top 15 genes go from 102/105
-  significant co-occurrences (Fisher) to 10/105 (burden quartiles) and 3/105
-  (plus LUAD/LUSC). Default calls are unchanged; results gain `test_method`
-  and `n_strata` columns.
+  numbers. On 846 TCGA lung samples, 102 of the 105 pairs among the top 15
+  genes are significant with Fisher's test, 10 with burden quartiles, and none
+  with burden quartiles plus LUAD/LUSC (lowest FDR 0.0501). Default calls are
+  unchanged; results gain `test_method` and `n_strata` columns.
 
 ### 📥 MAF input compatibility
 
