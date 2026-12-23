@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any, NoReturn
+
+from .BasePlot import raise_accessor_not_callable
+
 
 class MafPlot:
     """MAF-level plotting and comparison namespace."""
 
     def __init__(self, maf):
         self.maf = maf
+
+    def __call__(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise_accessor_not_callable(self, "maf")
 
     def titv(self, **kwargs):
         """Draw per-sample Ti/Tv substitution composition."""

@@ -27,7 +27,7 @@ from statannotations.Annotator import Annotator
 
 # Local imports
 from .._deprecation import deprecated_alias, warn_deprecated
-from .BasePlot import BasePlot
+from .BasePlot import BasePlot, raise_accessor_not_callable
 
 
 class PivotStatsPlot(BasePlot):
@@ -64,6 +64,9 @@ class PivotStatsPlot(BasePlot):
         super().__init__()  # Initialize BasePlot
         self.pivot_table = pivot_table
         self._last_plot_summary: dict[str, object] = {}
+
+    def __call__(self, *args, **kwargs):
+        raise_accessor_not_callable(self, "table")
 
     def _plot_summary(self, dpi: float) -> dict[str, object]:
         """Domain summary for :meth:`BasePlot.summary` / ``save(summary=True)``."""

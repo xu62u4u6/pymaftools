@@ -168,6 +168,12 @@ removal release.
   explicit conversion to use; oncoplots and somatic interactions decode first;
   HDF5 stores and checks the encoding, and SQLite is not supported (#77).
 
+### 🧭 Error messages
+
+* Calling `.plot(...)` like pandas on a table or `MAF` lists the available plot
+  methods and the `pd.DataFrame(...)` alternative.
+* `PivotTable.subset()` suggests close matches for unknown labels.
+
 ### 📥 MAF input compatibility
 
 * **Producer-aware `read_maf()`:** GDC, cBioPortal, vcf2maf, Funcotator/Oncotator
