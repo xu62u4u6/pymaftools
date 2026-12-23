@@ -620,6 +620,9 @@ class Cohort:
                             "class_name": type(table).__name__,
                             "storage_key": f"tables/table_{index:06d}",
                             "value_scale": getattr(table, "value_scale", None) or "",
+                            "classes_collapsed": getattr(
+                                table, "_classes_collapsed", False
+                            ),
                             **_encoding_fields(table),
                         }
                         for index, (table_name, table) in enumerate(self.tables.items())
@@ -629,6 +632,7 @@ class Cohort:
                         "class_name",
                         "storage_key",
                         "value_scale",
+                        "classes_collapsed",
                         "encoding_version",
                         "class_slots_json",
                     ],
@@ -760,6 +764,10 @@ class Cohort:
                     raw_scale = row["value_scale"]
                     if pd.notna(raw_scale) and str(raw_scale):
                         pivot.value_scale = str(raw_scale)
+                if "classes_collapsed" in table_registry.columns and hasattr(
+                    pivot, "_classes_collapsed"
+                ):
+                    pivot._classes_collapsed = bool(row["classes_collapsed"])
                 pivot.sample_metadata = sample_metadata
                 pivot.feature_metadata = feature_metadata
                 if sample_manifest_key in keys:

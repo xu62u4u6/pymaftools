@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 from matplotlib.colors import to_hex
 
-from pymaftools import MAF, load_example_maf
+from pymaftools import MAF, Cohort, PivotTable, load_example_maf
 from pymaftools.core.class_counts import COLLAPSED_GROUP, TRUNCATING_CLASSES
 from pymaftools.core.ObservationMask import ObservationMask
 from pymaftools.core.SampleManifest import SampleManifest
@@ -208,13 +208,38 @@ def test_every_collapsed_group_is_drawn_and_listed_in_the_legend(mapping, cmap):
     assert {label: to_hex(colour) for label, colour in legend.items()} == colours
 
 
-@pytest.mark.filterwarnings("ignore:collapse_classes")
-def test_collapsed_table_reloaded_from_hdf5_is_still_coloured(tmp_path):
+@pytest.mark.parametrize("container", ["table", "cohort"])
+def test_custom_groups_are_still_coloured_after_an_hdf5_round_trip(tmp_path, container):
+    raw = _table([["Missense_Mutation", "Nonsense_Mutation", False]])
+    table = raw.collapse_classes(
+        {"Missense_Mutation": "Changed", "Nonsense_Mutation": "LoF"}
+    )
     path = str(tmp_path / "collapsed.h5")
-    _table([["Missense_Mutation", "Fusion", False]]).collapse_classes().to_h5(path)
-    colours, _ = _drawn(SmallVariationTable.read_h5(path))
+    if container == "table":
+        table.to_h5(path)
+        raw.to_h5(str(tmp_path / "raw.h5"))
+        reloaded = SmallVariationTable.read_h5(path)
+        raw_reloaded = SmallVariationTable.read_h5(str(tmp_path / "raw.h5"))
+    else:
+        cohort = Cohort(name="C", description="")
+        cohort.add_table(table, "collapsed")
+        cohort.add_table(raw, "raw")
+        cohort.to_h5(path)
+        tables = Cohort.read_h5(path).tables
+        reloaded, raw_reloaded = tables["collapsed"], tables["raw"]
+    colours, legend = _drawn(reloaded)
+    assert "#ffffff" not in (colours["Changed"], colours["LoF"])
+    assert set(legend) == {"Changed", "LoF"}
+    assert not raw_reloaded._classes_collapsed
+
+
+def test_merged_collapsed_tables_are_still_coloured():
+    tables = [
+        _table([["Missense_Mutation", False]], samples=samples).collapse_classes()
+        for samples in (["A", "B"], ["C", "D"])
+    ]
+    colours, _ = _drawn(PivotTable.merge(tables))
     assert colours["Missense"] == ColorManager.COLLAPSED_CMAP["Missense"].lower()
-    assert colours["Other"] == ColorManager.COLLAPSED_CMAP["Other"].lower()
 
 
 def test_raw_tables_keep_their_colour_map():

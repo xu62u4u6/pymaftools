@@ -189,7 +189,8 @@ class MainMatrixTrack(Track):
         not name, so none is drawn white like wild type. Tables of raw variant
         classes keep ``cmap_dict`` as it is."""
         present = set(pd.unique(table.to_numpy().ravel()))
-        # The default group names also identify a table reloaded from a file.
+        # merge() returns a table without the flag; the default group names, which
+        # no raw class uses, still identify it.
         if not (
             getattr(table, "_classes_collapsed", False)
             or present & set(COLLAPSED_GROUP.values())
