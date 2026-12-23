@@ -681,7 +681,7 @@ def read_maf_files(
 
     merged = pd.concat(maf_frames, ignore_index=True)
     if nonsynonymous_only:
-        merged = merged[merged["Variant_Classification"].isin(MAF.nonsynonymous_types)]
+        merged = MAF(merged).filter_maf(MAF.nonsynonymous_types)
 
     merged_maf = MAF(merged)
     merged_maf.index = merged_maf.loc[:, MAF.index_col].apply(
