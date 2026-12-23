@@ -356,7 +356,9 @@ class OncoPlot(BasePlot):
         """Register a per-sample bar track for ``render()``.
 
         ``kwargs`` go to :class:`BarTrack`; pass the same ``unit=`` to bars that
-        should be compared, so they are drawn on one scale.
+        should be compared, so they are drawn on one scale. ``scale="log"``
+        keeps small bars readable when a few samples are far above the rest;
+        zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
         """
         if bar_col not in self.sample_metadata.columns:
             hint = (
@@ -1278,7 +1280,7 @@ class OncoPlot(BasePlot):
         lift = 0.0
         if top and isinstance(top[0], BarTrack) and top[0].label:
             label_size = top[0].ylabel_size
-            room[0] = (room[0] - cls._text_width_pt(top[0].label, label_size)) / 2
+            room[0] = (room[0] - cls._text_width_pt(top[0].title, label_size)) / 2
             lift = 1.5 * label_size
         one_line = [f"{label} {count}" for label, count in counts]
         if all(
@@ -1423,6 +1425,13 @@ class OncoPlot(BasePlot):
                 key = id(t) if t.unit is None else t.unit
                 by_unit.setdefault(key, []).append(t)
             for same_unit in by_unit.values():
+                if len({t.scale for t in same_unit}) > 1:
+                    raise ValueError(
+                        f"BarTracks {[t.label for t in same_unit]} share "
+                        f"unit={same_unit[0].unit!r} but mix linear and log axes, so "
+                        "equal lengths would mean different values. Pass the same "
+                        "scale= to all of them, or give them different unit= values."
+                    )
                 shared = max(t._axis_max() for t in same_unit)
                 for t in same_unit:
                     t._shared_max = shared
