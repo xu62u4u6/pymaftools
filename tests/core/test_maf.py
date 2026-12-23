@@ -835,6 +835,27 @@ def test_variant_on_two_genes_is_one_mutation_in_sample_totals():
             )
 
 
+@pytest.mark.parametrize(
+    ("milder_class", "retained_class", "group"),
+    [
+        ("Splice_Region", "Missense_Mutation", "Missense"),
+        ("Splice_Region", "In_Frame_Del", "In-frame"),
+        ("Silent", "Splice_Region", "Splice"),
+        ("Missense_Mutation", "Splice_Site", "Splice"),
+    ],
+)
+def test_a_nonsynonymous_class_outranks_splice_region(
+    milder_class, retained_class, group
+):
+    maf = _event_rows(
+        {"Hugo_Symbol": "GENE1", "Variant_Classification": milder_class},
+        {"Hugo_Symbol": "GENE2", "Variant_Classification": retained_class},
+    )
+    for rows in (maf, MAF(maf.iloc[::-1])):
+        assert rows.counts_by_functional_group.loc["S1", group] == 1
+        assert rows.mutations_count["S1"] == 1
+
+
 def test_sample_totals_agree_with_the_tmb_audit():
     maf = _event_rows(
         {"Hugo_Symbol": "GENE1", "Chromosome": "chr1"},

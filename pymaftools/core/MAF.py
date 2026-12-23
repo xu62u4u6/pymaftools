@@ -105,6 +105,39 @@ _VARIANT_KEY = [
 """Columns that identify one variant in one sample, whatever gene annotates it."""
 
 
+def _less_damaging_copies(events: pd.DataFrame, key: pd.DataFrame) -> pd.Index:
+    """Return the index of rows to drop so that one row per ``key`` remains.
+
+    A nonsynonymous class is retained over any other, so ``Splice_Region``
+    cannot replace a ``Missense_Mutation`` although its group ranks higher.
+    Then the most damaging functional group wins, then an annotated class over a
+    missing or ``"Unknown"`` one. Remaining ties are broken by the class, the
+    gene and every other column as text, never by row order.
+    """
+    key = key[key.duplicated(keep=False)]
+    leading = [
+        column
+        for column in ("Variant_Classification", "Hugo_Symbol")
+        if column in events.columns
+    ]
+    others = sorted(set(events.columns) - set(leading), key=str)
+    text = events.loc[key.index, [*leading, *others]].astype(str)
+    ranking = [text[column] for column in text.columns]
+    if "Variant_Classification" in leading:
+        classes = events.loc[key.index, "Variant_Classification"]
+        unannotated = maf_io.missing_class_mask(classes) | classes.eq("Unknown")
+        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        ranking = [
+            ~text["Variant_Classification"].isin(MAF.nonsynonymous_types),
+            group.map(FUNCTIONAL_ORDER.index),
+            unannotated,
+            *ranking,
+        ]
+    ranked = pd.concat(ranking, axis=1, ignore_index=True)
+    ranked = ranked.sort_values(list(ranked.columns), kind="stable").index
+    return ranked[key.loc[ranked].duplicated(keep="first")]
+
+
 def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
     """Return the index of rows repeating a variant already represented.
 
@@ -137,23 +170,7 @@ def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
     key["Chromosome"] = chromosomes.map(
         {label: chromosome_name(label) for label in chromosomes.unique()}
     )
-
-    key = key[key.duplicated(keep=False)]
-    # Most damaging class first, then every column as text to break ties.
-    leading = [
-        column
-        for column in ("Variant_Classification", "Hugo_Symbol")
-        if column in events.columns
-    ]
-    others = sorted(set(events.columns) - set(leading), key=str)
-    text = events.loc[key.index, [*leading, *others]].astype(str)
-    ranking = [text[column] for column in text.columns]
-    if "Variant_Classification" in leading:
-        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
-        ranking.insert(0, group.map(FUNCTIONAL_ORDER.index))
-    ranked = pd.concat(ranking, axis=1, ignore_index=True)
-    ranked = ranked.sort_values(list(ranked.columns), kind="stable").index
-    return ranked[key.loc[ranked].duplicated(keep="first")]
+    return _less_damaging_copies(events, key)
 
 
 class MAF(pd.DataFrame):
@@ -367,8 +384,12 @@ class MAF(pd.DataFrame):
             problem found; ``"warn"`` loads the data unchanged and emits one
             warning; ``"off"`` only records problems in the report.
         deduplicate : bool, default False
-            Drop exact duplicate events (same sample, chromosome, gene,
-            positions and alleles) instead of reporting them as a problem.
+            Keep one row per event (same sample, chromosome, gene, positions
+            and alleles) instead of reporting duplicates as a problem. The row
+            with the most damaging ``Variant_Classification`` is kept, ranked as
+            in :meth:`calculate_tmb_audit`; ties are broken by row content,
+            never by row order. The report gives the number of dropped rows and
+            how many of them had another class than the row kept.
 
         Returns
         -------
@@ -458,9 +479,12 @@ class MAF(pd.DataFrame):
         event_keys = ["sample_ID", "Chromosome", *cls.index_col]
         if deduplicate:
             present_keys = [key for key in event_keys if key in maf.columns]
-            duplicated = maf.duplicated(subset=present_keys)
-            report.dropped_duplicate_rows = int(duplicated.sum())
-            maf = maf.loc[~duplicated]
+            dropped = _less_damaging_copies(maf, maf[present_keys])
+            report.dropped_duplicate_rows = len(dropped)
+            report.dropped_conflicting_class_rows = maf_io.count_class_conflicts(
+                maf, dropped, key_columns=present_keys
+            )
+            maf = maf.drop(index=dropped)
 
         maf_io.audit_events(
             maf,
@@ -829,10 +853,12 @@ class MAF(pd.DataFrame):
         Duplicates are removed after all event filters, so a variant counts
         when *any* of its annotation rows passes: a variant that is missense in
         one gene and silent in an overlapping gene is one nonsynonymous
-        mutation. Among passing rows the ledger retains the most damaging
-        functional group (``variant_groups.FUNCTIONAL_ORDER``), then the
-        alphabetically first ``Variant_Classification`` and ``Hugo_Symbol``,
-        then the remaining columns compared as text. The others are marked
+        mutation. Among passing rows the ledger retains a nonsynonymous class
+        (:attr:`MAF.nonsynonymous_types`) over any other, then the most damaging
+        functional group (``variant_groups.FUNCTIONAL_ORDER``), then an
+        annotated class over a missing one, then the alphabetically first
+        ``Variant_Classification`` and ``Hugo_Symbol``, then the remaining
+        columns compared as text. The others are marked
         ``"duplicate_event"``. Neither the count nor the retained row depends
         on input row order.
         """
@@ -1535,8 +1561,8 @@ class MAF(pd.DataFrame):
 
         Variants are counted once, as in :attr:`mutations_count`, so the groups
         of a sample sum to its ``mutations_count``. A variant whose rows
-        disagree on the class counts in its most damaging group (the first in
-        ``FUNCTIONAL_ORDER``), whatever the row order.
+        disagree on the class counts in the group of its most damaging row, as
+        ranked in :meth:`calculate_tmb_audit`, whatever the row order.
 
         Note: counts reflect *this MAF's* events. If the MAF was filtered (e.g.
         nonsynonymous-only) before conversion, the breakdown is of that subset.

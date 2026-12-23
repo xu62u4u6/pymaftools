@@ -135,6 +135,8 @@ class IngestReport:
     unassigned_gene_rows: int = 0
     duplicate_rows: int = 0
     dropped_duplicate_rows: int = 0
+    dropped_conflicting_class_rows: int = 0
+    """Dropped duplicates whose class differs from the row kept."""
     unknown_classifications: dict[str, int] = field(default_factory=dict)
     genome_builds: list[str] = field(default_factory=list)
     chromosome_styles: list[str] = field(default_factory=list)
@@ -391,6 +393,21 @@ def label_missing_classes(classes: pd.Series) -> pd.Series:
     return classes.astype(object).mask(missing, "Unknown")
 
 
+def count_class_conflicts(
+    events: pd.DataFrame, dropped: pd.Index, *, key_columns: Sequence[str]
+) -> int:
+    """Count ``dropped`` duplicates whose class differs from the row kept.
+
+    ``events`` still holds the dropped rows; ``key_columns`` identify one event.
+    """
+    if dropped.empty or "Variant_Classification" not in events.columns:
+        return 0
+    classes = label_missing_classes(events["Variant_Classification"])
+    event = events.groupby(list(key_columns), dropna=False, sort=False).ngroup()
+    kept_class = classes.drop(index=dropped).set_axis(event.drop(index=dropped))
+    return int(classes[dropped].ne(event[dropped].map(kept_class)).sum())
+
+
 def summarize_issues(report: IngestReport, *, deduplicate: bool) -> None:
     """Translate audit counts into human-readable issues and notes."""
     for original, canonical in report.renamed_columns.items():
@@ -411,10 +428,17 @@ def summarize_issues(report: IngestReport, *, deduplicate: bool) -> None:
             "in gene-level tables."
         )
     if report.dropped_duplicate_rows:
-        report.notes.append(
+        note = (
             f"dropped {report.dropped_duplicate_rows} duplicate event row(s) "
             "(same sample, gene, position and alleles)"
         )
+        if report.dropped_conflicting_class_rows:
+            note += (
+                f"; {report.dropped_conflicting_class_rows} had a different "
+                "Variant_Classification from the row kept, which is the most "
+                "damaging one"
+            )
+        report.notes.append(note)
     elif report.duplicate_rows and not deduplicate:
         report.issues.append(
             f"{report.duplicate_rows} duplicate event row(s) (same sample, "
