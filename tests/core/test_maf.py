@@ -1,10 +1,13 @@
 import gzip
+import itertools
 
 import pandas as pd
 import pytest
 
 from pymaftools.core.MAF import MAF
 from pymaftools.core.PivotTable import PivotTable
+from pymaftools.core.SampleManifest import SampleManifest
+from pymaftools.core.variant_groups import FUNCTIONAL_ORDER
 
 
 # Column header + a few data rows shared by every header-format variant below.
@@ -667,8 +670,6 @@ def test_filter_events_and_tmb_audit_qc_thresholds():
 
 
 def test_counts_by_functional_group_and_tmb_prefix_compat():
-    from pymaftools.core.variant_groups import FUNCTIONAL_ORDER
-
     maf = MAF(
         {
             "Hugo_Symbol": ["TP53", "KRAS", "EGFR", "TTN"],
@@ -774,3 +775,96 @@ def test_sliced_maf_does_not_resurrect_dropped_manifest_samples():
         gene_table = sub.to_gene_table()
     assert list(gene_table.columns) == ["A", "B"]
     assert gene_table.calculate_feature_frequency()["TP53"] == pytest.approx(0.5)
+
+
+# --------------------------------------------------------------------------
+# per-sample totals count a variant once (issue #91)
+# --------------------------------------------------------------------------
+
+
+def _event_rows(*rows: dict) -> MAF:
+    """One event per dict; unspecified fields describe the same variant in S1."""
+    base = {
+        "Hugo_Symbol": "GENE1",
+        "Chromosome": "chr1",
+        "Start_Position": 100,
+        "End_Position": 100,
+        "Reference_Allele": "C",
+        "Tumor_Seq_Allele1": "C",
+        "Tumor_Seq_Allele2": "T",
+        "Variant_Classification": "Missense_Mutation",
+        "sample_ID": "S1",
+    }
+    return MAF(pd.DataFrame([{**base, **row} for row in rows]))
+
+
+_TMB_COLUMNS = [f"tmb_{group}" for group in FUNCTIONAL_ORDER]
+
+
+@pytest.mark.filterwarnings("ignore:.*non-nonsynonymous events")
+def test_variant_on_two_genes_is_one_mutation_in_sample_totals():
+    maf = _event_rows(
+        {"Hugo_Symbol": "GENE1", "Variant_Classification": "Silent"},
+        {"Hugo_Symbol": "GENE2", "Variant_Classification": "Nonsense_Mutation"},
+        {"Hugo_Symbol": "GENE1", "Start_Position": 200},
+        {"Hugo_Symbol": "GENE1", "sample_ID": "S2"},
+    )
+
+    for order in itertools.permutations(range(len(maf))):
+        shuffled = MAF(maf.iloc[list(order)])
+        assert shuffled.mutations_count.to_dict() == {"S1": 2, "S2": 1}
+        groups = shuffled.counts_by_functional_group
+        assert groups.loc["S1"].to_dict() == {
+            **dict.fromkeys(FUNCTIONAL_ORDER, 0),
+            "Truncating": 1,
+            "Missense": 1,
+        }
+
+        table = shuffled.to_gene_table()
+        assert table.loc["GENE2", "S1"] == "Nonsense_Mutation"
+        assert table.loc["GENE1", "S1"] == "Multi_Hit"
+        for derived in (
+            table,
+            shuffled.to_variant_class_counts(),
+            shuffled.change_index_level().to_mutation_table(),
+        ):
+            metadata = derived.sample_metadata
+            assert metadata["mutations_count"].to_dict() == {"S1": 2, "S2": 1}
+            assert (
+                metadata[_TMB_COLUMNS].sum(axis=1).equals(metadata["mutations_count"])
+            )
+
+
+def test_sample_totals_agree_with_the_tmb_audit():
+    maf = _event_rows(
+        {"Hugo_Symbol": "GENE1", "Chromosome": "chr1"},
+        {"Hugo_Symbol": "GENE2", "Chromosome": "1"},
+        {"Hugo_Symbol": "GENE1", "Tumor_Seq_Allele2": "G"},
+        {"Hugo_Symbol": "GENE1", "Chromosome": "chr2"},
+    )
+    manifest = SampleManifest(
+        pd.DataFrame(
+            {"patient_id": ["P1"], "eligible": True, "callable_mb": 30.0},
+            index=["S1"],
+        )
+    )
+
+    audited = maf.calculate_tmb_audit(manifest).summary["mutation_count"]
+
+    assert maf.mutations_count.to_dict() == audited.to_dict() == {"S1": 3}
+
+
+def test_sample_totals_count_every_row_without_a_complete_identity():
+    """Such rows cannot be recognised as repeats, and counting must not raise."""
+    maf = _event_rows(
+        {"Hugo_Symbol": "GENE1"},
+        {"Hugo_Symbol": "GENE2"},
+        {"Hugo_Symbol": "GENE1", "Chromosome": None},
+        {"Hugo_Symbol": "GENE2", "Chromosome": None},
+    )
+    assert maf.mutations_count.to_dict() == {"S1": 3}
+    assert maf.tmb_by_functional_group.loc["S1", "tmb_Missense"] == 3
+
+    without_chromosome = MAF(maf.drop(columns="Chromosome"))
+    assert without_chromosome.mutations_count.to_dict() == {"S1": 4}
+    assert without_chromosome.tmb_by_functional_group.loc["S1", "tmb_Missense"] == 4

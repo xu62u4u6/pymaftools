@@ -76,6 +76,11 @@ Inspecting the structure
    table.sample_metadata.head()      # per-sample annotations (TMB, subtype, ...)
    table.sample_metadata["mutations_count"]   # added by to_gene_table
 
+``mutations_count`` and the per-group ``tmb_*`` columns count each variant of a
+sample once. A variant annotated to two overlapping genes marks both genes as
+mutated in the table, adds one to the sample total, and is counted in the group
+of its most damaging annotation.
+
 Persistence
 -----------
 

@@ -1485,17 +1485,42 @@ class MAF(pd.DataFrame):
         maf.index = _composite_index(maf, index_col)
         return maf
 
+    def _events_counted_once(self) -> pd.DataFrame:
+        """Rows behind the per-sample totals: one per variant and sample.
+
+        Repeats are the ones :meth:`calculate_tmb_audit` recognises. A row
+        without a complete variant identity cannot be recognised as a repeat
+        and is kept.
+        """
+        columns = [
+            column
+            for column in (*_VARIANT_KEY, "Variant_Classification")
+            if column in self.columns
+        ]
+        events = pd.DataFrame(self)[columns].reset_index(drop=True)
+        if not set(_VARIANT_KEY).issubset(columns):
+            return events
+        identified = events.dropna(subset=_VARIANT_KEY)
+        return events.drop(index=_repeated_variant_rows(identified))
+
     @property
     def mutations_count(self) -> pd.Series:
         """
         Count the number of mutations per sample.
+
+        A variant listed in several rows of one sample (annotated to several
+        genes or transcripts) counts once, by the identity
+        :meth:`calculate_tmb_audit` uses: ``sample_ID``, ``Chromosome``,
+        ``Start_Position``, ``Reference_Allele`` and ``Tumor_Seq_Allele2``.
+        Rows where one of these is missing cannot be recognised as repeats, so
+        each of them counts; so does every row when a whole column is absent.
 
         Returns
         -------
         pd.Series
             Series indexed by sample ID with mutation counts as values.
         """
-        return self.groupby(self.sample_ID).size()
+        return self._events_counted_once().groupby("sample_ID").size()
 
     # Prefix for the per-functional-group mutation-count columns stored in sample_metadata.
     TMB_PREFIX = "tmb_"
@@ -1508,6 +1533,11 @@ class MAF(pd.DataFrame):
         (``core.variant_groups.FUNCTIONAL_GROUP``) and counts raw mutations per
         sample per group (integer counts, *not* per-Mb TMB).
 
+        Variants are counted once, as in :attr:`mutations_count`, so the groups
+        of a sample sum to its ``mutations_count``. A variant whose rows
+        disagree on the class counts in its most damaging group (the first in
+        ``FUNCTIONAL_ORDER``), whatever the row order.
+
         Note: counts reflect *this MAF's* events. If the MAF was filtered (e.g.
         nonsynonymous-only) before conversion, the breakdown is of that subset.
 
@@ -1515,11 +1545,12 @@ class MAF(pd.DataFrame):
         -------
         pd.DataFrame
             Indexed by sample ID; columns in ``FUNCTIONAL_ORDER``
-            (``Truncating``, ``Splice``, ``Inframe``, ``Missense``, ``Silent``,
+            (``Truncating``, ``Splice``, ``Missense``, ``In-frame``, ``Silent``,
             ``Other``), integer counts.
         """
-        groups = self.Variant_Classification.map(FUNCTIONAL_GROUP).fillna("Other")
-        return pd.crosstab(self.sample_ID, groups).reindex(
+        events = self._events_counted_once()
+        groups = events["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        return pd.crosstab(events["sample_ID"], groups).reindex(
             columns=FUNCTIONAL_ORDER, fill_value=0
         )
 
