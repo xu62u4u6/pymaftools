@@ -180,8 +180,6 @@ def to_h5(
             value_scale = getattr(table, "value_scale", None)
             if value_scale is not None:
                 meta_payload["value_scale"] = [value_scale]
-            if getattr(table, "_classes_collapsed", False):
-                meta_payload["classes_collapsed"] = [True]
             if hasattr(table, "_encoding_schema"):
                 for key, value in table._encoding_schema().items():
                     meta_payload[key] = [value]
@@ -287,8 +285,6 @@ def read_h5(table_cls, base_table_cls, h5_path: str | Path):
     table = resolved_table_cls(data)
     if saved_value_scale is not None and hasattr(table, "value_scale"):
         table.value_scale = saved_value_scale
-    if "classes_collapsed" in table_metadata.columns:
-        table._classes_collapsed = bool(table_metadata["classes_collapsed"].iloc[0])
     table.sample_metadata = sample_metadata.reindex(table.columns)
     table.feature_metadata = feature_metadata.reindex(table.index)
     if sample_manifest_frame is not None:

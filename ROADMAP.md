@@ -159,10 +159,10 @@ global threshold until low-coverage, high-risk modules improve.
   `TRUNCATING_CLASSES`; `FUNCTIONAL_GROUP` keeps splice variants apart because
   the consequence plots show them separately.
 - A class outside the mapping becomes `Other` with a warning, never wild type:
-  dropping it would lower the reported mutation frequency. Tables remember that
-  they are collapsed (also in HDF5), so an oncoplot colours every group. Only
-  `PivotTable.merge()` drops that flag; the default group names still identify
-  a merged table, a mapping made only of custom names does not.
+  dropping it would lower the reported mutation frequency.
+- `MainMatrixTrack` gives every class its colour map does not name a colour and
+  a legend entry, for raw and collapsed tables alike. Only the copy-number map
+  (`cmap="cnv"`) may leave labels white: it omits the neutral state on purpose.
 
 ## Shipped in 0.5.0
 

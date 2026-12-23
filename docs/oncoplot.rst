@@ -55,6 +55,10 @@ not contain callable-territory metadata and therefore must not display TMB:
 The explicit 20-gene subset keeps the first plot readable without changing the
 full ``table`` used for downstream analysis.
 
+Every mutated cell gets a colour and a legend entry, including classes outside
+the colour map such as ``Silent`` or ``Splice_Region``. To leave those out, build
+the table from ``maf.filter_maf(MAF.nonsynonymous_types)``.
+
 .. note::
 
    ``main()`` registers the matrix but draws nothing on its own — ``render()`` is

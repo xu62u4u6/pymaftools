@@ -20,12 +20,6 @@ class SmallVariationTable(PivotTable):
     pandas operations return SmallVariationTable objects.
     """
 
-    _metadata = [*PivotTable._metadata, "_classes_collapsed"]
-
-    # Set by collapse_classes(): cells hold group names, which a plot must
-    # colour even when its colour map does not name them.
-    _classes_collapsed = False
-
     @property
     def plot(self) -> "SmallVariationTablePlot":
         """Access mutation-specific plotting plus the shared plotters."""
@@ -144,7 +138,6 @@ class SmallVariationTable(PivotTable):
                     index=result.index, columns=result.columns
                 )
             )
-        self._carry_subclass_metadata(result)
         result._validate_metadata()
         return result
 
@@ -241,6 +234,5 @@ class SmallVariationTable(PivotTable):
             observation_mask=self.observation_mask,
             sample_manifest=self.sample_manifest,
         )
-        collapsed._classes_collapsed = True
         _carry_inputs_attr(self, collapsed)
         return collapsed

@@ -25,7 +25,6 @@ from matplotlib.axes import Axes
 from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.patches import Rectangle
 
-from ..core.class_counts import COLLAPSED_GROUP
 from .ColorManager import ColorManager
 
 
@@ -165,13 +164,7 @@ class MainMatrixTrack(Track):
         show_all_categories: bool = False,
     ) -> None:
         self.table = table
-        # An "Unknown" mutation must never be drawn as wild-type, even when the
-        # caller's colormap does not name it.
-        if "Unknown" not in cmap_dict and table.eq("Unknown").to_numpy().any():
-            cmap_dict = cmap_dict | {
-                "Unknown": ColorManager.NONSYNONYMOUS_CMAP["Unknown"]
-            }
-        self.cmap_dict = self._colour_collapsed_groups(table, cmap_dict)
+        self.cmap_dict = self._colour_every_class(table, cmap_dict)
         self.linecolor = linecolor
         self.linewidths = linewidths
         self.show_frame = show_frame
@@ -183,31 +176,22 @@ class MainMatrixTrack(Track):
         mask = getattr(table, "observation_mask", None)
         self.observed = None if mask is None else mask.to_frame()
 
-    @staticmethod
-    def _colour_collapsed_groups(table: pd.DataFrame, cmap_dict: dict) -> dict:
-        """Add colours for ``collapse_classes()`` groups that ``cmap_dict`` does
-        not name, so none is drawn white like wild type. Tables of raw variant
-        classes keep ``cmap_dict`` as it is."""
-        present = set(pd.unique(table.to_numpy().ravel()))
-        # merge() returns a table without the flag; the default group names, which
-        # no raw class uses, still identify it.
-        if not (
-            getattr(table, "_classes_collapsed", False)
-            or present & set(COLLAPSED_GROUP.values())
-        ):
+    @classmethod
+    def _colour_every_class(cls, table: pd.DataFrame, cmap_dict: dict) -> dict:
+        """Extend ``cmap_dict`` with the classes in ``table`` it does not name.
+
+        A mutated cell without a colour would be drawn white, exactly like wild
+        type. Blank cells and numbers are not class names, and the copy-number
+        map leaves the neutral state out on purpose.
+        """
+        if cmap_dict.keys() == ColorManager.CNV_CMAP.keys():
             return cmap_dict
-        unnamed = sorted(
+        classes = [
             label
-            for label in present - cmap_dict.keys()
-            if isinstance(label, str) and label
-        )
-        palette = ColorManager().generate_categorical_cmap(
-            pd.Series(unnamed, dtype=object), default_palette="Set2"
-        )
-        return cmap_dict | {
-            label: ColorManager.COLLAPSED_CMAP.get(label, palette[label])
-            for label in unnamed
-        }
+            for label in pd.unique(table.to_numpy().ravel())
+            if isinstance(label, (str, bool, np.bool_)) and label not in cls._WILDTYPE
+        ]
+        return ColorManager().extend_cmap(cmap_dict, classes)
 
     def render(self, ax: Axes) -> Axes:
         _fig, ax, _legend_info = draw_categorical_heatmap(
