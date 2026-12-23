@@ -1946,23 +1946,44 @@ class PivotTable(pd.DataFrame):
         Parameters
         ----------
         freq : bool, default True
-            If True, normalize by sample count to get frequencies.
+            If True, divide each count by the number of samples that could
+            show the co-occurrence. Without an
+            :class:`~pymaftools.core.ObservationMask` that is every sample.
+            With one, it is the number of samples observed for *both* features;
+            a pair with no jointly observed sample is NaN.
             If False, return raw co-occurrence counts.
 
         Returns
         -------
         CooccurrenceMatrix
-            Matrix showing feature co-occurrence patterns.
+            Matrix showing feature co-occurrence patterns. For frequencies of a
+            masked table, ``jointly_observed`` holds the per-pair denominators.
+
+        Raises
+        ------
+        ValueError
+            If ``freq=True`` and the attached mask is misaligned with the table
+            or marks a present event as unobserved.
         """
         from .PairwiseMatrix import CooccurrenceMatrix
 
         table = self.to_binary_table()
         matrix = table.astype(int)
         cooccur_matrix = matrix.dot(matrix.T)
-        if freq:
-            cooccur_matrix = cooccur_matrix / matrix.shape[1]
+        if not freq:
+            return CooccurrenceMatrix(cooccur_matrix)
+        if self.observation_mask is None:
+            return CooccurrenceMatrix(cooccur_matrix / matrix.shape[1])
 
-        return CooccurrenceMatrix(cooccur_matrix)
+        # Validates alignment and rejects present events marked unobserved.
+        self.observation_mask.calculate_feature_frequency(table)
+        observed = self.observation_mask.to_frame().astype(int)
+        jointly_observed = observed.dot(observed.T)
+        frequency = CooccurrenceMatrix(
+            cooccur_matrix / jointly_observed.where(jointly_observed > 0)
+        )
+        frequency.jointly_observed = jointly_observed
+        return frequency
 
     def to_binary_table(
         self,

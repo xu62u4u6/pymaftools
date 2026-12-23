@@ -46,6 +46,15 @@ class CooccurrenceMatrix(PairwiseMatrix):
     co-occurrence frequency or count between feature *i* and feature *j*.
     """
 
+    # Not in ``attrs``: pandas compares attrs with ``==`` when it concatenates
+    # (including to print a truncated frame), which raises for a DataFrame value.
+    _metadata = ["jointly_observed"]
+
+    jointly_observed: pd.DataFrame | None = None
+    """Samples observed for both features of each pair, i.e. the frequency
+    denominators. ``None`` when the source table had no ``ObservationMask`` (the
+    denominator is then every sample) or for raw counts."""
+
     @property
     def _constructor(self) -> type[CooccurrenceMatrix]:
         return CooccurrenceMatrix

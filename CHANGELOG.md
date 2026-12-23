@@ -283,6 +283,11 @@ removal release.
   tested only on jointly observed samples, pairs without any are reported as
   untested and excluded from FDR, and present events marked unobserved are
   rejected (#18).
+* `to_cooccur_matrix()` divides by the samples observed for *both* genes when
+  the table carries an `ObservationMask`, instead of by every sample; pairs
+  never observed together are `NaN`, contradictory masks raise, and the
+  denominators are in `result.jointly_observed`. Tables without a mask are
+  unchanged.
 * `mutation_enrichment_test()` returns an empty result with the full column
   schema for zero-feature tables instead of raising `KeyError` (#19).
 * With `method="chi2"`, enrichment marks zero-margin contingency tables as
