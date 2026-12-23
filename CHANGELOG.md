@@ -143,10 +143,13 @@ removal release.
   (and `table.plot.somatic_interactions(...)`) replaces Fisher's exact test
   with a Mantel-Haenszel test over mutation-burden quantiles and/or a
   `sample_metadata` column. Burden is `sample_metadata["mutations_count"]` when
-  present, so it survives feature subsetting. On 846 TCGA lung samples the top
-  15 genes go from 102/105 significant co-occurrences (Fisher) to 10/105
-  (burden quartiles) and 3/105 (plus LUAD/LUSC). Default calls are unchanged;
-  results gain `test_method` and `n_strata` columns.
+  present, so it survives feature subsetting. Samples with equal burden always
+  share a stratum, so results do not depend on sample order; when ties leave
+  fewer strata than requested, a warning is issued and provenance records both
+  numbers. On 846 TCGA lung samples, 102 of the 105 pairs among the top 15
+  genes are significant with Fisher's test, 10 with burden quartiles, and none
+  with burden quartiles plus LUAD/LUSC (lowest FDR 0.0501). Default calls are
+  unchanged; results gain `test_method` and `n_strata` columns.
 
 ### 🧩 Cohort access and per-class counts
 
@@ -284,6 +287,13 @@ removal release.
 * MAF-to-gene-table conversion scales without repeated frame concatenation.
 * TMB duplicate removal occurs after scientific event filters, making results
   independent of input-row order.
+* **Audited TMB identifies a variant by sample, chromosome, position and
+  alleles, not by gene.** `MAF.calculate_tmb_audit()` counted a variant twice
+  when it was annotated to two genes, and merged variants on different
+  chromosomes that shared gene, coordinates and alleles. `chr1` and `1` now
+  match; the retained annotation (most damaging first) does not depend on row
+  order. A missing `Chromosome` column or missing identity values raise unless
+  `deduplicate=False`.
 * Plot saving accepts `str` and `os.PathLike` destinations.
 * Complete sample universes are enforced before patient-level enrichment.
 * Somatic interaction FDR has an explicit undirected hypothesis family: each
@@ -293,6 +303,11 @@ removal release.
   tested only on jointly observed samples, pairs without any are reported as
   untested and excluded from FDR, and present events marked unobserved are
   rejected (#18).
+* `to_cooccur_matrix()` divides by the samples observed for *both* genes when
+  the table carries an `ObservationMask`, instead of by every sample; pairs
+  never observed together are `NaN`, contradictory masks raise, and the
+  denominators are in `result.jointly_observed`. Tables without a mask are
+  unchanged.
 * `mutation_enrichment_test()` returns an empty result with the full column
   schema for zero-feature tables instead of raising `KeyError` (#19).
 * With `method="chi2"`, enrichment marks zero-margin contingency tables as

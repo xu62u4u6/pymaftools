@@ -1,5 +1,7 @@
 """Scientific-context tests for explicit samples and observation states."""
 
+import itertools
+
 import pandas as pd
 import pytest
 
@@ -31,6 +33,7 @@ def _maf(sample_id: str = "S1") -> MAF:
     frame = pd.DataFrame(
         {
             "Hugo_Symbol": ["TP53"],
+            "Chromosome": ["chr17"],
             "Start_Position": [100],
             "End_Position": [100],
             "Reference_Allele": ["C"],
@@ -526,3 +529,119 @@ def test_gene_level_rejects_site_event_marked_unobserved():
 
     with pytest.raises(ValueError, match="present event"):
         table.to_gene_level()
+
+
+# --- TMB variant identity ---------------------------------------------------
+
+
+def _single_sample_manifest(samples=("S1",)):
+    return SampleManifest(
+        pd.DataFrame(
+            {
+                "patient_id": [f"P{i}" for i in range(len(samples))],
+                "eligible": True,
+                "callable_mb": 1.0,
+            },
+            index=list(samples),
+        )
+    )
+
+
+def _variant_rows(*rows):
+    """Build a MAF from per-row overrides of one S1 chr1:100 C>T missense event."""
+    base = {
+        "Hugo_Symbol": "GENE1",
+        "Chromosome": "chr1",
+        "Start_Position": 100,
+        "End_Position": 100,
+        "Reference_Allele": "C",
+        "Tumor_Seq_Allele1": "C",
+        "Tumor_Seq_Allele2": "T",
+        "Variant_Classification": "Missense_Mutation",
+        "sample_ID": "S1",
+    }
+    return MAF(pd.DataFrame([{**base, **row} for row in rows]))
+
+
+def test_tmb_counts_variant_annotated_to_two_genes_once():
+    maf = _variant_rows({"Hugo_Symbol": "GENE1"}, {"Hugo_Symbol": "GENE2"})
+
+    audit = maf.calculate_tmb_audit(_single_sample_manifest())
+
+    assert audit.summary.loc["S1", "mutation_count"] == 1
+    assert audit.exclusion_counts().to_dict() == {"duplicate_event": 1}
+    raw = maf.calculate_tmb_audit(_single_sample_manifest(), deduplicate=False)
+    assert raw.summary.loc["S1", "mutation_count"] == 2
+
+
+def test_tmb_keeps_same_position_on_different_chromosomes():
+    maf = _variant_rows({"Chromosome": "chr1"}, {"Chromosome": "chr2"})
+
+    audit = maf.calculate_tmb_audit(_single_sample_manifest())
+
+    assert audit.summary.loc["S1", "mutation_count"] == 2
+
+
+def test_tmb_keeps_same_variant_in_different_samples_and_alleles():
+    maf = _variant_rows({}, {"sample_ID": "S2"}, {"Tumor_Seq_Allele2": "G"})
+
+    audit = maf.calculate_tmb_audit(_single_sample_manifest(("S1", "S2")))
+
+    assert audit.summary["mutation_count"].to_dict() == {"S1": 2, "S2": 1}
+
+
+def test_tmb_treats_chr_prefix_as_the_same_chromosome():
+    maf = _variant_rows({"Chromosome": "chr1"}, {"Chromosome": "1"})
+
+    audit = maf.calculate_tmb_audit(_single_sample_manifest())
+
+    assert audit.summary.loc["S1", "mutation_count"] == 1
+    # The ledger keeps the input spelling.
+    assert audit.events["Chromosome"].tolist() == ["chr1", "1"]
+
+
+def test_tmb_retained_annotation_does_not_depend_on_row_order():
+    maf = _variant_rows(
+        {"Hugo_Symbol": "GENE_S", "Variant_Classification": "Silent"},
+        {"Hugo_Symbol": "GENE_M", "Variant_Classification": "Missense_Mutation"},
+        {"Hugo_Symbol": "GENE_Z", "Variant_Classification": "Nonsense_Mutation"},
+        {"Hugo_Symbol": "GENE_N", "Variant_Classification": "Nonsense_Mutation"},
+    )
+    maf["t_depth"] = [10, 20, 30, 40]
+
+    for order in itertools.permutations(range(4)):
+        shuffled = MAF(maf.iloc[list(order)])
+        for classes, expected_gene in [
+            (None, "GENE_N"),
+            (MAF.nonsynonymous_types, "GENE_N"),
+            (["Missense_Mutation", "Silent"], "GENE_M"),
+            (["Silent"], "GENE_S"),
+        ]:
+            audit = shuffled.calculate_tmb_audit(
+                _single_sample_manifest(), variant_classifications=classes
+            )
+            assert audit.included_events()["Hugo_Symbol"].tolist() == [expected_gene]
+
+
+def test_tmb_tied_annotations_are_resolved_by_remaining_columns():
+    maf = _variant_rows({"Transcript_ID": "T2"}, {"Transcript_ID": "T1"})
+
+    for rows in (maf, MAF(maf.iloc[::-1])):
+        audit = rows.calculate_tmb_audit(_single_sample_manifest())
+        assert audit.included_events()["Transcript_ID"].tolist() == ["T1"]
+
+
+def test_tmb_without_chromosome_fails_loud():
+    maf = MAF(_variant_rows({}).drop(columns="Chromosome"))
+
+    with pytest.raises(ValueError, match=r"\['Chromosome'\].*deduplicate=False"):
+        maf.calculate_tmb_audit(_single_sample_manifest())
+    audit = maf.calculate_tmb_audit(_single_sample_manifest(), deduplicate=False)
+    assert audit.summary.loc["S1", "mutation_count"] == 1
+
+
+def test_tmb_with_missing_variant_identity_fails_loud():
+    maf = _variant_rows({"Chromosome": None}, {"Chromosome": None})
+
+    with pytest.raises(ValueError, match=r"2 event\(s\).*Chromosome"):
+        maf.calculate_tmb_audit(_single_sample_manifest())

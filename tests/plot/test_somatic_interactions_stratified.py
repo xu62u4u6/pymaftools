@@ -1,5 +1,7 @@
 """Burden- and subtype-stratified somatic interactions (Mantel-Haenszel)."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -117,3 +119,98 @@ def test_burden_uses_mutations_count_so_feature_subsets_keep_full_burden():
     # Burden still separates the two groups, so the confounded pair is null.
     assert stats.iloc[0]["n_strata"] == 2
     assert stats.iloc[0]["odds_ratio"] == pytest.approx(1.0)
+
+
+# --- tied burdens -----------------------------------------------------------
+
+
+def _with_burden(table: SmallVariationTable, burden) -> SmallVariationTable:
+    table.sample_metadata["mutations_count"] = list(burden)
+    return table
+
+
+def _pair_table(burden) -> SmallVariationTable:
+    """GENE_A and GENE_B on ``len(burden)`` samples with the given burdens."""
+    n = len(burden)
+    rows = {
+        "GENE_A": [i % 3 == 0 for i in range(n)],
+        "GENE_B": [i % 4 < 2 for i in range(n)],
+    }
+    values = pd.DataFrame(rows, index=[f"S{i:03d}" for i in range(n)]).T
+    return _with_burden(
+        SmallVariationTable(values.replace({True: "Missense_Mutation"})), burden
+    )
+
+
+def _by_pair(stats: pd.DataFrame) -> pd.DataFrame:
+    return stats.set_index(["gene1", "gene2"]).sort_index()
+
+
+def _parameters(stats: pd.DataFrame) -> dict:
+    return stats.attrs["pymaftools_provenance"]["parameters"]
+
+
+def test_burden_strata_do_not_depend_on_sample_order():
+    # Burdens 1-4, 30 samples each except burden 2 (10): every median/quartile
+    # edge falls inside a block of tied samples.
+    burden = [1] * 30 + [2] * 10 + [3] * 30 + [4] * 30
+    table = _pair_table(burden)
+    expected = _by_pair(table.somatic_interactions(top=2, burden_strata=2))
+
+    rng = np.random.default_rng(0)
+    orders = [list(table.columns[::-1])]
+    orders += [list(rng.permutation(table.columns)) for _ in range(5)]
+    for order in orders:
+        shuffled = table.subset(samples=order)
+        actual = _by_pair(shuffled.somatic_interactions(top=2, burden_strata=2))
+        pd.testing.assert_frame_equal(actual, expected)
+
+
+def test_samples_with_equal_burden_share_a_stratum():
+    from pymaftools.plot.wes import _interaction_strata
+
+    burden = [1] * 30 + [2] * 10 + [3] * 30 + [4] * 30
+    table = _pair_table(burden)
+    present = pd.DataFrame(table.to_binary_table()).astype(bool)
+    strata = _interaction_strata(table, present, present | True, 2, None)[0]
+
+    labels_per_burden = strata.groupby(np.array(burden)).nunique()
+    assert labels_per_burden.eq(1).all()
+    assert strata.nunique() == 2
+
+
+def test_fewer_burden_strata_than_requested_warns_and_is_recorded():
+    # More than half of the samples have burden 1: the lower quartile edges merge.
+    table = _pair_table([1] * 60 + list(range(2, 42)))
+
+    with pytest.warns(UserWarning, match="burden_strata=4 .* only 2") as caught:
+        stats = table.somatic_interactions(top=2, burden_strata=4)
+
+    assert caught[0].filename == __file__
+    assert _parameters(stats)["burden_strata"] == 4
+    assert _parameters(stats)["burden_strata_actual"] == 2
+    assert stats.iloc[0]["n_strata"] == 2
+
+
+def test_full_number_of_burden_strata_does_not_warn():
+    table = _pair_table(range(100))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        stats = table.somatic_interactions(top=2, burden_strata=4)
+
+    assert _parameters(stats)["burden_strata_actual"] == 4
+
+
+@pytest.mark.parametrize("burden", [[5] * 100, [5] * 99 + [9]])
+def test_single_burden_stratum_warns_that_burden_is_not_adjusted(burden):
+    table = _pair_table(burden)
+
+    with pytest.warns(UserWarning, match="not adjusted for mutation burden"):
+        stats = table.somatic_interactions(top=2, burden_strata=4)
+
+    row = stats.iloc[0]
+    assert row["tested"]
+    assert row["n_strata"] == 1
+    assert row["both_mutated"] + row["gene1_only"] + row["gene2_only"] > 0
+    assert _parameters(stats)["burden_strata_actual"] == 1

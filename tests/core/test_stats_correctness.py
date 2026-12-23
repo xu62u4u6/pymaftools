@@ -313,3 +313,81 @@ def test_enrichment_reports_reason_for_below_minimum_rows():
     result = table.mutation_enrichment_test("group", "A", "B", minimum_mutations=2)
 
     assert result.loc["G", "not_tested_reason"] == "below_minimum_mutations"
+
+
+# --- co-occurrence frequency denominators -----------------------------------
+
+
+def _partially_observed_pair() -> tuple[PivotTable, pd.DataFrame]:
+    """10 samples; A and B are both observed in S0-S3 and co-mutated in S0-S1."""
+    samples = [f"S{i}" for i in range(10)]
+    values = pd.DataFrame(False, index=["A", "B", "C"], columns=samples)
+    values.loc[["A", "B"], ["S0", "S1"]] = True
+    values.loc["A", "S5"] = True
+    observed = pd.DataFrame(False, index=values.index, columns=samples)
+    observed.loc["A", samples[:7]] = True
+    observed.loc["B", samples[:4] + samples[7:]] = True
+    return PivotTable(values), observed
+
+
+def test_cooccurrence_frequency_uses_jointly_observed_samples():
+    table, observed = _partially_observed_pair()
+    masked = table.with_scientific_context(observation_mask=ObservationMask(observed))
+
+    frequency = masked.to_cooccur_matrix()
+
+    assert frequency.loc["A", "B"] == pytest.approx(0.5)  # 2 / 4, not 2 / 10
+    assert frequency.loc["B", "A"] == pytest.approx(0.5)
+    # The diagonal is the per-gene observed frequency.
+    diagonal = pd.Series({gene: frequency.loc[gene, gene] for gene in ["A", "B"]})
+    pd.testing.assert_series_equal(
+        diagonal,
+        ObservationMask(observed).calculate_feature_frequency(table)[["A", "B"]],
+        check_names=False,
+    )
+    # C was never observed: no denominator, so no frequency.
+    assert frequency.loc["C"].isna().all()
+    assert frequency["C"].isna().all()
+    expected = [[7, 4, 0], [4, 7, 0], [0, 0, 0]]
+    assert frequency.jointly_observed.to_numpy().tolist() == expected
+    assert list(frequency.jointly_observed.index) == ["A", "B", "C"]
+
+
+def test_cooccurrence_without_mask_is_unchanged():
+    table, observed = _partially_observed_pair()
+
+    frequency = table.to_cooccur_matrix()
+    counts = table.to_cooccur_matrix(freq=False)
+
+    assert frequency.to_numpy().tolist() == [[0.3, 0.2, 0], [0.2, 0.2, 0], [0, 0, 0]]
+    assert counts.to_numpy().tolist() == [[3, 2, 0], [2, 2, 0], [0, 0, 0]]
+    assert frequency.jointly_observed is None
+    # Raw counts do not depend on the mask; a full mask equals no mask.
+    masked = table.with_scientific_context(observation_mask=ObservationMask(observed))
+    pd.testing.assert_frame_equal(masked.to_cooccur_matrix(freq=False), counts)
+    full = table.with_scientific_context(
+        observation_mask=ObservationMask.fully_observed(table)
+    )
+    pd.testing.assert_frame_equal(full.to_cooccur_matrix(), frequency)
+
+
+def test_cooccurrence_rejects_present_event_marked_unobserved():
+    table, observed = _partially_observed_pair()
+    observed.loc["A", "S0"] = False
+    masked = table.with_scientific_context(observation_mask=ObservationMask(observed))
+
+    with pytest.raises(ValueError, match="present event"):
+        masked.to_cooccur_matrix()
+
+
+def test_large_masked_cooccurrence_keeps_denominators_and_prints():
+    genes = [f"G{i}" for i in range(80)]
+    table = PivotTable(pd.DataFrame(True, index=genes, columns=["S1", "S2"]))
+    masked = table.with_scientific_context(
+        observation_mask=ObservationMask.fully_observed(table)
+    )
+
+    frequency = masked.to_cooccur_matrix()
+
+    assert "G79" in repr(frequency)
+    assert (frequency.copy().jointly_observed == 2).all().all()
