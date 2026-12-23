@@ -328,3 +328,23 @@ def test_pivot_stats_plot_save_summary_reports_domain_metadata(table, tmp_path):
         json.loads(int_out.with_suffix(".json").read_text())["plot_type"]
         == "somatic_interactions"
     )
+
+
+# --- VariantClassCountTable codes ------------------------------------------
+
+
+def test_class_count_codes_refuse_numeric_use_and_name_the_fix():
+    """Bit-packed codes look like integers; summing them used to succeed."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        maf = load_example_maf()
+    codes = maf.filter_maf(MAF.nonsynonymous_types).to_variant_class_counts()
+
+    with pytest.raises(TypeError) as info:
+        codes.sum(axis=1)
+    message = str(info.value)
+    assert "sum()" in message  # what failed
+    assert "bit-packed" in message  # why
+    assert "table.to_binary_table().sum(" in message  # the fixing call
+    # The suggested call works and gives the per-gene mutated-sample count.
+    assert codes.to_binary_table().sum(axis=1).max() >= 1

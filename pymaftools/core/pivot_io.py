@@ -180,6 +180,9 @@ def to_h5(
             value_scale = getattr(table, "value_scale", None)
             if value_scale is not None:
                 meta_payload["value_scale"] = [value_scale]
+            if hasattr(table, "_encoding_schema"):
+                for key, value in table._encoding_schema().items():
+                    meta_payload[key] = [value]
             table_metadata = pd.DataFrame(meta_payload)
             store.put("table_metadata", table_metadata)
             store.put("data", pd.DataFrame(table_to_save))
@@ -191,6 +194,28 @@ def to_h5(
                 store.put("observation_mask", table_to_save.observation_mask.to_frame())
 
     print(f"[PivotTable] saved to {h5_path}")
+
+
+def check_encoding_schema(table_cls, saved: dict, *, source: str) -> None:
+    """Verify a saved encoded table's bit layout before its codes are decoded.
+
+    ``saved`` holds the stored metadata fields (``encoding_version``,
+    ``class_slots_json``). Raises when an encoded class lacks a matching
+    schema, or when encoded codes would be read into a non-encoded class.
+    """
+    if hasattr(table_cls, "_check_encoding_schema"):
+        table_cls._check_encoding_schema(
+            saved.get("encoding_version"),
+            saved.get("class_slots_json"),
+            source=source,
+        )
+    elif saved.get("encoding_version"):
+        raise ValueError(
+            f"{source} holds bit-encoded {saved.get('class_name', 'table')} "
+            f"codes; {table_cls.__name__} would read them as plain numbers. "
+            "Load it with PivotTable.read_h5() or "
+            "VariantClassCountTable.read_h5()."
+        )
 
 
 def read_sqlite(table_cls, db_path: str):
@@ -239,6 +264,7 @@ def read_h5(table_cls, base_table_cls, h5_path: str | Path):
 
         resolved_table_cls = table_cls
         saved_value_scale = None
+        table_metadata = pd.DataFrame()
         if "/table_metadata" in keys:
             table_metadata = store.get("table_metadata")
             if table_cls is base_table_cls and "class_name" in table_metadata.columns:
@@ -251,6 +277,11 @@ def read_h5(table_cls, base_table_cls, h5_path: str | Path):
                 if pd.notna(raw_scale):
                     saved_value_scale = str(raw_scale)
 
+    check_encoding_schema(
+        resolved_table_cls,
+        {key: table_metadata[key].iloc[0] for key in table_metadata.columns},
+        source=f"HDF5 file '{h5_path}'",
+    )
     table = resolved_table_cls(data)
     if saved_value_scale is not None and hasattr(table, "value_scale"):
         table.value_scale = saved_value_scale

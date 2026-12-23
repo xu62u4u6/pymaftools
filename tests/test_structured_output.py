@@ -550,3 +550,33 @@ def test_read_sample_list_plain_and_explicit_column(tmp_path):
     assert read_sample_list(str(table), "barcode") == ["B1", "B2"]
     with pytest.raises(ValueError, match="not in the header"):
         read_sample_list(str(table), "missing")
+
+
+# --- VariantClassCountTable: provenance and JSON ---------------------------
+
+
+def test_variant_class_counts_keep_input_fingerprint(maf):
+    table = maf.filter_maf(MAF.nonsynonymous_types).to_variant_class_counts()
+    sha = file_fingerprint(example_maf_path())["sha256"]
+    for derived in (
+        table,
+        table.to_binary_table(),
+        table.to_summary_table(),
+        table.hit_count(),
+        table.add_freq().sort_features(by="freq").head(3),
+    ):
+        assert derived.attrs["pymaftools_inputs"][0]["sha256"] == sha
+
+
+def test_variant_class_counts_json_is_decoded_not_raw_codes(maf):
+    table = maf.filter_maf(MAF.nonsynonymous_types).to_variant_class_counts()
+    record = json.loads(to_json(table))
+    assert record["table_type"] == "VariantClassCountTable"
+    assert record["class_slots"] == list(table.class_slots)
+    assert record["n_samples"] == table.shape[1]
+    # One entry per non-empty cell, each a {class: count} dict, never a code.
+    nonzero = int((pd.DataFrame(table).to_numpy() != 0).sum())
+    assert len(record["cells"]) == nonzero
+    first = record["cells"][0]
+    assert first["counts"] == table.decode_cell(first["feature"], first["sample"])
+    assert all(isinstance(n, int) and 1 <= n <= 3 for n in first["counts"].values())

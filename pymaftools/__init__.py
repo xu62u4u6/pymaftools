@@ -19,6 +19,7 @@ from .core.SampleManifest import SampleManifest
 from .core.SignatureTable import SignatureTable
 from .core.SmallVariationTable import SmallVariationTable
 from .core.TMBAudit import TMBAudit
+from .core.VariantClassCountTable import VariantClassCountTable
 from .provenance import (
     Provenance,
     get_provenance,
@@ -130,6 +131,7 @@ __all__ = [
     "TMBAudit",
     "CopyNumberVariationTable",
     "SmallVariationTable",
+    "VariantClassCountTable",
     "SimilarityMatrix",
     "ExpressionTable",
     "SignatureTable",

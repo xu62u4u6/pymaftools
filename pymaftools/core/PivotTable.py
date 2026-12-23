@@ -1134,6 +1134,39 @@ class PivotTable(pd.DataFrame):
         >>> # Fill missing values with 0
         >>> merged = PivotTable.merge([table_A, table_B], fill_value=0)
         """
+        from .VariantClassCountTable import VariantClassCountTable
+
+        if any(isinstance(table, VariantClassCountTable) for table in tables):
+            raise TypeError(
+                "PivotTable.merge() would turn VariantClassCountTable codes "
+                "into floats. Use VariantClassCountTable.merge(tables), which "
+                "keeps uint64 codes and requires every input to be a "
+                "VariantClassCountTable."
+            )
+        return PivotTable._merge(
+            tables,
+            fill_value=fill_value,
+            feature_fill_value=feature_fill_value,
+            sample_fill_value=sample_fill_value,
+            join=join,
+        )
+
+    def _merge_frame(self, features: pd.Index) -> pd.DataFrame:
+        """Data block for :meth:`merge`, aligned to ``features`` (gaps are NaN)."""
+        frame = pd.DataFrame(self)
+        if frame.index.equals(features):
+            return frame
+        return frame.reindex(index=features)
+
+    @staticmethod
+    def _merge(
+        tables: List["PivotTable"],
+        fill_value: Any,
+        feature_fill_value: Any,
+        sample_fill_value: Any,
+        join: Literal["inner", "outer"],
+    ) -> "PivotTable":
+        """Body of :meth:`merge`, shared with ``VariantClassCountTable.merge``."""
         if join not in {"inner", "outer"}:
             raise ValueError("join must be either 'inner' or 'outer'.")
         if not tables:
@@ -1150,8 +1183,14 @@ class PivotTable(pd.DataFrame):
         ):
             raise ValueError("Cannot merge tables with mixed SampleManifest coverage.")
 
-        # Step 1: merge main data (along sample axis)
-        merged_data = pd.concat([pd.DataFrame(table) for table in tables], axis=1)
+        # Step 1: merge main data (along sample axis). Each table aligns its own
+        # rows to the union first, so a subclass can fill gaps without NaN.
+        feature_union = pd.concat(
+            [pd.DataFrame(index=table.index) for table in tables], axis=1
+        ).index
+        merged_data = pd.concat(
+            [table._merge_frame(feature_union) for table in tables], axis=1
+        )
 
         if not merged_data.columns.is_unique:
             duplicated = merged_data.columns[merged_data.columns.duplicated()].tolist()
