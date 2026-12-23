@@ -2,7 +2,7 @@
 
 ---
 
-## 🔖 Version 0.6.0 (unreleased)
+## 🔖 Version 0.6.0 (December 2026)
 
 Scientific-validity release adding explicit sample-universe and observation-state
 contracts, auditable mutation analysis, stricter TCGA specimen alignment,
