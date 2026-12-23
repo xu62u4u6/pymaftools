@@ -345,7 +345,11 @@ class OncoPlot(BasePlot):
     def add_bar(
         self, bar_col: str = "mutations_count", side: str = "top", **kwargs
     ) -> OncoPlot:
-        """Register a per-sample bar track for ``render()``."""
+        """Register a per-sample bar track for ``render()``.
+
+        ``kwargs`` go to :class:`BarTrack`; pass the same ``unit=`` to bars that
+        should be compared, so they are drawn on one scale.
+        """
         if bar_col not in self.sample_metadata.columns:
             hint = (
                 " Attach audited TMB from MAF.calculate_tmb_audit().summary first."
@@ -817,6 +821,8 @@ class OncoPlot(BasePlot):
         }
         self._sample_gutter_axes = []  # collected by the layout, restyled by add_xticklabel
 
+        self._pin_bar_scales(top, bottom, left, right)
+
         # Size the left gutter between any left-side tracks/titles and the main
         # matrix from the actual rendered text widths of BOTH feature names and
         # horizontal top/bottom track row labels (CategoricalTrack / NumericTrack
@@ -1169,12 +1175,7 @@ class OncoPlot(BasePlot):
                     # Tick pad (~7 pt) + clean separation (~9 pt) from left tracks.
                     req_pt = max(req_pt, track_pt + 16.0)
             elif isinstance(track, BarTrack):
-                totals = track.frame.sum(axis=1)
-                vmax = (
-                    float(np.nanmax(totals))
-                    if len(totals) and not np.all(np.isnan(totals))
-                    else 0.0
-                )
+                vmax = track._axis_max()
                 tick_str = f"{int(round(vmax))}" if vmax >= 1 else "1.0"
                 tick_pt = cls._text_width_pt(tick_str, track.fontsize)
                 req_pt = max(req_pt, tick_pt + 12.0)
@@ -1316,9 +1317,42 @@ class OncoPlot(BasePlot):
             elif isinstance(t, FreqTrack) and t.vmin is None:
                 d = t.freq_data
                 t.vmin, t.vmax = float(d.min().min()), float(d.max().max())
-            elif isinstance(t, BarTrack):
-                totals = t.frame.sum(axis=1)
-                t._shared_max = float(totals.max()) if len(totals) else 1.0
+
+    @staticmethod
+    def _pin_bar_scales(top, bottom, left, right) -> None:
+        """Pin every BarTrack's value axis: one scale per ``unit`` among bars on
+        the same matrix axis, otherwise each track's own scale. Warn when bars
+        on one side differ in scale and nobody said whether they compare."""
+        for sides in ((top, bottom), (left, right)):
+            bars = [t for side in sides for t in side if isinstance(t, BarTrack)]
+            by_unit: dict = {}
+            for t in bars:
+                t._shared_max = None
+                key = id(t) if t.unit is None else t.unit
+                by_unit.setdefault(key, []).append(t)
+            for same_unit in by_unit.values():
+                shared = max(t._axis_max() for t in same_unit)
+                for t in same_unit:
+                    t._shared_max = shared
+
+            for side in sides:
+                adjacent = [t for t in side if isinstance(t, BarTrack)]
+                if (
+                    any(t.unit is None for t in adjacent)
+                    and len({t._shared_max for t in adjacent}) > 1
+                ):
+                    scales = ", ".join(
+                        f"{t.label!r} (0-{t._shared_max:g})" for t in adjacent
+                    )
+                    warnings.warn(
+                        f"BarTracks on the {adjacent[0].side} side use different "
+                        f"scales: {scales}; equal bar lengths mean different "
+                        "values. Pass the same unit= (e.g. unit='%') to tracks "
+                        "that should share a scale, or different unit= values if "
+                        "they are not comparable.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
 
     def _render_sectioned(
         self,
@@ -1483,21 +1517,21 @@ class OncoPlot(BasePlot):
                 if si > 0:
                     ax.set_yticks([])
                     ax.set_ylabel("")
+                    ax.spines["left"].set_visible(False)
                 ax.set_xticks([])  # sample names live in the bottom gutter
 
-        # left / right tracks (feature sections)
-        for ti, t in enumerate(left):
+        # left / right tracks (feature sections): label above the first section,
+        # value axis below the last one.
+        for col, t in [*zip(left_cols, left), *zip(right_cols, right)]:
             for fi, (_flbl, fpos) in enumerate(fsecs):
-                fig_ax = fig.add_subplot(self.gs[feat_rows[fi], left_cols[ti]])
-                t.subset(feat=fpos).render(fig_ax)
-                if fi < gf - 1:
-                    fig_ax.set_xticks([])
-        for ti, t in enumerate(right):
-            for fi, (_flbl, fpos) in enumerate(fsecs):
-                ax = fig.add_subplot(self.gs[feat_rows[fi], right_cols[ti]])
-                t.subset(feat=fpos).render(ax)
+                ax = fig.add_subplot(self.gs[feat_rows[fi], col])
+                sub = t.subset(feat=fpos)
+                if isinstance(sub, BarTrack):
+                    sub.show_label = fi == 0
+                sub.render(ax)
                 if fi < gf - 1:
                     ax.set_xticks([])
+                    ax.spines["bottom"].set_visible(False)
 
         # label gutters: one per section, labels sliced to the section
         if show_feature_labels and fgut_col is not None:

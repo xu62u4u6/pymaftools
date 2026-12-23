@@ -139,6 +139,12 @@ global threshold until low-coverage, high-risk modules improve.
 - Not yet: an encoding-aware OncoPlot that splits cells by class or marks
   two-hit genes (see Plotting Gaps).
 
+### Oncoplot bar scales (0.6.0)
+
+- `BarTrack`s share a value scale only when they declare the same `unit`. Not
+  shared by default: TMB next to a percentage would flatten one of them, and
+  existing figures would change silently. Undeclared units on one side warn.
+
 ## Shipped in 0.5.0
 
 The full list is in `CHANGELOG.md`. The main roadmap milestones delivered were:
