@@ -125,6 +125,16 @@ To compare genes among samples with similar mutation burden, stratify the test
 stats = table.somatic_interactions(top=25, burden_strata=4, strata_col="subtype")
 ```
 
+Every sample counts as independent by default; the function warns when several
+samples belong to one patient. Merge them before testing with
+`analysis_unit="patient"`, which takes the IDs from the attached
+`SampleManifest` or from `sample_metadata["patient_id"]`:
+
+```python
+table.sample_metadata["patient_id"] = patient_ids  # one ID per sample
+stats = table.somatic_interactions(top=25, analysis_unit="patient")
+```
+
 ## Per-class counts, panels and kataegis
 
 `maf.to_variant_class_counts()` returns a `VariantClassCountTable`: per gene and

@@ -2195,6 +2195,7 @@ class PivotTable(pd.DataFrame):
         *,
         burden_strata: Optional[int] = None,
         strata_col: Optional[str] = None,
+        analysis_unit: Literal["sample", "patient"] = "sample",
     ) -> pd.DataFrame:
         """Pairwise Fisher tests for gene co-occurrence and mutual exclusivity.
 
@@ -2219,6 +2220,17 @@ class PivotTable(pd.DataFrame):
         strata_col : str or None, default None
             ``sample_metadata`` column (e.g. subtype) to stratify by, alone or
             combined with ``burden_strata``.
+        analysis_unit : {"sample", "patient"}, default "sample"
+            Unit assumed independent. ``"sample"`` warns when several samples
+            belong to one patient. ``"patient"`` merges each patient's samples
+            before testing: a feature is mutated (or observed) in a patient if
+            it is in any of the samples, and every count is a number of
+            patients. A patient's burden is the highest ``mutations_count`` of
+            its samples (without that column, the mutated features after
+            merging), and ``strata_col`` must have one value per patient.
+            Patient IDs come from the attached
+            :class:`~pymaftools.core.SampleManifest`, otherwise from
+            ``sample_metadata["patient_id"]``.
 
         Returns
         -------
@@ -2231,6 +2243,7 @@ class PivotTable(pd.DataFrame):
         Examples
         --------
         >>> stats = table.somatic_interactions(top=20, burden_strata=4)  # doctest: +SKIP
+        >>> stats = table.somatic_interactions(analysis_unit="patient")  # doctest: +SKIP
         """
         from ..plot.wes import somatic_interactions
 
@@ -2240,6 +2253,7 @@ class PivotTable(pd.DataFrame):
             alpha=alpha,
             burden_strata=burden_strata,
             strata_col=strata_col,
+            analysis_unit=analysis_unit,
             _warning_stacklevel=3,
         )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from itertools import combinations
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -821,6 +822,75 @@ def _interaction_observation_frame(binary) -> pd.DataFrame:
     return observation_mask.to_frame().astype(bool)
 
 
+def _patient_ids(table) -> tuple[pd.Series | None, str | None]:
+    """Return ``(patient ID per sample, ID source)``, or ``(None, None)``.
+
+    The attached :class:`~pymaftools.core.SampleManifest` is the declared source;
+    ``sample_metadata["patient_id"]`` is used without one. Blank IDs are missing.
+    """
+    if table.sample_manifest is not None:
+        declared = table.sample_manifest.to_frame()["patient_id"]
+        source = "sample_manifest"
+    elif "patient_id" in table.sample_metadata.columns:
+        declared = table.sample_metadata["patient_id"]
+        source = "sample_metadata.patient_id"
+    else:
+        return None, None
+    declared = declared.reindex(table.columns)
+    # Plain text also stops categorical IDs from adding patients without samples.
+    text = declared.astype(str)
+    return text.where(declared.notna() & text.str.strip().ne("")), source
+
+
+def _patient_ids_from_barcodes(samples: pd.Index) -> pd.Series | None:
+    """Guess patients when every sample is a TCGA barcode (for a warning only)."""
+    names = samples.to_series().astype(str)
+    if not names.str.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(-.+)?").all():
+        return None
+    return names.str[:12]
+
+
+def _required_patient_ids(table) -> tuple[pd.Series, str]:
+    """Return :func:`_patient_ids`, raising when a sample has no patient."""
+    patient_ids, source = _patient_ids(table)
+    if patient_ids is None:
+        raise ValueError(
+            'analysis_unit="patient" needs patient IDs, but the table has neither a '
+            "SampleManifest nor a 'patient_id' column in sample_metadata. Set "
+            'table.sample_metadata["patient_id"] = [...] (one ID per sample, in the '
+            "order of table.columns; for TCGA barcodes table.columns.str[:12]), or "
+            "attach table.with_scientific_context(sample_manifest=SampleManifest(...))."
+        )
+    missing = patient_ids.index[patient_ids.isna()].tolist()
+    if missing:
+        raise ValueError(
+            f'analysis_unit="patient" needs a patient ID for every sample, but {source} '
+            f"is missing for {len(missing)} sample(s) (e.g. {missing[:5]}). Fill the "
+            "IDs in or drop these samples with table.subset(samples=[...])."
+        )
+    return patient_ids, source
+
+
+def _interaction_events(table, analysis_unit) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return boolean ``(present, observed)`` frames, features x analysis units.
+
+    With ``analysis_unit="patient"`` a feature is present (or observed) in a
+    patient when it is present (or observed) in any of the patient's samples.
+    """
+    binary = table.to_binary_table().astype(bool)
+    observed = _interaction_observation_frame(binary)
+    present = pd.DataFrame(binary).astype(bool) & observed
+    if analysis_unit == "patient":
+        patient_ids, _ = _required_patient_ids(table)
+        present = present.T.groupby(patient_ids, sort=False).any().T
+        observed = observed.T.groupby(patient_ids, sort=False).any().T
+    return present, observed
+
+
+def _most_mutated_genes(present: pd.DataFrame, top: int) -> pd.Index:
+    return present.sum(axis=1).sort_values(ascending=False).head(top).index
+
+
 _INTERACTION_COLUMNS = [
     "gene1",
     "gene2",
@@ -841,7 +911,9 @@ _INTERACTION_COLUMNS = [
 ]
 
 
-def _interaction_strata(table, present, observed, burden_strata, strata_col):
+def _interaction_strata(
+    table, present, observed, burden_strata, strata_col, *, patient_ids=None
+):
     """Return ``(stratum label per sample, burden source, burden stratum count)``.
 
     All three are ``None`` when unstratified. ``burden_strata`` splits samples at
@@ -853,6 +925,11 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
     otherwise it is the number of mutated (observed) features per sample in the
     table. ``strata_col`` adds a ``sample_metadata`` column (e.g. cancer subtype)
     as a further stratifier.
+
+    With ``patient_ids`` the frames hold patients and so do the labels. A
+    patient's burden is then the maximum ``mutations_count`` of its samples (a
+    sum would count shared variants repeatedly), or the number of mutated
+    features after merging. ``strata_col`` must agree within each patient.
     """
     if burden_strata is None and strata_col is None:
         return None, None, None
@@ -874,7 +951,10 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
             "mutations_count" in metadata.columns
             and metadata["mutations_count"].notna().all()
         ):
-            burden = metadata["mutations_count"].reindex(present.columns).astype(float)
+            burden = metadata["mutations_count"].astype(float)
+            if patient_ids is not None:
+                burden = burden.groupby(patient_ids).max()
+            burden = burden.reindex(present.columns)
             burden_source = "sample_metadata.mutations_count"
         else:
             burden = (present & observed).sum(axis=0)
@@ -891,15 +971,37 @@ def _interaction_strata(table, present, observed, burden_strata, strata_col):
                 f"strata_col {strata_col!r} is not a sample_metadata column. "
                 f"Available columns: {sorted(map(str, metadata.columns))}."
             )
-        values = metadata[strata_col].reindex(present.columns)
+        samples = present.columns if patient_ids is None else patient_ids.index
+        values = metadata[strata_col].reindex(samples)
         if values.isna().any():
             missing = values.index[values.isna()].tolist()[:5]
             raise ValueError(
                 f"strata_col {strata_col!r} is missing for {int(values.isna().sum())} "
                 f"sample(s) (e.g. {missing}); fill or drop them before stratifying."
             )
-        labels = labels + "|" + values.astype(str)
+        values = values.astype(str)
+        if patient_ids is not None:
+            values = _patient_stratum(values, patient_ids, strata_col)
+        labels = labels + "|" + values
     return labels, burden_source, burden_strata_actual
+
+
+def _patient_stratum(values: pd.Series, patient_ids: pd.Series, strata_col: str):
+    """Reduce a per-sample stratum to one per patient; raise if samples disagree."""
+    by_patient = values.groupby(patient_ids, sort=False)
+    conflicting = by_patient.unique()[by_patient.nunique() > 1]
+    if not conflicting.empty:
+        examples = {
+            patient: sorted(found) for patient, found in conflicting.iloc[:5].items()
+        }
+        raise ValueError(
+            f"strata_col {strata_col!r} differs between the samples of "
+            f"{len(conflicting)} patient(s) (e.g. {examples}), but "
+            'analysis_unit="patient" needs one value per patient. Correct '
+            f"table.sample_metadata[{strata_col!r}], or keep only the samples to "
+            "analyse with table.subset(samples=[...])."
+        )
+    return by_patient.first()
 
 
 def _stratified_pair_test(gene1_present, gene2_present, jointly_observed, strata):
@@ -942,6 +1044,7 @@ def somatic_interactions(
     *,
     burden_strata: int | None = None,
     strata_col: str | None = None,
+    analysis_unit: Literal["sample", "patient"] = "sample",
     _warning_stacklevel: int = 2,
 ) -> pd.DataFrame:
     """Pairwise Fisher tests for co-occurrence / mutual exclusivity.
@@ -971,6 +1074,22 @@ def somatic_interactions(
     all jointly observed samples; ``test_method`` and ``n_strata`` record the
     test used, and the provenance record holds the requested and actual number of
     burden bins (``burden_strata``, ``burden_strata_actual``).
+
+    Every sample counts as independent by default. When several samples belong to
+    one patient, their shared mutations are counted repeatedly; this warns and
+    leaves the numbers unchanged. ``analysis_unit="patient"`` merges the samples
+    of each patient before testing: a gene is mutated (or observed) in a patient
+    if it is mutated (or observed) in any of the patient's samples, genes are
+    ranked for ``top`` by patient counts, and all count columns are patients. The
+    patient's burden is the highest ``sample_metadata["mutations_count"]`` among
+    its samples (a sum would count shared variants repeatedly), or without that
+    column the number of mutated features after merging; ``strata_col`` must have
+    one value per patient. Patient IDs come from the attached
+    :class:`~pymaftools.core.SampleManifest`, otherwise from
+    ``sample_metadata["patient_id"]``. TCGA barcodes are recognised for the
+    warning only. The provenance records ``analysis_unit``, ``patient_id_source``,
+    ``sample_count`` and ``patient_count`` when patients are the unit or have
+    several samples.
     """
     if isinstance(top, bool) or not isinstance(top, (int, np.integer)) or top < 1:
         raise ValueError(
@@ -988,17 +1107,44 @@ def somatic_interactions(
             f"got {alpha!r}. Pass e.g. alpha=0.05."
         )
     alpha = float(alpha)
+    if analysis_unit not in ("sample", "patient"):
+        raise ValueError(
+            "analysis_unit must be either 'sample' or 'patient', got "
+            f"{analysis_unit!r}."
+        )
 
-    binary = table.to_binary_table().astype(bool)
-    observed = _interaction_observation_frame(binary)
-    present = pd.DataFrame(binary).astype(bool) & observed
-    genes = present.sum(axis=1).sort_values(ascending=False).head(top).index
+    present, observed = _interaction_events(table, analysis_unit)
+    unit_count = present.shape[1]
+    genes = _most_mutated_genes(present, top)
+    if analysis_unit == "patient":
+        patient_ids, patient_id_source = _required_patient_ids(table)
+    else:
+        patient_ids, patient_id_source = _patient_ids(table)
+        if patient_ids is None:
+            patient_ids = _patient_ids_from_barcodes(table.columns)
+            patient_id_source = "tcga_barcode"
+    repeated_patients = _repeated_patients(patient_ids)
+    if analysis_unit == "sample" and not repeated_patients.empty:
+        _warn_repeated_patients(
+            repeated_patients,
+            from_barcodes=patient_id_source == "tcga_barcode",
+            top=top,
+            stacklevel=_warning_stacklevel + 1,
+        )
     strata, burden_source, burden_strata_actual = _interaction_strata(
-        table, present, observed, burden_strata, strata_col
+        table,
+        present,
+        observed,
+        burden_strata,
+        strata_col,
+        patient_ids=patient_ids if analysis_unit == "patient" else None,
     )
     if burden_strata is not None and burden_strata_actual < burden_strata:
         _warn_fewer_burden_strata(
-            burden_strata, burden_strata_actual, stacklevel=_warning_stacklevel + 1
+            burden_strata,
+            burden_strata_actual,
+            unit=analysis_unit,
+            stacklevel=_warning_stacklevel + 1,
         )
     present = present.loc[genes]
     observed = observed.loc[genes]
@@ -1054,6 +1200,15 @@ def somatic_interactions(
         )
     result = pd.DataFrame(rows)
     parameters = {"top": top, "alpha": alpha}
+    if analysis_unit == "patient" or not repeated_patients.empty:
+        parameters.update(
+            {
+                "analysis_unit": analysis_unit,
+                "patient_id_source": patient_id_source,
+                "sample_count": len(patient_ids),
+                "patient_count": int(patient_ids.nunique()),
+            }
+        )
     if strata is not None:
         parameters.update(
             {
@@ -1083,7 +1238,8 @@ def somatic_interactions(
     result["is_significant"] = tested_pairs & (result["adjusted_p_value"] < alpha)
     _warn_interaction_pitfalls(
         result,
-        n_samples=binary.shape[1],
+        unit_count=unit_count,
+        unit=analysis_unit,
         burden_adjusted=burden_strata is not None and burden_strata_actual > 1,
         stacklevel=_warning_stacklevel + 1,
     )
@@ -1091,7 +1247,42 @@ def somatic_interactions(
     return attach_provenance(result, provenance)
 
 
-def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -> None:
+def _repeated_patients(patient_ids: pd.Series | None) -> pd.Series:
+    """Return the sample count of every patient with more than one sample."""
+    if patient_ids is None:
+        return pd.Series(dtype=int)
+    samples_per_patient = patient_ids.value_counts()
+    return samples_per_patient[samples_per_patient > 1]
+
+
+def _warn_repeated_patients(
+    repeated_patients: pd.Series, *, from_barcodes: bool, top: int, stacklevel: int
+) -> None:
+    """Warn that samples of one patient are tested as if they were independent."""
+    import warnings
+
+    count = len(repeated_patients)
+    subject = "1 patient has" if count == 1 else f"{count} patients have"
+    examples = ", ".join(
+        f"{patient}: {samples}" for patient, samples in repeated_patients[:3].items()
+    )
+    fix = f'table.somatic_interactions(top={top}, analysis_unit="patient")'
+    if from_barcodes:
+        examples += "; patients read from the TCGA barcodes"
+        fix = 'table.sample_metadata["patient_id"] = table.columns.str[:12]; ' + fix
+    warnings.warn(
+        f"{subject} several samples in this table ({examples}), but every sample is "
+        "tested as independent: mutations shared by a patient's samples are counted "
+        "repeatedly, which usually makes p-values too small. To merge each patient's "
+        f'samples first, add analysis_unit="patient", e.g. {fix}.',
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _warn_fewer_burden_strata(
+    requested: int, actual: int, *, unit: str, stacklevel: int
+) -> None:
     """Warn that tied burdens left fewer strata than ``burden_strata``."""
     import warnings
 
@@ -1101,7 +1292,7 @@ def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -
         consequence = "the test is not adjusted for mutation burden"
     warnings.warn(
         f"burden_strata={requested} produced only {actual} burden bin(s) "
-        "because many samples share the same mutation burden (samples with equal "
+        f"because many {unit}s share the same mutation burden ({unit}s with equal "
         f"burden are never split); {consequence}. If "
         "this table holds only a few genes, set "
         'sample_metadata["mutations_count"] to the burden over all genes.',
@@ -1112,8 +1303,9 @@ def _warn_fewer_burden_strata(requested: int, actual: int, *, stacklevel: int) -
 
 def _warn_interaction_pitfalls(
     result: pd.DataFrame,
-    n_samples: int,
     *,
+    unit_count: int,
+    unit: str,
     burden_adjusted: bool = False,
     stacklevel: int = 3,
 ) -> None:
@@ -1125,9 +1317,9 @@ def _warn_interaction_pitfalls(
     """
     import warnings
 
-    if n_samples < 10:
+    if unit_count < 10:
         warnings.warn(
-            f"somatic_interactions on only {n_samples} samples: Fisher tests "
+            f"somatic_interactions on only {unit_count} {unit}s: Fisher tests "
             "have almost no power here; treat the table as descriptive.",
             UserWarning,
             stacklevel=stacklevel,
@@ -1139,6 +1331,7 @@ def _warn_interaction_pitfalls(
         cooccur = tested["is_significant"] & tested["interaction"].eq("Co-occurrence")
         share = float(cooccur.mean())
         if share > 0.5:
+            unit_argument = ', analysis_unit="patient"' if unit == "patient" else ""
             warnings.warn(
                 f"{share:.0%} of {n_pairs} gene pairs are significant "
                 "co-occurrences. Such pervasive co-occurrence usually reflects "
@@ -1146,7 +1339,8 @@ def _warn_interaction_pitfalls(
                 "such as TTN/MUC16) rather than gene-gene interaction; consider "
                 "stratifying by TMB or excluding hypermutators before "
                 "interpreting individual pairs, e.g. "
-                "table.somatic_interactions(top=..., burden_strata=4).",
+                "table.somatic_interactions(top=..., burden_strata=4"
+                f"{unit_argument}).",
                 UserWarning,
                 stacklevel=stacklevel,
             )
@@ -1160,6 +1354,7 @@ def plot_somatic_interactions(
     *,
     burden_strata: int | None = None,
     strata_col: str | None = None,
+    analysis_unit: Literal["sample", "patient"] = "sample",
     _warning_stacklevel: int = 2,
 ):
     """Draw a signed -log10(FDR) interaction heatmap.
@@ -1171,6 +1366,8 @@ def plot_somatic_interactions(
     pale instead of looking like the strongest exclusivity in the figure.
     ``*`` marks FDR < ``alpha``; grey cells were not tested (no jointly
     observed sample). Odds ratios themselves are in the returned statistics.
+    ``burden_strata``, ``strata_col`` and ``analysis_unit`` select the test as in
+    :func:`somatic_interactions`.
 
     Returns
     -------
@@ -1190,16 +1387,11 @@ def plot_somatic_interactions(
         alpha=alpha,
         burden_strata=burden_strata,
         strata_col=strata_col,
+        analysis_unit=analysis_unit,
         _warning_stacklevel=_warning_stacklevel + 1,
     )
-    binary = table.to_binary_table().astype(bool)
-    genes = (
-        binary.astype(int)
-        .sum(axis=1)
-        .sort_values(ascending=False)
-        .head(top)
-        .index.tolist()
-    )
+    present, _ = _interaction_events(table, analysis_unit)
+    genes = _most_mutated_genes(present, top).tolist()
     mat = pd.DataFrame(np.nan, index=genes, columns=genes)
     untested = pd.DataFrame(False, index=genes, columns=genes)
     for _, row in stats.iterrows():

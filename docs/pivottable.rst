@@ -224,6 +224,34 @@ sample is reported with ``tested=False``, missing ``odds_ratio`` / ``p_value``,
 and ``interaction="Not tested"``; it is excluded from the BH family, whose size
 is recorded in ``tested_family_size``, and left blank in the heatmap.
 
+Several samples from one patient
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every sample counts as independent by default. If a patient contributes several
+samples, their shared mutations are counted repeatedly and p-values are usually
+too small. ``somatic_interactions`` warns about this and leaves the numbers
+unchanged. To test patients instead, merge the samples of each patient first:
+
+.. code-block:: python
+
+   table.sample_metadata["patient_id"] = patient_ids  # one ID per sample
+   stats = table.somatic_interactions(top=25, analysis_unit="patient")
+
+* A gene is mutated in a patient if any of the patient's samples carries it, and
+  observed if any of them was observed for it. Genes are ranked for ``top`` by
+  patient counts, and all count columns are numbers of patients.
+* Patient IDs come from the attached ``SampleManifest``, otherwise from
+  ``sample_metadata["patient_id"]``. TCGA barcodes are recognised for the
+  warning, but never used to merge samples.
+* With ``burden_strata``, a patient's burden is the highest ``mutations_count``
+  of its samples, because a sum would count shared variants repeatedly. Without
+  that column, it is the number of mutated features after merging.
+* With ``strata_col``, all samples of a patient must have the same value.
+
+The provenance record of the result holds ``analysis_unit``,
+``patient_id_source``, ``sample_count`` and ``patient_count`` when patients are
+the unit or have several samples.
+
 See :doc:`burden_confounding` to stratify these tests by mutation burden or a
 sample annotation.
 
