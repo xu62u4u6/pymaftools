@@ -105,16 +105,27 @@ _VARIANT_KEY = [
 """Columns that identify one variant in one sample, whatever gene annotates it."""
 
 
+def _canonical_variant_classifications(classes: pd.Series) -> pd.Series:
+    """Resolve non-GDC ``Variant_Classification`` aliases without mutating values."""
+    alias_map = _load_variant_classification_aliases()
+    text = classes.astype(str)
+    return text.map(alias_map).fillna(text)
+
+
 def _less_damaging_copies(events: pd.DataFrame, key: pd.DataFrame) -> pd.Index:
     """Return the index of rows to drop so that one row per ``key`` remains.
 
     A nonsynonymous class is retained over any other, so ``Splice_Region``
     cannot replace a ``Missense_Mutation`` although its group ranks higher.
+    Non-GDC ``Variant_Classification`` aliases are resolved via the bundled
+    alias table for severity ranking without changing the stored label.
     Then the most damaging functional group wins, then an annotated class over a
     missing or ``"Unknown"`` one. Remaining ties are broken by the class, the
     gene and every other column as text, never by row order.
     """
     key = key[key.duplicated(keep=False)]
+    if key.empty:
+        return key.index
     leading = [
         column
         for column in ("Variant_Classification", "Hugo_Symbol")
@@ -126,9 +137,10 @@ def _less_damaging_copies(events: pd.DataFrame, key: pd.DataFrame) -> pd.Index:
     if "Variant_Classification" in leading:
         classes = events.loc[key.index, "Variant_Classification"]
         unannotated = maf_io.missing_class_mask(classes) | classes.eq("Unknown")
-        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        canonical = _canonical_variant_classifications(text["Variant_Classification"])
+        group = canonical.map(FUNCTIONAL_GROUP).fillna("Other")
         ranking = [
-            ~text["Variant_Classification"].isin(MAF.nonsynonymous_types),
+            ~canonical.isin(MAF.nonsynonymous_types),
             group.map(FUNCTIONAL_ORDER.index),
             unannotated,
             *ranking,
@@ -1573,8 +1585,21 @@ class MAF(pd.DataFrame):
             sample_manifest.validate_event_samples(self["sample_ID"])
 
         events = _record_missing_classes(self, stacklevel=2)
-        mutation_table = events.pivot_table(
-            index=events.index,
+        numbered = pd.DataFrame(events).copy()
+        mutation_index_values = events.index.to_numpy()
+        numbered.index = pd.RangeIndex(len(numbered))
+
+        cell_key = pd.DataFrame(
+            {
+                "_mutation_index": mutation_index_values,
+                "sample_ID": numbered["sample_ID"].to_numpy(),
+            },
+            index=numbered.index,
+        )
+        dropped_cells = _less_damaging_copies(numbered, cell_key)
+        cell_events = numbered.drop(index=dropped_cells)
+        mutation_table = cell_events.pivot_table(
+            index=events.index.take(cell_events.index),
             columns="sample_ID",
             values="Variant_Classification",
             aggfunc="first",
@@ -1599,15 +1624,22 @@ class MAF(pd.DataFrame):
             )
 
         # Build feature_metadata from MAF rows (one row per unique mutation index)
-        metadata = pd.DataFrame(events).copy()
+        metadata_key = pd.DataFrame(
+            {"_mutation_index": mutation_index_values},
+            index=numbered.index,
+        )
+        dropped_metadata = _less_damaging_copies(numbered, metadata_key)
+        metadata = numbered.drop(index=dropped_metadata).copy()
+        metadata.index = events.index.take(metadata.index)
         if (
             self.index.name in self._FEATURE_META_COLS
             and self.index.name not in metadata.columns
         ):
-            metadata[self.index.name] = self.index.to_numpy()
+            metadata[self.index.name] = metadata.index.to_numpy()
         present_cols = [c for c in self._FEATURE_META_COLS if c in metadata.columns]
-        deduped = metadata.loc[~metadata.index.duplicated(keep="first"), present_cols]
-        mutation_table.feature_metadata = deduped.reindex(mutation_table.index)
+        mutation_table.feature_metadata = metadata[present_cols].reindex(
+            mutation_table.index
+        )
 
         if sample_manifest is not None:
             mutation_table = mutation_table.with_scientific_context(
@@ -1685,7 +1717,8 @@ class MAF(pd.DataFrame):
         """
         events = pd.DataFrame(self)[["sample_ID", "Variant_Classification"]]
         events = events[~repeated_variants(self)]
-        groups = events["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
+        canonical = _canonical_variant_classifications(events["Variant_Classification"])
+        groups = canonical.map(FUNCTIONAL_GROUP).fillna("Other")
         return pd.crosstab(events["sample_ID"], groups).reindex(
             columns=FUNCTIONAL_ORDER, fill_value=0
         )
@@ -2200,18 +2233,17 @@ class MAF(pd.DataFrame):
             Destination TSV file path.
         """
         rename_dict = {
-            "Sample": "sample_ID",
-            "chrom": "Chromosome",
-            "pos_start": "Start_Position",
-            "pos_end": "End_Position",
-            "ref": "Reference_Allele",
-            "alt": "Tumor_Seq_Allele2",
-            "mut_type": "Variant_Type",
+            "sample_ID": "Sample",
+            "Chromosome": "chrom",
+            "Start_Position": "pos_start",
+            "End_Position": "pos_end",
+            "Reference_Allele": "ref",
+            "Tumor_Seq_Allele2": "alt",
+            "Variant_Type": "mut_type",
         }
-        maf = self.copy().rename(columns=rename_dict)
-
-        maf = maf[maf["Variant_Type"].isin(["SNP", "INS", "DEL"])]
+        maf = self[self["Variant_Type"].isin(["SNP", "INS", "DEL"])].copy()
         maf = maf[~repeated_variants(maf)]
+        maf = maf.rename(columns=rename_dict)
         maf.to_csv(output_path, sep="\t", index=False)
 
     def select_samples(self, sample_IDs: list[str]) -> MAF:
