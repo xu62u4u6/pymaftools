@@ -91,6 +91,7 @@ class OncoPlot(BasePlot):
         # Optional axis grouping (drawn by render() as separators + titles).
         self._feature_groups: dict | None = None
         self._sample_groups: dict | None = None
+        self._last_auto_group_track: CategoricalTrack | None = None
 
         self.set_config(**kwargs)
 
@@ -365,16 +366,159 @@ class OncoPlot(BasePlot):
         self.tracks.append(track)
         return self
 
+    def _has_categorical_classes(self) -> bool:
+        """Return True if the main matrix holds categorical mutation class labels."""
+        if any(isinstance(t, NumericMatrixTrack) for t in self.tracks):
+            return False
+        values = pd.DataFrame(self.pivot_table)
+        if values.empty:
+            return False
+        if all(
+            pd.api.types.is_numeric_dtype(dtype)
+            and not pd.api.types.is_bool_dtype(dtype)
+            for dtype in values.dtypes
+        ):
+            return False
+        if all(pd.api.types.is_bool_dtype(dtype) for dtype in values.dtypes):
+            return False
+        return any(
+            isinstance(label, str) and label not in MainMatrixTrack._WILDTYPE
+            for label in pd.unique(values.to_numpy().ravel())
+        )
+
+    def _observed_matrix(self, sample_ids=None) -> pd.DataFrame:
+        """Matrix values (optionally subset to ``sample_ids``) with unobserved
+        cells cleared so class breakdowns match ObservationMask denominators."""
+        values = pd.DataFrame(self.pivot_table)
+        if sample_ids is not None:
+            values = values.loc[:, sample_ids]
+        obs_mask = getattr(self.pivot_table, "observation_mask", None)
+        if obs_mask is not None:
+            observed = (
+                obs_mask.to_frame()
+                .reindex(index=values.index, columns=values.columns, fill_value=False)
+                .astype(bool)
+            )
+            values = values.where(observed, False)
+        return values
+
+    def _ordered_class_cmap(self) -> tuple[list[str], dict]:
+        """Return ``(classes_present, extended_cmap)`` aligned to the main matrix."""
+        class_cmap = MainMatrixTrack._colour_every_class(self.pivot_table, self.cmap)
+        present = set(pd.unique(pd.DataFrame(self.pivot_table).to_numpy().ravel()))
+        ordered = [
+            cls
+            for cls in class_cmap
+            if cls in present and cls not in MainMatrixTrack._WILDTYPE
+        ]
+        return ordered, class_cmap
+
+    def _functional_group_counts(self, *, require_match: bool) -> pd.DataFrame | None:
+        """Build per-sample functional-group counts from ``tmb_*`` metadata columns."""
+        order = list(self.color_manager.FUNCTIONAL_ORDER)
+        tmb_cols = [f"tmb_{group}" for group in order]
+        missing = [c for c in tmb_cols if c not in self.sample_metadata.columns]
+        if missing:
+            if require_match:
+                return None
+            raise ValueError(
+                f"color_by='functional_group' requires sample_metadata columns "
+                f"{tmb_cols}; missing {missing}. Convert from a MAF (which attaches "
+                "them automatically) or pass color_by='class' or color_by='none'."
+            )
+        counts = (
+            self.sample_metadata[tmb_cols]
+            .rename(columns=lambda col: col.removeprefix("tmb_"))
+            .apply(pd.to_numeric, errors="coerce")
+        )
+        if require_match:
+            expected = pd.to_numeric(
+                self.sample_metadata["mutations_count"], errors="coerce"
+            )
+            row_sums = counts.sum(axis=1, min_count=1)
+            if not np.allclose(
+                row_sums.to_numpy(dtype=float),
+                expected.to_numpy(dtype=float),
+                equal_nan=True,
+            ):
+                return None
+        nonzero = [c for c in counts.columns if (counts[c].fillna(0) > 0).any()]
+        return counts[nonzero] if nonzero else counts
+
+    def _sample_class_counts(self) -> tuple[pd.DataFrame, dict]:
+        """Count per-sample occurrences of each non-wildtype class in the matrix."""
+        ordered, class_cmap = self._ordered_class_cmap()
+        if not ordered:
+            return pd.DataFrame(index=self.sample_metadata.index), class_cmap
+        values = self._observed_matrix()
+        counts = pd.DataFrame(
+            {cls: (values == cls).sum(axis=0).astype(float) for cls in ordered},
+            index=values.columns,
+        ).reindex(self.sample_metadata.index, fill_value=0.0)
+        return counts, class_cmap
+
+    def _infer_freq_sample_subset(self, column: str):
+        """Infer the sample subset corresponding to ``column`` (e.g. ``LUAD_freq``)."""
+        if column == "freq" or not column.endswith("_freq"):
+            return self.pivot_table.columns
+        group_name = column.removesuffix("_freq")
+        if self._sample_groups:
+            by = self._sample_groups["by"]
+            if by in self.sample_metadata.columns:
+                vals = self.sample_metadata[by].astype(str)
+                if (vals == group_name).any():
+                    return self.sample_metadata.index[vals == group_name]
+        for col in self.sample_metadata.columns:
+            series = self.sample_metadata[col]
+            if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(
+                series
+            ):
+                continue
+            matches = series.notna() & (series.astype(str) == group_name)
+            if matches.any():
+                return self.sample_metadata.index[matches]
+        return self.pivot_table.columns
+
     def add_bar(
-        self, bar_col: str = "mutations_count", side: str = "top", **kwargs
+        self,
+        bar_col: str = "mutations_count",
+        side: str = "top",
+        *,
+        color_by: Literal["auto", "class", "functional_group", "none"] = "auto",
+        **kwargs,
     ) -> OncoPlot:
         """Register a per-sample bar track for ``render()``.
 
-        ``kwargs`` go to :class:`BarTrack`; pass the same ``unit=`` to bars that
-        should be compared, so they are drawn on one scale. ``scale="log"``
-        keeps small bars readable when a few samples are far above the rest;
-        zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
+        Parameters
+        ----------
+        bar_col : str, default "mutations_count"
+            Column in ``sample_metadata`` to plot.
+        side : {"top", "bottom"}, default "top"
+            Side of the matrix to place the bar track on.
+        color_by : {"auto", "class", "functional_group", "none"}, default "auto"
+            How to stack ``mutations_count`` bars when ``color`` is not given
+            explicitly and ``scale="linear"``:
+
+            - ``"auto"`` (default): stack by ``tmb_<group>`` functional groups
+              when present and summing to ``mutations_count`` (coloured with
+              :attr:`ColorManager.FUNCTIONAL_CMAP`), else by per-sample matrix
+              classes when they sum to ``mutations_count``, else single-series
+              monochrome. On ``scale="log"`` falls back to monochrome.
+            - ``"functional_group"``: stack by ``tmb_<group>`` columns.
+            - ``"class"``: stack by per-sample mutation classes in the matrix
+              (coloured to match the main matrix without duplicating its legend).
+            - ``"none"``: always draw a single-series monochrome bar.
+        **kwargs
+            Forwarded to :class:`BarTrack`. Pass the same ``unit=`` to bars that
+            should be compared, so they are drawn on one scale. ``scale="log"``
+            keeps small bars readable when a few samples are far above the rest;
+            zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
         """
+        valid_color_by = ("auto", "class", "functional_group", "none")
+        if color_by not in valid_color_by:
+            raise ValueError(
+                f"color_by must be one of {valid_color_by}; got {color_by!r}"
+            )
         if bar_col not in self.sample_metadata.columns:
             hint = (
                 " Attach audited TMB from MAF.calculate_tmb_audit().summary first."
@@ -382,8 +526,61 @@ class OncoPlot(BasePlot):
                 else ""
             )
             raise ValueError(f"Column '{bar_col}' not found in sample metadata.{hint}")
-        track = BarTrack(self.sample_metadata[bar_col].values, bar_col, **kwargs)
+
+        scale = kwargs.get("scale", "linear")
+        explicit_color = "color" in kwargs
+        data = self.sample_metadata[bar_col].values
+        track_kwargs = dict(kwargs)
+        shares_main_cmap = False
+
+        if bar_col == "mutations_count" and not explicit_color and color_by != "none":
+            if scale == "log":
+                if color_by in ("class", "functional_group"):
+                    raise ValueError(
+                        f"color_by={color_by!r} cannot be combined with scale='log' "
+                        "because stacked bars cannot be drawn on a log axis. "
+                        "Use scale='linear', or pass color_by='auto' / 'none'."
+                    )
+            elif color_by == "functional_group":
+                counts = self._functional_group_counts(require_match=False)
+                data = counts
+                track_kwargs.setdefault("cmap", self.color_manager.FUNCTIONAL_CMAP)
+            elif color_by == "class":
+                counts, class_cmap = self._sample_class_counts()
+                if counts.empty:
+                    raise ValueError(
+                        "color_by='class' requires categorical mutation classes in the "
+                        "main matrix (not a purely numeric or boolean table)."
+                    )
+                data = counts
+                track_kwargs.setdefault("cmap", class_cmap)
+                shares_main_cmap = True
+                if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
+                    track_kwargs.setdefault("show_legend", False)
+            elif color_by == "auto":
+                counts = self._functional_group_counts(require_match=True)
+                if counts is not None:
+                    data = counts
+                    track_kwargs.setdefault("cmap", self.color_manager.FUNCTIONAL_CMAP)
+                elif self._has_categorical_classes():
+                    counts, class_cmap = self._sample_class_counts()
+                    expected = pd.to_numeric(
+                        self.sample_metadata["mutations_count"], errors="coerce"
+                    )
+                    if not counts.empty and np.allclose(
+                        counts.sum(axis=1).to_numpy(dtype=float),
+                        expected.to_numpy(dtype=float),
+                        equal_nan=True,
+                    ):
+                        data = counts
+                        track_kwargs.setdefault("cmap", class_cmap)
+                        shares_main_cmap = True
+                        if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
+                            track_kwargs.setdefault("show_legend", False)
+
+        track = BarTrack(data, bar_col, **track_kwargs)
         track.side = side
+        track._shares_main_cmap = shares_main_cmap
         track.summary_info = self._column_info(
             self.sample_metadata[bar_col], bar_col, "sample_metadata"
         )
@@ -440,6 +637,7 @@ class OncoPlot(BasePlot):
         side: str = "right",
         *,
         style: str = "heatmap",
+        color_by_class: bool | None = None,
         **kwargs,
     ) -> OncoPlot:
         """Register a per-feature frequency track for ``render()``.
@@ -456,6 +654,12 @@ class OncoPlot(BasePlot):
             ``"heatmap"`` draws colour strips labelled ``0.46``; ``"bar"`` draws
             one bar track per column labelled ``46%``. Both read the same
             ``feature_metadata`` columns.
+        color_by_class : bool or None, default None
+            For ``style="bar"``: stack each bar by mutation class coloured to
+            match the main matrix. ``None`` (default) enables stacking when
+            ``color`` is not given explicitly and the matrix holds categorical
+            mutation classes; pass ``False`` (or an explicit ``color=``) for
+            monochrome bars.
         **kwargs
             Forwarded to :class:`Track.FreqTrack` (e.g. ``annot``, ``linewidths``,
             ``vmin``/``vmax`` — defaults pin the scale to 0–1), or to
@@ -474,7 +678,9 @@ class OncoPlot(BasePlot):
             self.feature_metadata, freq_columns, "feature_metadata", self._FREQ_HINT
         )
         if style == "bar":
-            return self._add_freq_bars(freq_columns, side, kwargs)
+            return self._add_freq_bars(
+                freq_columns, side, kwargs, color_by_class=color_by_class
+            )
         if style != "heatmap":
             raise ValueError(f"style must be 'heatmap' or 'bar'; got {style!r}")
         track = FreqTrack(
@@ -488,23 +694,93 @@ class OncoPlot(BasePlot):
     # Axis end / longest frequency bar: leaves room for that bar's label.
     _FREQ_BAR_HEADROOM = 1.7
 
-    def _add_freq_bars(self, freq_columns: list[str], side: str, kwargs: dict):
+    def _stacked_freq_frame(
+        self,
+        column: str,
+        target_percent: pd.Series,
+        ordered_classes: list[str],
+        class_cmap: dict,
+    ) -> pd.DataFrame:
+        """Build per-gene stacked percentages summing to ``target_percent``."""
+        sample_ids = self._infer_freq_sample_subset(column)
+        sub = self._observed_matrix(sample_ids)
+        counts = pd.DataFrame(
+            {cls: (sub == cls).sum(axis=1).astype(float) for cls in ordered_classes},
+            index=sub.index,
+        )
+        target = target_percent.reindex(sub.index).astype(float)
+        row_totals = counts.sum(axis=1)
+        positive_totals = row_totals > 0
+        denom = np.where(positive_totals, row_totals.to_numpy(dtype=float), 1.0)
+        scale = np.where(
+            positive_totals,
+            target.to_numpy(dtype=float) / denom,
+            0.0,
+        )
+        stacked = counts.mul(scale, axis=0)
+        # Preserve bar length when metadata has a non-zero frequency for a row
+        # whose matrix cells are all wild-type (e.g. manually edited freq).
+        missing_breakdown = (target > 0) & (~positive_totals)
+        if missing_breakdown.any():
+            fallback_col = (
+                "Unknown" if "Unknown" in class_cmap else ordered_classes[0]
+            )
+            if fallback_col not in stacked.columns:
+                stacked[fallback_col] = 0.0
+            stacked.loc[missing_breakdown, fallback_col] = target[missing_breakdown]
+        nan_rows = target.isna()
+        if nan_rows.any():
+            stacked.loc[nan_rows, :] = np.nan
+        return stacked
+
+    def _add_freq_bars(
+        self,
+        freq_columns: list[str],
+        side: str,
+        kwargs: dict,
+        *,
+        color_by_class: bool | None = None,
+    ):
         """Register one percent :class:`BarTrack` per frequency column."""
+        if "color" in kwargs or color_by_class is False:
+            use_class_stack = False
+        elif color_by_class is True:
+            if not self._has_categorical_classes():
+                raise ValueError(
+                    "color_by_class=True requires categorical mutation classes in the "
+                    "main matrix (not a purely numeric or boolean table)."
+                )
+            use_class_stack = True
+        else:
+            use_class_stack = self._has_categorical_classes()
+
         percent = self.feature_metadata[freq_columns] * 100
         fontsize = kwargs.get("fontsize", 8)
-        options = {
-            "color": ACCENT,
+        options: dict = {
             "bar_value": True,
             "value_format": _percent_label,
             "fontsize": fontsize,
             "size": self._freq_bar_size(freq_columns, fontsize),
             "unit": "%",
         }
+        if use_class_stack:
+            ordered_classes, class_cmap = self._ordered_class_cmap()
+            options["cmap"] = class_cmap
+            options["show_legend"] = False
+        else:
+            options["color"] = ACCENT
         largest = percent.max().max()
         if largest > 0:
             options["vmax"] = largest * self._FREQ_BAR_HEADROOM
         for column in freq_columns:
-            track = BarTrack(percent[column], column, side=side, **(options | kwargs))
+            data = (
+                self._stacked_freq_frame(
+                    column, percent[column], ordered_classes, class_cmap
+                )
+                if use_class_stack
+                else percent[column]
+            )
+            track = BarTrack(data, column, side=side, **(options | kwargs))
             track.summary_info = self._column_info(
                 percent[column], column, "feature_metadata"
             )
@@ -718,6 +994,9 @@ class OncoPlot(BasePlot):
         freq_suffix: str = "_freq",
         freq_size: float = 1.0,
         freq_annot: bool = True,
+        show_group_bar: bool = True,
+        group_bar_side: Literal["top", "bottom"] = "top",
+        group_bar_cmap: dict | None = None,
     ) -> OncoPlot:
         """Split columns (samples) into groups from a ``sample_metadata`` column.
 
@@ -750,7 +1029,21 @@ class OncoPlot(BasePlot):
             Width of each per-section frequency strip (matrix-cell units).
         freq_annot : bool, default True
             Annotate each strip cell with its frequency value.
+        show_group_bar : bool, default True
+            Automatically add a thin coloured :class:`CategoricalTrack` for
+            ``by`` adjacent to the main matrix unless one with ``name == by`` is
+            already registered (so an explicit ``.add_sample_annotation([by])``
+            never duplicates the strip).
+        group_bar_side : {"top", "bottom"}, default "top"
+            Side of the main matrix for the automatic group colour strip.
+        group_bar_cmap : dict, optional
+            Optional ``{group: color}`` mapping for the automatic group colour
+            strip; defaults to a :class:`ColorManager` categorical palette.
         """
+        if group_bar_side not in ("top", "bottom"):
+            raise ValueError(
+                f"group_bar_side must be 'top' or 'bottom'; got {group_bar_side!r}"
+            )
         self._sample_groups = {
             "by": by,
             "gap": gap,
@@ -762,8 +1055,41 @@ class OncoPlot(BasePlot):
             "freq_suffix": freq_suffix,
             "freq_size": freq_size,
             "freq_annot": freq_annot,
+            "show_group_bar": show_group_bar,
+            "group_bar_side": group_bar_side,
+            "group_bar_cmap": group_bar_cmap,
         }
         return self
+
+    def _build_auto_group_track(self) -> CategoricalTrack | None:
+        """Build the default coloured group strip for ``group_samples()`` unless
+        suppressed or already provided by an explicit ``CategoricalTrack``."""
+        scfg = self._sample_groups
+        if not scfg or not scfg.get("show_group_bar", True):
+            return None
+        by = scfg["by"]
+        if by not in self.sample_metadata.columns:
+            return None
+        if any(isinstance(t, CategoricalTrack) and t.name == by for t in self.tracks):
+            return None
+        series = self.sample_metadata[by]
+        column_cmap = scfg.get("group_bar_cmap")
+        if not column_cmap:
+            column_cmap = self.color_manager.generate_categorical_cmap(
+                series, default_palette="Set2"
+            )
+        track = CategoricalTrack(
+            series.to_frame().T,
+            column_cmap,
+            by,
+            side=scfg.get("group_bar_side", "top"),
+            line_color=self.line_color,
+            linewidths=0,
+            ytick_fontsize=self.ytick_fontsize,
+            size=0.8,
+        )
+        track.summary_info = self._column_info(series, by, "sample_metadata")
+        return track
 
     @staticmethod
     def _group_runs(labels: list) -> list[tuple]:
@@ -871,6 +1197,18 @@ class OncoPlot(BasePlot):
         bottom = [t for t in self.tracks if t.side == "bottom"]
         left = [t for t in self.tracks if t.side == "left"]
         right = [t for t in self.tracks if t.side == "right"]
+
+        auto_group_track = self._build_auto_group_track()
+        self._last_auto_group_track = auto_group_track
+        if auto_group_track is not None:
+            if auto_group_track.side == "top":
+                top = [*top, auto_group_track]
+            else:
+                bottom = [auto_group_track, *bottom]
+        render_tracks = [
+            *self.tracks,
+            *([auto_group_track] if auto_group_track is not None else []),
+        ]
 
         main_track = main_tracks[0]
         # A continuous main matrix has a colorbar, not categorical swatches: put
@@ -987,7 +1325,9 @@ class OncoPlot(BasePlot):
         # legends: single source of truth, gathered from every track —
         # categorical swatches plus any numeric tracks set to colorbar="legend".
         self.clear_legends()
-        for track in self.tracks:
+        for track in render_tracks:
+            if getattr(track, "_shares_main_cmap", False) and not numeric_main:
+                continue
             for name, color_dict in (track.legend_entries() or {}).items():
                 self.add_legend(name, color_dict)
             spec = (
@@ -1114,7 +1454,16 @@ class OncoPlot(BasePlot):
                     "type": type(t).__name__,
                     **getattr(t, "summary_info", {}),
                 }
-                for t in self.tracks
+                for t in (
+                    [
+                        *self.tracks,
+                        *(
+                            [self._last_auto_group_track]
+                            if self._last_auto_group_track is not None
+                            else []
+                        ),
+                    ]
+                )
             ],
             "feature_group_by": str(self._feature_groups["by"])
             if self._feature_groups

@@ -472,9 +472,16 @@ def test_grouping_sections_matrix_and_titles():
         .render()
     )
 
-    # 3 feature groups x 2 sample groups = 6 heatmap sub-axes (each a QuadMesh)
-    heatmap_axes = [ax for ax in op.fig.axes if ax.collections]
+    # 3 feature groups x 2 sample groups = 6 heatmap sub-axes (2 rows each)
+    # plus 2 default top group-bar sub-axes (1 row each)
+    heatmap_axes = [
+        ax for ax in op.fig.axes if ax.collections and ax.get_ylim()[0] == 2
+    ]
+    group_bar_axes = [
+        ax for ax in op.fig.axes if ax.collections and ax.get_ylim()[0] == 1
+    ]
     assert len(heatmap_axes) == 3 * 2
+    assert len(group_bar_axes) == 2
     titles = {txt.get_text() for ax in op.fig.axes for txt in ax.texts}
     assert {"A", "B", "C", "X", "Y"} <= titles
 
@@ -490,8 +497,11 @@ def test_grouping_sections_aligned_tracks_with_shared_scale():
         .render()
     )
 
-    # no feature grouping -> 1 row; 2 sample groups -> 2 matrix sections
-    heatmap_axes = [ax for ax in op.fig.axes if ax.collections]
+    # no feature grouping -> 1 row; 2 sample groups -> 2 matrix sections (6 rows each)
+    # plus 2 default top group-bar sub-axes (1 row each)
+    heatmap_axes = [
+        ax for ax in op.fig.axes if ax.collections and ax.get_ylim()[0] == 6
+    ]
     assert len(heatmap_axes) == 2
     # the bar got a shared y-range fixed before the per-section slicing
     bar = next(tr for tr in op.tracks if isinstance(tr, BarTrack))
@@ -696,7 +706,7 @@ def test_grouped_sample_labels_centred_on_section_cells():
         .render(show_sample_labels=True)
     )
     heatmap_axes = sorted(
-        (ax for ax in op.fig.axes if ax.collections),
+        (ax for ax in op.fig.axes if ax.collections and ax.get_ylim()[0] == 6),
         key=lambda ax: ax.get_position().x0,
     )
     gutters = sorted(op._sample_gutter_axes, key=lambda ax: ax.get_position().x0)
