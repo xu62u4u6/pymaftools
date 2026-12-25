@@ -423,6 +423,18 @@ def _stagger_xticklabels(fig, ax) -> None:
             tick.set_pad(tick.get_pad() + row * 1.2 * label.get_fontsize())
 
 
+def _wrap_text_to_width(text: str, width_points: float, fontsize: float) -> str:
+    """Wrap each paragraph of ``text`` to fit approximately ``width_points``."""
+    import textwrap
+
+    max_chars = max(int(width_points / (0.58 * fontsize)), 12)
+    return "\n".join(
+        line
+        for paragraph in text.split("\n")
+        for line in (textwrap.wrap(paragraph, width=max_chars) or [""])
+    )
+
+
 def plot_rainfall(
     maf: pd.DataFrame,
     sample: str | None = None,
@@ -598,7 +610,10 @@ default "substitution"
             snv_only=(color_by == "substitution"),
         )
 
-    fig, ax, legend_ax = style.fig_with_legend(figsize, legend_width=0.16)
+    fig_width, fig_height = float(figsize[0]), float(figsize[1])
+    compact = fig_width < 8.0 or fig_height < 3.5
+    legend_width = 0.18 if compact else 0.16
+    fig, ax, legend_ax = style.fig_with_legend(figsize, legend_width=legend_width)
 
     # Subtle alternating chromosome background bands for genomic orientation.
     if len(chrom_spans) > 1:
@@ -635,12 +650,15 @@ default "substitution"
             for c_name, _, _ in chrom_spans
         ]
         ax.set_xticks(centers)
-        ax.set_xticklabels(labels, fontsize=8 if len(labels) <= 24 else 7)
-        ax.set_xlabel("Chromosome")
+        ax.set_xticklabels(
+            labels, fontsize=7 if compact or len(labels) > 24 else 8
+        )
+        ax.set_xlabel("Chromosome", fontsize=9 if compact else None)
     else:
-        ax.set_xlabel("Genomic position")
+        ax.set_xlabel("Genomic position", fontsize=9 if compact else None)
 
     title_base = f"Rainfall Plot{f' - {resolved_sample}' if resolved_sample else ''}"
+    title_width_pts = max((fig_width * (1.0 - legend_width) - 1.1) * 72.0, 120.0)
     if detect_kataegis:
         thresh_y = float(np.log10(max(max_mean_distance, 1.0)))
         ax.axhline(
@@ -708,10 +726,14 @@ default "substitution"
                 )
             n_k = len(clusters)
             plural = "cluster" if n_k == 1 else "clusters"
-            ax.set_title(
+            title_fontsize = 8.5 if compact else 10.5
+            title_text = (
                 f"{title_base}  |  {n_k} kataegis {plural} detected "
-                f"({'; '.join(summaries[:3])}{'...' if n_k > 3 else ''})",
-                fontsize=10.5,
+                f"({'; '.join(summaries[:3])}{'...' if n_k > 3 else ''})"
+            )
+            ax.set_title(
+                _wrap_text_to_width(title_text, title_width_pts, title_fontsize),
+                fontsize=title_fontsize,
             )
         else:
             dist_txt = (
@@ -719,19 +741,40 @@ default "substitution"
                 if float(max_mean_distance).is_integer()
                 else f"{max_mean_distance:g} bp"
             )
-            ax.set_title(
+            title_fontsize = 8.5 if compact else 10.0
+            title_text = (
                 f"{title_base}\n"
                 f"No kataegis clusters detected "
                 f"(min_mutations={min_mutations}, max_mean_distance<={dist_txt}; "
-                f"{n_events_before_diff} variants)",
-                fontsize=10,
+                f"{n_events_before_diff} variants)"
+            )
+            ax.set_title(
+                _wrap_text_to_width(title_text, title_width_pts, title_fontsize),
+                fontsize=title_fontsize,
             )
     else:
-        ax.set_title(title_base)
+        title_fontsize = 9.5 if compact else 12.0
+        ax.set_title(
+            _wrap_text_to_width(title_base, title_width_pts, title_fontsize),
+            fontsize=title_fontsize,
+        )
 
-    ax.set_ylabel("log10 inter-mutation distance")
+    if fig_height < 3.5:
+        ax.set_ylabel("log10 inter-mutation\ndistance", fontsize=8.5)
+    else:
+        ax.set_ylabel("log10 inter-mutation distance")
     style.style_axes(ax)
-    style.draw_legend_cards(legend_ax, {legend_title: present})
+    if compact:
+        style.draw_legend_cards(
+            legend_ax,
+            {legend_title: present},
+            fontsize=8,
+            title_fontsize=9.5,
+            item_offset_y=0.095,
+            title_offset_y=0.125,
+        )
+    else:
+        style.draw_legend_cards(legend_ax, {legend_title: present})
     fig.tight_layout()
     if len(chrom_spans) > 1:
         _stagger_xticklabels(fig, ax)
