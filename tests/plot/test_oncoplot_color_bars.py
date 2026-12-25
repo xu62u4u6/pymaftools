@@ -450,3 +450,18 @@ def test_group_samples_titles_never_overlap_group_bar_or_top_bar():
         assert not tb.overlaps(bar_label.get_window_extent())
         for strip_ax in strip_axes:
             assert not tb.overlaps(strip_ax.get_window_extent())
+
+
+def test_add_bar_functional_group_dedups_legend_when_matrix_uses_functional_cmap():
+    table = _maf_table()
+    collapsed = table.collapse_classes()
+    op = (
+        collapsed.plot.oncoplot(figsize=(10, 6), cmap=ColorManager.FUNCTIONAL_CMAP)
+        .main()
+        .add_bar("mutations_count")
+        .add_freq(style="bar")
+        .render()
+    )
+    assert op.has_legend("Mutation")
+    assert not op.has_legend("mutations_count")
+    assert not op.has_legend("freq")

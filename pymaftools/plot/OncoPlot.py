@@ -544,7 +544,13 @@ class OncoPlot(BasePlot):
             elif color_by == "functional_group":
                 counts = self._functional_group_counts(require_match=False)
                 data = counts
-                track_kwargs.setdefault("cmap", self.color_manager.FUNCTIONAL_CMAP)
+                bar_cmap = track_kwargs.setdefault(
+                    "cmap", self.color_manager.FUNCTIONAL_CMAP
+                )
+                if all(self.cmap.get(c) == bar_cmap.get(c) for c in counts.columns):
+                    shares_main_cmap = True
+                    if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
+                        track_kwargs.setdefault("show_legend", False)
             elif color_by == "class":
                 counts, class_cmap = self._sample_class_counts()
                 if counts.empty:
@@ -561,7 +567,13 @@ class OncoPlot(BasePlot):
                 counts = self._functional_group_counts(require_match=True)
                 if counts is not None:
                     data = counts
-                    track_kwargs.setdefault("cmap", self.color_manager.FUNCTIONAL_CMAP)
+                    bar_cmap = track_kwargs.setdefault(
+                        "cmap", self.color_manager.FUNCTIONAL_CMAP
+                    )
+                    if all(self.cmap.get(c) == bar_cmap.get(c) for c in counts.columns):
+                        shares_main_cmap = True
+                        if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
+                            track_kwargs.setdefault("show_legend", False)
                 elif self._has_categorical_classes():
                     counts, class_cmap = self._sample_class_counts()
                     expected = pd.to_numeric(
