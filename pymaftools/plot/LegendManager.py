@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import warnings
+from numbers import Integral
 
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.patches import Rectangle
 from matplotlib import colormaps
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize
-from typing import Any
+from typing import Any, Literal, NamedTuple
 import matplotlib.axes as Axes
 
 
@@ -27,6 +29,15 @@ def _swatch_kwargs(
         "edgecolor": default_edgecolor,
         "linewidth": default_linewidth,
     }
+
+
+class _LegendBlock(NamedTuple):
+    """A legend title with the entries that must stay below it."""
+
+    title: str
+    items: list[tuple[str, Any]]
+    colorbar: dict[str, Any] | None
+    height: float  # axes fraction, with the gap to the next legend
 
 
 class LegendManager:
@@ -52,6 +63,8 @@ class LegendManager:
         self.legend_dict: dict[str, dict[str, str]] = {}
         self.shape_dict: dict[str, dict[str, str]] = {}  # For shape legends
         self.numeric_legends: dict[str, dict[str, Any]] = {}  # For numeric colorbars
+        # Space taken by the last plot_legends() call, in nominal column widths.
+        self.drawn_width = 1.0
 
     def set_axis(self, ax: Axes.Axes) -> LegendManager:
         """
@@ -148,6 +161,8 @@ class LegendManager:
         legend_gap: float = 0.03,
         colorbar_width: float = 0.55,
         colorbar_height: float = 0.022,
+        ncols: int | Literal["auto"] = 1,
+        column_width: float | None = None,
     ) -> LegendManager:
         """
         Plot all legends.
@@ -167,17 +182,27 @@ class LegendManager:
         start_y : float
             Starting Y position.
         rect_width : float
-            Color rectangle width.
+            Color rectangle width (fraction of a column).
         rect_height : float
             Color rectangle height.
         text_offset_x : float
-            Text X offset relative to color rectangle.
+            X position of the item text (fraction of a column).
         title_offset_y : float
             Y offset after title.
         item_offset_y : float
             Y offset between items.
         legend_gap : float
             Gap between legends.
+        ncols : int or "auto", default 1
+            Number of columns, filled top to bottom and then left to right.
+            ``"auto"`` opens a new column when the current one is full; a legend
+            longer than a whole column continues in the next one under the
+            title ``"<name> (cont.)"``. A number spreads whole legends over at
+            most that many columns of similar height.
+        column_width : float, optional
+            Nominal width of a column (axes fraction). By default the columns
+            share the axis equally. A column whose text is longer gets wider,
+            so neighbouring columns never overlap.
 
         Returns
         -------
@@ -190,7 +215,15 @@ class LegendManager:
             raise ValueError(
                 "No axis provided. Please set axis using set_axis() or provide ax parameter."
             )
+        is_count = isinstance(ncols, Integral) and not isinstance(ncols, bool)
+        if ncols != "auto" and not (is_count and ncols >= 1):
+            raise ValueError(
+                f"The number of legend columns must be 1, 2, ... or 'auto'; got "
+                f'{ncols!r}. Try render(legend_ncols="auto") on an OncoPlot, or '
+                'plot_legends(ncols="auto").'
+            )
 
+        self.drawn_width = 1.0
         # Return if there is nothing to draw
         if not self.legend_dict and not self.numeric_legends:
             return self
@@ -198,7 +231,6 @@ class LegendManager:
         # Clear axis and set basic properties
         target_ax.clear()
         target_ax.axis("off")
-        target_ax.set_xlim(0, 1)
         target_ax.set_ylim(0, 1)
 
         # Spacing arguments are axes fractions, but glyphs are sized in points:
@@ -215,15 +247,43 @@ class LegendManager:
             item_offset_y=item_offset_y,
         )
 
-        # Plot legends from top to bottom
-        y_position = start_y
+        # Swatch legends first, then continuous colorbars (numeric legends).
+        blocks = [
+            _LegendBlock(
+                name,
+                list(color_dict.items()),
+                None,
+                title_offset_y + len(color_dict) * item_offset_y + legend_gap,
+            )
+            for name, color_dict in self.legend_dict.items()
+        ] + [
+            _LegendBlock(
+                info["label"],
+                [],
+                info,
+                title_offset_y + colorbar_height + item_offset_y + legend_gap,
+            )
+            for info in self.numeric_legends.values()
+        ]
+        columns = [blocks]
+        if ncols == "auto":
+            room_for_items = start_y - title_offset_y - legend_gap
+            items_per_column = max(1, int(room_for_items / item_offset_y + 1e-9))
+            blocks = self._split_long_legends(blocks, items_per_column, item_offset_y)
+        if ncols != 1:
+            columns = self._arrange_columns(blocks, ncols, start_y)
+        # One x unit is one nominal column, whatever the number of columns.
+        shared_equally = column_width is None or len(columns) == 1
+        target_ax.set_xlim(0, len(columns) if shared_equally else 1 / column_width)
 
-        for legend_name, color_dict in self.legend_dict.items():
-            # Plot legend title
+        def draw_block(
+            block: _LegendBlock, x_offset: float, y_position: float
+        ) -> float:
+            """Draw one legend from ``y_position`` down; return where the next starts."""
             target_ax.text(
-                0.05,
+                x_offset + 0.05,
                 y_position,
-                legend_name,
+                block.title,
                 fontsize=title_fontsize,
                 fontweight="bold",
                 va="top",
@@ -231,69 +291,143 @@ class LegendManager:
             )
             y_position -= title_offset_y
 
-            # Plot legend items
-            for label, color in color_dict.items():
-                # Plot color rectangle
+            for label, color in block.items:
                 rect = Rectangle(
-                    (0.05, y_position - rect_height / 2),
+                    (x_offset + 0.05, y_position - rect_height / 2),
                     rect_width,
                     rect_height,
                     **_swatch_kwargs(color),
                 )
                 rect.set_clip_on(False)  # label text is never clipped either
                 target_ax.add_patch(rect)
-
-                # Plot label text
                 target_ax.text(
-                    text_offset_x,
+                    x_offset + text_offset_x,
                     y_position,
                     label,
                     fontsize=fontsize,
                     va="center",
                     ha="left",
                 )
-
                 y_position -= item_offset_y
 
-            # Add spacing between legends
-            y_position -= legend_gap
+            if block.colorbar is not None:
+                info = block.colorbar
+                cax = target_ax.inset_axes(
+                    [
+                        x_offset + 0.05,
+                        y_position - colorbar_height,
+                        colorbar_width,
+                        colorbar_height,
+                    ],
+                    transform=target_ax.transData,
+                )
+                sm = ScalarMappable(
+                    norm=Normalize(vmin=info["vmin"], vmax=info["vmax"]),
+                    cmap=info["colormap"],
+                )
+                cbar = target_ax.figure.colorbar(sm, cax=cax, orientation="horizontal")
+                cbar.set_ticks([info["vmin"], info["vmax"]])
+                cbar.set_ticklabels([f"{info['vmin']:.3g}", f"{info['vmax']:.3g}"])
+                cbar.ax.tick_params(labelsize=fontsize, length=2, width=0.5, pad=1)
+                cbar.outline.set_linewidth(0)
+                # leave room for the colorbar and its tick labels below
+                y_position -= colorbar_height + item_offset_y
+            return y_position - legend_gap
 
-        # Continuous colorbars (numeric legends) stacked below the swatch legends.
-        for legend_name, info in self.numeric_legends.items():
-            target_ax.text(
-                0.05,
-                y_position,
-                info["label"],
-                fontsize=title_fontsize,
-                fontweight="bold",
-                va="top",
-                ha="left",
-            )
-            y_position -= title_offset_y
-            cax = target_ax.inset_axes(
-                [0.05, y_position - colorbar_height, colorbar_width, colorbar_height]
-            )
-            sm = ScalarMappable(
-                norm=Normalize(vmin=info["vmin"], vmax=info["vmax"]),
-                cmap=info["colormap"],
-            )
-            cbar = target_ax.figure.colorbar(sm, cax=cax, orientation="horizontal")
-            cbar.set_ticks([info["vmin"], info["vmax"]])
-            cbar.set_ticklabels([f"{info['vmin']:.3g}", f"{info['vmax']:.3g}"])
-            cbar.ax.tick_params(labelsize=fontsize, length=2, width=0.5, pad=1)
-            cbar.outline.set_linewidth(0)
-            # leave room for the colorbar and its tick labels below
-            y_position -= colorbar_height + item_offset_y + legend_gap
+        lowest_y = start_y
+        column_start = 0.0
+        for column in columns:
+            n_texts, n_colorbars = len(target_ax.texts), len(target_ax.child_axes)
+            y_position = start_y
+            for block in column:
+                y_position = draw_block(block, column_start, y_position)
+            lowest_y = min(lowest_y, y_position)
 
-        if y_position < 0:
+            if len(columns) > 1:
+                drawn = [
+                    *(text.get_window_extent() for text in target_ax.texts[n_texts:]),
+                    *(
+                        cax.get_tightbbox()
+                        for cax in target_ax.child_axes[n_colorbars:]
+                    ),
+                ]
+                (origin, _), (unit, _) = target_ax.transData.transform([(0, 0), (1, 0)])
+                pixels_per_unit = unit - origin
+                text_end = (max(box.x1 for box in drawn) - origin) / pixels_per_unit
+                gap = self._COLUMN_GAP_PT / 72 * target_ax.figure.dpi / pixels_per_unit
+                self.drawn_width = max(column_start + 1, text_end)
+                column_start = max(column_start + 1, text_end + gap)
+
+        if lowest_y < -1e-9:
+            more_columns = (
+                ""
+                if ncols == "auto"
+                else 'pass legend_ncols="auto" to continue in more columns '
+                '(plot_legends: ncols="auto"), '
+            )
             warnings.warn(
                 "Legend content does not fit in the legend axis and is clipped "
-                "at the bottom; enlarge the figure height or reduce the number "
-                "of legend entries / font sizes.",
+                f"at the bottom; {more_columns}enlarge the figure height or reduce "
+                "the number of legend entries / font sizes.",
                 UserWarning,
                 stacklevel=2,
             )
         return self
+
+    # Clear space between the longest text of a column and the next column.
+    _COLUMN_GAP_PT = 10
+
+    @staticmethod
+    def _split_long_legends(
+        blocks: list[_LegendBlock], items_per_column: int, item_offset_y: float
+    ) -> list[_LegendBlock]:
+        """Cut legends that no single column can hold into column-sized parts."""
+        parts = []
+        for block in blocks:
+            n_items = len(block.items)
+            for first in range(0, max(n_items, 1), items_per_column):
+                items = block.items[first : first + items_per_column]
+                parts.append(
+                    block._replace(
+                        title=block.title if first == 0 else f"{block.title} (cont.)",
+                        items=items,
+                        height=block.height - (n_items - len(items)) * item_offset_y,
+                    )
+                )
+        return parts
+
+    @staticmethod
+    def _arrange_columns(
+        blocks: list[_LegendBlock], ncols: int | Literal["auto"], column_height: float
+    ) -> list[list[_LegendBlock]]:
+        """Assign legends to columns in reading order.
+
+        ``"auto"`` fills each column up to ``column_height``. A number uses the
+        lowest height that needs no more than ``ncols`` columns.
+        """
+
+        def fill(limit: float) -> list[list[_LegendBlock]]:
+            columns: list[list[_LegendBlock]] = [[]]
+            used = 0.0
+            for block in blocks:
+                if columns[-1] and used + block.height > limit + 1e-9:
+                    columns.append([])
+                    used = 0.0
+                columns[-1].append(block)
+                used += block.height
+            return columns
+
+        if ncols == "auto":
+            return fill(column_height)
+        ends = np.cumsum([0.0, *(block.height for block in blocks)])
+        tallest = max(block.height for block in blocks)
+        limits = sorted(
+            height
+            for first, start in enumerate(ends)
+            for height in ends[first + 1 :] - start
+            if height >= tallest - 1e-9
+        )
+        return next(columns for columns in map(fill, limits) if len(columns) <= ncols)
 
     @staticmethod
     def _physical_spacing_floor(

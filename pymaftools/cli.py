@@ -50,14 +50,24 @@ _SAMPLE_COLUMN_NAMES = (
 )
 """Header names recognised as the sample-ID column of a ``--samples`` table."""
 
+_PATIENT_COLUMN_NAMES = (
+    "PATIENT_ID",
+    "patient_ID",
+    "patient_id",
+    "Patient Identifier",
+    "patient",
+)
+"""Header names recognised as the patient-ID column of a ``--samples`` table."""
 
-def read_sample_list(path: str, sample_col: str | None = None) -> list[str]:
-    """Read the full sample universe for ``--samples``.
 
-    Accepts a plain list (one ID per line) or a tab/comma-separated table such
-    as a cBioPortal ``data_clinical_sample.txt``. ``#`` lines are skipped. In a
-    table the ID column is ``sample_col``, or the first header matching
-    :data:`_SAMPLE_COLUMN_NAMES`; otherwise the first field of each line.
+def _read_sample_table(
+    path: str,
+    sample_col: str | None = None,
+    patient_col: str | None = None,
+) -> tuple[list[str], list[str] | None, str | None]:
+    """Read sample IDs (and optional patient IDs) from a ``--samples`` file.
+
+    Returns ``(samples, patient_ids, resolved_patient_col)``.
     """
     import csv
 
@@ -72,27 +82,75 @@ def read_sample_list(path: str, sample_col: str | None = None) -> list[str]:
         else [[line.strip()] for line in lines]
     )
     header = [name.strip() for name in rows[0]]
+    has_header = False
     if sample_col is not None:
         if sample_col not in header:
             raise ValueError(
                 f"--sample-col {sample_col!r} not in the header of {path!r}: "
                 f"{header[:20]}"
             )
-        column = header.index(sample_col)
-        rows = rows[1:]
+        sample_idx = header.index(sample_col)
+        has_header = True
     else:
-        column = next(
+        sample_idx = next(
             (header.index(name) for name in _SAMPLE_COLUMN_NAMES if name in header),
             None,
         )
-        if column is None:
-            column = 0
+        if sample_idx is not None:
+            has_header = True
         else:
-            rows = rows[1:]
-    samples = [row[column].strip() for row in rows if len(row) > column]
-    samples = [sample for sample in samples if sample]
+            sample_idx = 0
+
+    if patient_col is not None:
+        if not delimiter:
+            raise ValueError(
+                f"--patient-col {patient_col!r} requires a tab- or comma-separated "
+                f"table with a header; {path!r} appears to be a plain ID list."
+            )
+        if patient_col not in header:
+            raise ValueError(
+                f"--patient-col {patient_col!r} not in the header of {path!r}: "
+                f"{header[:20]}"
+            )
+        patient_idx = header.index(patient_col)
+        resolved_patient_col: str | None = patient_col
+        has_header = True
+    elif has_header:
+        patient_idx = next(
+            (header.index(name) for name in _PATIENT_COLUMN_NAMES if name in header),
+            None,
+        )
+        resolved_patient_col = header[patient_idx] if patient_idx is not None else None
+    else:
+        patient_idx = None
+        resolved_patient_col = None
+
+    data_rows = rows[1:] if has_header else rows
+    samples: list[str] = []
+    patient_ids: list[str] | None = [] if patient_idx is not None else None
+    for row in data_rows:
+        sample_id = row[sample_idx].strip() if len(row) > sample_idx else ""
+        if not sample_id:
+            continue
+        samples.append(sample_id)
+        if patient_ids is not None and patient_idx is not None:
+            patient_ids.append(
+                row[patient_idx].strip() if len(row) > patient_idx else ""
+            )
     if len(set(samples)) != len(samples):
         raise ValueError(f"--samples file {path!r} contains duplicate sample IDs.")
+    return samples, patient_ids, resolved_patient_col
+
+
+def read_sample_list(path: str, sample_col: str | None = None) -> list[str]:
+    """Read the full sample universe for ``--samples``.
+
+    Accepts a plain list (one ID per line) or a tab/comma-separated table such
+    as a cBioPortal ``data_clinical_sample.txt``. ``#`` lines are skipped. In a
+    table the ID column is ``sample_col``, or the first header matching
+    :data:`_SAMPLE_COLUMN_NAMES`; otherwise the first field of each line.
+    """
+    samples, _, _ = _read_sample_table(path, sample_col=sample_col)
     return samples
 
 
@@ -100,7 +158,47 @@ def _gene_table(maf, args):
     """Gene x sample table over the declared universe (``--samples``) if any."""
     samples_path = getattr(args, "samples", None)
     if samples_path:
-        samples = read_sample_list(samples_path, getattr(args, "sample_col", None))
+        patient_col = getattr(args, "patient_col", None)
+        samples, patient_ids, resolved_patient_col = _read_sample_table(
+            samples_path,
+            sample_col=getattr(args, "sample_col", None),
+            patient_col=patient_col,
+        )
+        if patient_ids is not None:
+            missing = [
+                sample for sample, patient in zip(samples, patient_ids) if not patient
+            ]
+            if missing:
+                if (
+                    patient_col is not None
+                    or getattr(args, "analysis_unit", "sample") == "patient"
+                ):
+                    raise ValueError(
+                        f"--samples file {samples_path!r} is missing patient IDs in "
+                        f"column {resolved_patient_col!r} for {len(missing)} sample(s) "
+                        f"(e.g. {missing[:5]}). Fill in those patient IDs or specify "
+                        "another column with --patient-col NAME."
+                    )
+                warnings.warn(
+                    f"--samples column {resolved_patient_col!r} is missing values for "
+                    f"{len(missing)} sample(s) (e.g. {missing[:5]}); patient IDs were "
+                    "not attached. Pass --patient-col NAME with a complete column "
+                    "to use --analysis-unit patient.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                import pandas as pd
+
+                from .core.SampleManifest import SampleManifest
+
+                manifest = SampleManifest(
+                    pd.DataFrame(
+                        {"patient_id": patient_ids, "eligible": True},
+                        index=samples,
+                    )
+                )
+                return maf.to_gene_table(sample_manifest=manifest)
         return maf.to_gene_table(samples=samples)
     warnings.warn(
         "No --samples given: the sample universe is only the samples with at least "
@@ -150,24 +248,25 @@ def _top_genes(table, top: int) -> list[dict[str, Any]]:
 
 
 def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
-    from .core.MAF import MAF
+    from .core.MAF import MAF, repeated_variants
     from .core.maf_io import label_missing_classes
     from .provenance import session_info
 
     full = MAF.read_maf(args.maf, validate=args.validate)
     report = full.ingest_report
-    classes = label_missing_classes(full["Variant_Classification"]).value_counts()
+    variants = full[~repeated_variants(full)]
+    classes = label_missing_classes(variants["Variant_Classification"]).value_counts()
     nonsynonymous = full.filter_maf(MAF.nonsynonymous_types)
     table = _gene_table(nonsynonymous, args)
     return {
         "command": "inspect",
         "ingest_report": report.to_dict() if report is not None else None,
-        "n_events": int(len(full)),
+        "n_events": int(len(variants)),
         "n_samples_with_events": int(full["sample_ID"].nunique()),
         "n_samples": int(table.shape[1]),
         "sample_universe_source": "samples_file" if args.samples else "maf_events",
         "n_genes": int(full["Hugo_Symbol"].nunique()),
-        "n_nonsynonymous_events": int(len(nonsynonymous)),
+        "n_nonsynonymous_events": int((~repeated_variants(nonsynonymous)).sum()),
         "variant_classification_counts": {
             str(name): int(count) for name, count in classes.items()
         },
@@ -225,8 +324,43 @@ def cmd_interactions(args: argparse.Namespace) -> dict[str, Any]:
 
     maf = _read_maf(args.maf, args.validate, args.all_classes)
     table = _gene_table(maf, args)
-    stats = somatic_interactions(table, top=args.top, alpha=args.alpha)
-    stats.attrs[PROVENANCE_ATTR]["parameters"].update(_cli_parameters(args))
+    if (
+        args.analysis_unit == "patient"
+        and table.sample_manifest is None
+        and "patient_id" not in table.sample_metadata.columns
+    ):
+        raise ValueError(
+            "--analysis-unit patient requires patient IDs, but none were found. "
+            "Pass --samples <file> pointing to a tab- or comma-separated table with "
+            f"a patient-ID column ({', '.join(_PATIENT_COLUMN_NAMES[:3])}, ...), "
+            "or name it explicitly with --patient-col NAME."
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stats = somatic_interactions(
+            table,
+            top=args.top,
+            alpha=args.alpha,
+            analysis_unit=args.analysis_unit,
+        )
+    for caught_warning in caught:
+        message = str(caught_warning.message)
+        if "several samples in this table" in message:
+            if args.samples and table.sample_manifest is not None:
+                cli_hint = " CLI fix: pass --analysis-unit patient."
+            else:
+                cli_hint = (
+                    " CLI fix: pass --samples <clinical.tsv> with a patient-ID "
+                    "column (or --patient-col NAME) and --analysis-unit patient."
+                )
+            message = message + cli_hint
+        warnings.warn(message, caught_warning.category, stacklevel=2)
+    extra_params: dict[str, Any] = {"analysis_unit": args.analysis_unit}
+    if getattr(args, "patient_col", None):
+        extra_params["patient_col"] = args.patient_col
+    stats.attrs[PROVENANCE_ATTR]["parameters"].update(
+        _cli_parameters(args, **extra_params)
+    )
     if args.output:
         if args.output.endswith(".json"):
             from .provenance import to_json
@@ -337,6 +471,12 @@ def _add_maf_arguments(parser: argparse.ArgumentParser, validate_default: str) -
         help="sample-ID column of a --samples table (default: SAMPLE_ID, "
         "Tumor_Sample_Barcode, ... or the first column)",
     )
+    parser.add_argument(
+        "--patient-col",
+        metavar="NAME",
+        help="patient-ID column of a --samples table (default: PATIENT_ID, "
+        "patient_id, ... if present)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -379,6 +519,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_maf_arguments(inter, validate_default="strict")
     inter.add_argument("--top", type=int, default=25, help="most mutated genes to test")
     inter.add_argument("--alpha", type=float, default=0.05, help="BH-FDR threshold")
+    inter.add_argument(
+        "--analysis-unit",
+        choices=("sample", "patient"),
+        default="sample",
+        help="statistical unit: test each sample independently (default) or merge "
+        "samples per patient first (requires patient IDs via --samples)",
+    )
     inter.add_argument(
         "--all-classes",
         action="store_true",

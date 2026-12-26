@@ -15,6 +15,7 @@ from pymaftools.io.vcf.adapters import (
 )
 from pymaftools.io.vcf.consensus import (
     build_concordance_summary,
+    deduplicate_vcf_dataframe,
     merge_caller_vcfs,
     sort_vcf_dataframe,
     summarize_cohort_consensus,
@@ -161,7 +162,7 @@ class VCF(pd.DataFrame):
                 + frame["alt"]
             )
             if len(paths) > 1:
-                frame = frame[~frame.index.duplicated(keep="first")]
+                frame = deduplicate_vcf_dataframe(frame)
         else:
             frame = pd.DataFrame(
                 columns=list(VCF_RECORD_COLUMNS),

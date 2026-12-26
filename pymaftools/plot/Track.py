@@ -494,6 +494,7 @@ class BarTrack(Track):
         unit: str | None = None,
         vmax: float | None = None,
         scale: str = "linear",
+        show_legend: bool = True,
     ) -> None:
         if grow not in ("out", "in"):
             raise ValueError(f"grow must be 'out' or 'in'; got {grow!r}")
@@ -518,6 +519,7 @@ class BarTrack(Track):
         self.show_label = True
         self.unit = unit
         self.vmax = vmax
+        self.show_legend = show_legend
         # Pinned value-axis max (set by OncoPlot._pin_bar_scales so same-unit
         # tracks and the sliced sections of one track share one scale).
         self._shared_max: float | None = None
@@ -642,10 +644,11 @@ class BarTrack(Track):
         vmax = self._axis_max()
         grows_left = (self.side == "left") == (self.grow == "out")
 
-        if self.bar_value and frame.shape[1] == 1:
-            totals = frame.iloc[:, 0].to_numpy(dtype=float)
+        if self.bar_value:
+            all_nan = frame.isna().all(axis=1).to_numpy()
+            totals = offset
             for i, value in enumerate(totals):
-                if np.isnan(value):
+                if all_nan[i]:
                     continue
                 if horizontal:
                     # Written past the bar's end, on whichever side it grows to.
@@ -739,7 +742,7 @@ class BarTrack(Track):
     def legend_entries(self) -> dict[str, dict] | None:
         # A legend only makes sense for the stacked (cmap) form; a single series
         # drawn in one ``color`` has nothing to key.
-        if not self.cmap:
+        if not self.show_legend or not self.cmap:
             return None
         present = {c: self.cmap[c] for c in self.frame.columns if c in self.cmap}
         if not present:

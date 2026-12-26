@@ -24,6 +24,23 @@ producer-aware MAF input, and errors that say how to fix the call.
   `allow_mixed_builds=True`.
 * `read_maf()` keeps `Entrez_Gene_Id` as text; scripts that compare it numerically
   must cast it.
+* **One variant total per MAF (#91):** a variant annotated to several genes was
+  counted once per gene in `mutations_count`, `counts_by_functional_group`, the
+  `tmb_*` columns, `summary_stats()`, the overview, burden, composition, Ti/Tv,
+  VAF and rainfall plots, `to_base_change_pivot_table()`, `to_sigprofiler()` and
+  `pymaftools inspect`. All now count it once per sample, in its most damaging
+  class, as `calculate_tmb_audit()` does, and `detect_kataegis()` no longer
+  reports false clusters made of such copies. Gene-level results still include
+  every gene. A file loaded with `validate="warn"` that lists a variant twice in
+  one gene is also counted once in the totals. MAFs with one row per variant,
+  such as GDC masked MAFs, give the same results as before.
+* **Lollipops draw exactly one transcript (#85):** positions from different
+  transcripts used to be added together. The only transcript is used, or else the
+  only one with `CANONICAL == "YES"`, with a warning. Ambiguous genes, and
+  different protein lengths without a transcript column, now raise; pass
+  `transcript=` to `maf.plot.lollipop()` or `get_protein_info()`. The figure names
+  the transcript and says how many mutations it leaves out, and so does
+  `save(summary=True)`.
 * **Removed** `utils.geneset` (`read_GMT`, `read_gmt`, `fetch_msigdb_geneset`) and
   `ASCStackingModel`: unused inside the package and project-specific. Use
   `gseapy.read_gmt` / `gseapy.Msigdb().get_gmt()`, and
@@ -152,6 +169,12 @@ removal release.
   genes are significant with Fisher's test, 10 with burden quartiles, and none
   with burden quartiles plus LUAD/LUSC (lowest FDR 0.0501). Default calls are
   unchanged; results gain `test_method` and `n_strata` columns.
+* **Patients with several samples (#93):** `somatic_interactions()` warns when
+  several samples belong to one patient, because their shared mutations are
+  counted repeatedly; the numbers do not change. The new
+  `analysis_unit="patient"` (also on `table.plot.somatic_interactions()`) merges
+  each patient's samples before testing, so all counts are patients. Patient IDs
+  come from the `SampleManifest` or `sample_metadata["patient_id"]`.
 
 ### 🧩 Cohort access and per-class counts
 
@@ -191,6 +214,9 @@ look different for another reason, see *Plot fixes*.
 * `BarTrack(value_format=...)` sets the text of `bar_value=True` labels. Labels
   of bars that grow to the left are now written past the bar's end instead of
   on top of it.
+* **`OncoPlot.render(legend_ncols=...)`** lays legends out in several columns
+  (#78); `"auto"` opens a new column when one is full. The figure gets wider, so
+  the matrix keeps its size. The default stays one column.
 
 ### 🧭 Error messages
 
@@ -219,6 +245,12 @@ look different for another reason, see *Plot fixes*.
   matrix that installs the declared minimum and the latest dependency versions.
 
 ### 🐛 Correctness and usability
+
+* `read_maf(deduplicate=True)` keeps the row with the most damaging class instead
+  of the first one in the file, so the result no longer depends on row order, and
+  the ingest report says how many dropped rows had another class (#92). The
+  shared ranking, also used by `calculate_tmb_audit()`, now puts nonsynonymous
+  classes before `Splice_Region`; audited TMB values do not change.
 
 * **A missing `Variant_Classification` counts as mutated (`"Unknown"`).**
   `to_gene_table()` / `to_pivot_table()` and `to_mutation_table()` turned a
@@ -484,6 +516,19 @@ rendered PNG bytes verified identical to the previous `dev`).
   spacing at the physical text height, so legend titles no longer overlap the
   first entry on short figures; a `UserWarning` is raised when legends overflow
   the legend axis.
+* **Interaction heatmap (#94):** a caption under the title names the test, its
+  strata and the number of samples or patients; the title used to be the same for
+  every test. `figure_summary()` reports the same facts.
+* **Cohort comparison forest plot (#94):** each side of OR = 1 names the cohort it
+  favours, and an odds ratio of zero is marked with a left-pointing triangle
+  instead of a right-pointing one. The docs of `compare_cohorts()` and
+  `mutation_enrichment_test()` state that `odds_ratio` above 1 favours the first
+  cohort or group.
+* **Rainfall plot (#94):** chromosome labels no longer touch; crowded ones move to
+  a lower row.
+* **OncoPlot titles (#94):** group names, bar labels and long figure titles no
+  longer overlap or leave the page. Long names break into lines or move to a line
+  of their own; bar labels get a free row when something is next to them.
 
 ### 🤖 Reusable AI assets
 
@@ -503,8 +548,8 @@ rendered PNG bytes verified identical to the previous `dev`).
 
 ### ✅ Validation
 
-* The `dev` suite after merging #21-#25 passes 409 tests (7 skipped, 10
-  deselected), on the declared minimum and the latest dependency versions.
+* The test suite passes on Python 3.10 to 3.14, and with both the declared
+  minimum and the latest dependency versions.
 * Warning-free Sphinx, Ruff, and wheel/sdist metadata checks are release gates.
 
 ---

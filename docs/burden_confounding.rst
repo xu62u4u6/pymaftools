@@ -32,6 +32,9 @@ The same arguments draw the heatmap:
    )
    figure.savefig("interactions_stratified.png", dpi=200, bbox_inches="tight")
 
+The caption under the title names the test, the strata and the number of samples
+or patients, so figures with and without stratification can be told apart.
+
 Stratification adjusts only for the strata supplied. Confounding within a bin
 can remain, and many small strata reduce power. Report the arguments used with
 the results.

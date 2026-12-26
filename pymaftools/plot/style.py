@@ -153,6 +153,11 @@ def draw_legend_cards(
     legend_ax,
     categorical: dict[str, dict[str, str]] | None = None,
     numeric: dict[str, dict] | None = None,
+    *,
+    fontsize: float = 10,
+    title_fontsize: float = 12,
+    item_offset_y: float = 0.07,
+    title_offset_y: float = 0.09,
 ) -> None:
     """Draw the house legend panel on ``legend_ax`` via ``LegendManager``.
 
@@ -185,11 +190,11 @@ def draw_legend_cards(
     # axis is short/wide, so the tight OncoPlot values overlap.
     manager.plot_legends(
         ax=legend_ax,
-        fontsize=10,
-        title_fontsize=12,
+        fontsize=fontsize,
+        title_fontsize=title_fontsize,
         start_y=0.98,
         rect_height=0.04,
-        item_offset_y=0.07,
-        title_offset_y=0.09,
+        item_offset_y=item_offset_y,
+        title_offset_y=title_offset_y,
         legend_gap=0.06,
     )

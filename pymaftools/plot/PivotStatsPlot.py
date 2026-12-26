@@ -13,6 +13,7 @@ from __future__ import annotations
 
 # Standard library imports
 from itertools import combinations
+from typing import Literal
 import warnings
 
 # Third-party imports
@@ -141,6 +142,7 @@ class PivotStatsPlot(BasePlot):
         *,
         burden_strata: int | None = None,
         strata_col: str | None = None,
+        analysis_unit: Literal["sample", "patient"] = "sample",
     ):
         """Draw the co-occurrence / mutual-exclusivity heatmap.
 
@@ -161,6 +163,9 @@ class PivotStatsPlot(BasePlot):
             Passed to
             :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`
             for a burden- and/or subtype-stratified Mantel-Haenszel test.
+        analysis_unit : {"sample", "patient"}, default "sample"
+            ``"patient"`` merges the samples of each patient before testing; see
+            :meth:`~pymaftools.core.PivotTable.PivotTable.somatic_interactions`.
 
         Returns
         -------
@@ -177,6 +182,7 @@ class PivotStatsPlot(BasePlot):
             figsize=figsize,
             burden_strata=burden_strata,
             strata_col=strata_col,
+            analysis_unit=analysis_unit,
             _warning_stacklevel=3,
         )
         self.fig = fig

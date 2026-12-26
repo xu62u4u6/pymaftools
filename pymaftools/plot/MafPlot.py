@@ -37,6 +37,9 @@ class MafPlot:
     def compare_cohorts(self, other, **kwargs):
         """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.compare_cohorts`.
 
+        ``odds_ratio`` above 1 means the gene is mutated more often in this
+        cohort than in ``other``.
+
         .. deprecated:: 0.6.0
             Use :meth:`MAF.compare_cohorts`.
         """
@@ -46,7 +49,12 @@ class MafPlot:
         return self.maf.compare_cohorts(other, **kwargs)
 
     def forest(self, compare_result, **kwargs):
-        """Draw a forest-style plot from ``compare_cohorts`` output."""
+        """Draw a forest-style plot from ``compare_cohorts`` output.
+
+        ``odds_ratio`` above 1 (right of the dashed line) favours the first
+        cohort, i.e. the MAF ``compare_cohorts`` was called on; below 1 the
+        other. Both sides are labelled with the cohort names.
+        """
         from .wes import plot_cohort_comparison_forest
 
         return plot_cohort_comparison_forest(compare_result, **kwargs)
@@ -101,7 +109,7 @@ class MafPlot:
 
         return plot_top_genes(self.maf, **kwargs)
 
-    def lollipop(self, gene, *, protein_domains_path=None, **kwargs):
+    def lollipop(self, gene, *, transcript=None, protein_domains_path=None, **kwargs):
         """Build a :class:`~pymaftools.plot.LollipopPlot.LollipopPlot` for one gene.
 
         One-call entry point that wires the MAF's ``get_protein_info`` (mutation
@@ -112,6 +120,12 @@ class MafPlot:
         ----------
         gene : str
             Hugo gene symbol to plot.
+        transcript : str, optional
+            Transcript to draw when the gene is annotated on several, e.g.
+            ``"ENST00000320301"``. See
+            :meth:`~pymaftools.core.MAF.MAF.get_protein_info` for the choice
+            made without it. The ID used is shown on the x-axis, and the
+            number of mutations it leaves out above the plot.
         protein_domains_path : str, os.PathLike, or None, default None
             Path to a protein domains CSV; ``None`` uses the bundled dataset.
         **kwargs
@@ -121,15 +135,20 @@ class MafPlot:
         Raises
         ------
         ValueError
-            If the MAF has no usable ``Protein_position`` data for ``gene``.
+            If the MAF has no usable ``Protein_position`` data for ``gene``, or
+            the gene is on several transcripts and none can be chosen (the
+            message lists them).
 
         Examples
         --------
         >>> maf.plot.lollipop("TP53").plot()
+        >>> maf.plot.lollipop("PCDH15", transcript="ENST00000320301").plot()
         """
         from .LollipopPlot import LollipopPlot, resolve_lollipop_domains
 
-        AA_length, mutations_data = self.maf.get_protein_info(gene)
+        AA_length, mutations_data, transcript, left_out = self.maf._protein_info(
+            gene, transcript
+        )
         if AA_length is None and mutations_data:
             # cBioPortal / HGVSp-only inputs carry positions but no protein
             # length; take it from the domain table instead.
@@ -159,5 +178,7 @@ class MafPlot:
             protein_length=AA_length,
             domains=domains,
             mutations=mutations_data,
+            transcript=transcript,
+            mutations_left_out=left_out,
             **kwargs,
         )

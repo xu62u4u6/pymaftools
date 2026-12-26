@@ -105,41 +105,27 @@ _VARIANT_KEY = [
 """Columns that identify one variant in one sample, whatever gene annotates it."""
 
 
-def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
-    """Return the index of rows repeating a variant already represented.
+def _canonical_variant_classifications(classes: pd.Series) -> pd.Series:
+    """Resolve non-GDC ``Variant_Classification`` aliases without mutating values."""
+    alias_map = _load_variant_classification_aliases()
+    text = classes.astype(str)
+    return text.map(alias_map).fillna(text)
 
-    One row is retained per :data:`_VARIANT_KEY`; the choice depends only on
-    row content, never on row order (see :meth:`MAF.calculate_tmb_audit`).
+
+def _less_damaging_copies(events: pd.DataFrame, key: pd.DataFrame) -> pd.Index:
+    """Return the index of rows to drop so that one row per ``key`` remains.
+
+    A nonsynonymous class is retained over any other, so ``Splice_Region``
+    cannot replace a ``Missense_Mutation`` although its group ranks higher.
+    Non-GDC ``Variant_Classification`` aliases are resolved via the bundled
+    alias table for severity ranking without changing the stored label.
+    Then the most damaging functional group wins, then an annotated class over a
+    missing or ``"Unknown"`` one. Remaining ties are broken by the class, the
+    gene and every other column as text, never by row order.
     """
-
-    def chromosome_name(label: object) -> object:
-        rank, name = _chromosome_sort_key(label)
-        return name if rank == 99 else rank
-
-    missing_columns = [c for c in _VARIANT_KEY if c not in events.columns]
-    if missing_columns:
-        raise ValueError(
-            f"MAF is missing column(s) {missing_columns} needed to recognise "
-            f"repeated variants for TMB. Required: {_VARIANT_KEY}. Add them, or pass "
-            "deduplicate=False if every row is already a distinct variant."
-        )
-    key = pd.DataFrame(events[_VARIANT_KEY])
-    incomplete = key.isna()
-    if incomplete.any().any():
-        raise ValueError(
-            f"{int(incomplete.any(axis=1).sum())} event(s) counted for TMB have "
-            "missing values in "
-            f"{incomplete.columns[incomplete.any()].tolist()}, so repeated variants "
-            "cannot be recognised. Fill or drop those rows, or pass "
-            "deduplicate=False if every row is already a distinct variant."
-        )
-    chromosomes = key["Chromosome"].astype(object)
-    key["Chromosome"] = chromosomes.map(
-        {label: chromosome_name(label) for label in chromosomes.unique()}
-    )
-
     key = key[key.duplicated(keep=False)]
-    # Most damaging class first, then every column as text to break ties.
+    if key.empty:
+        return key.index
     leading = [
         column
         for column in ("Variant_Classification", "Hugo_Symbol")
@@ -149,11 +135,180 @@ def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
     text = events.loc[key.index, [*leading, *others]].astype(str)
     ranking = [text[column] for column in text.columns]
     if "Variant_Classification" in leading:
-        group = text["Variant_Classification"].map(FUNCTIONAL_GROUP).fillna("Other")
-        ranking.insert(0, group.map(FUNCTIONAL_ORDER.index))
+        classes = events.loc[key.index, "Variant_Classification"]
+        unannotated = maf_io.missing_class_mask(classes) | classes.eq("Unknown")
+        canonical = _canonical_variant_classifications(text["Variant_Classification"])
+        group = canonical.map(FUNCTIONAL_GROUP).fillna("Other")
+        ranking = [
+            ~canonical.isin(MAF.nonsynonymous_types),
+            group.map(FUNCTIONAL_ORDER.index),
+            unannotated,
+            *ranking,
+        ]
     ranked = pd.concat(ranking, axis=1, ignore_index=True)
     ranked = ranked.sort_values(list(ranked.columns), kind="stable").index
     return ranked[key.loc[ranked].duplicated(keep="first")]
+
+
+def _unify_chromosome_names(key: pd.DataFrame) -> pd.DataFrame:
+    """Return ``key`` with one spelling per chromosome (``chr1`` and ``1``)."""
+
+    def chromosome_name(label: object) -> object:
+        rank, name = _chromosome_sort_key(label)
+        return name if rank == 99 else rank
+
+    chromosomes = key["Chromosome"].astype(object)
+    names = {label: chromosome_name(label) for label in chromosomes.unique()}
+    return pd.DataFrame(key).assign(Chromosome=chromosomes.map(names))
+
+
+def _repeated_variant_rows(events: pd.DataFrame) -> pd.Index:
+    """Return the index of rows repeating a variant already represented.
+
+    One row is retained per :data:`_VARIANT_KEY`; the choice depends only on
+    row content, never on row order (see :meth:`MAF.calculate_tmb_audit`).
+    """
+    missing_columns = [c for c in _VARIANT_KEY if c not in events.columns]
+    if missing_columns:
+        raise ValueError(
+            f"MAF is missing column(s) {missing_columns} needed to recognise "
+            f"repeated variants for TMB. Required: {_VARIANT_KEY}. Add them, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    key = events[_VARIANT_KEY]
+    incomplete = key.isna()
+    if incomplete.any().any():
+        raise ValueError(
+            f"{int(incomplete.any(axis=1).sum())} event(s) counted for TMB have "
+            "missing values in "
+            f"{incomplete.columns[incomplete.any()].tolist()}, so repeated variants "
+            "cannot be recognised. Fill or drop those rows, or pass "
+            "deduplicate=False if every row is already a distinct variant."
+        )
+    return _less_damaging_copies(events, _unify_chromosome_names(key))
+
+
+def repeated_variants(events: pd.DataFrame) -> np.ndarray:
+    """Flag rows repeating a variant that another row of the sample represents.
+
+    A variant annotated to several genes or transcripts has several rows. To
+    count variants regardless of gene, count ``events[~repeated_variants(events)]``;
+    gene-level results use every row.
+
+    Identity and retained row are those of :meth:`MAF.calculate_tmb_audit`.
+    Samples come from ``sample_ID``, else ``Tumor_Sample_Barcode``. A row
+    without a complete identity cannot be recognised as a repeat and is not
+    flagged; no row is when an identity column is absent.
+    """
+    sample_col = "sample_ID" if "sample_ID" in events else "Tumor_Sample_Barcode"
+    columns = [sample_col, *_VARIANT_KEY[1:]]
+    if not set(columns).issubset(events.columns):
+        return np.zeros(len(events), dtype=bool)
+    numbered = pd.DataFrame(events).copy(deep=False)
+    numbered.index = pd.RangeIndex(len(numbered))
+    key = _unify_chromosome_names(numbered[columns].dropna())
+    return numbered.index.isin(_less_damaging_copies(numbered, key))
+
+
+def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
+    """Map each transcript ID to its mutation count and protein length.
+
+    Most mutated first; rows without an ID come last as ``"no transcript ID"``.
+    """
+    entries = []
+    for transcript_id, rows in mutations.groupby("transcript_id", dropna=False):
+        lengths = sorted(rows["length"].dropna().astype(int).unique())
+        size = f"{'/'.join(map(str, lengths))} aa" if lengths else "unknown length"
+        blank = pd.isna(transcript_id)
+        name = "no transcript ID" if blank else transcript_id
+        entries.append((blank, -len(rows), name, f"{len(rows)} mutation(s), {size}"))
+    return {name: description for _, _, name, description in sorted(entries)}
+
+
+def _select_transcript(
+    mutations: pd.DataFrame, gene: str, requested: str | None
+) -> tuple[pd.DataFrame, str | None, dict[str, int]]:
+    """Return the ``mutations`` of ``gene`` on one transcript, its ID, and the
+    number of mutations left out as ``{reason: count}``.
+
+    Each transcript has its own amino-acid coordinates, so positions are never
+    combined across them. Only transcripts with an amino-acid position are
+    candidates. The ID is ``None`` when the MAF names no transcript.
+    Warnings point three frames up (the caller of the public method).
+    """
+    placed = mutations["position"].notna()
+    ids = mutations["transcript_id"]
+    if ids[placed].isna().all():
+        if requested is not None and placed.any():
+            raise ValueError(
+                f"transcript={requested!r} cannot be applied: the MAF has no "
+                f"transcript ID for {gene} (looked in "
+                f"{', '.join(maf_io.TRANSCRIPT_COLUMNS)}). Omit transcript=, or "
+                "add a Transcript_ID column."
+            )
+        return mutations, None, {}
+
+    unversioned = ids.map(maf_io.unversioned_transcript)
+    transcripts = _describe_transcripts(mutations[placed])
+    listing = "\n  ".join(f"{name}: {text}" for name, text in transcripts.items())
+
+    if requested is not None:
+        base = maf_io.unversioned_transcript(requested)
+        chosen = unversioned.eq(base) if requested == base else ids.eq(requested)
+        if not (chosen & placed).any():
+            # A versioned request also fits rows that state no version.
+            chosen = ids.eq(base)
+        if not (chosen & placed).any():
+            raise ValueError(
+                f"{gene} has no mutation with an amino-acid position on transcript "
+                f"{requested!r}. Its transcripts in this MAF:\n  {listing}\n"
+                "Pass one of them, e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(transcripts))!r})."
+            )
+    else:
+        candidates = unversioned[placed].dropna().unique()
+        canonical = unversioned[placed & mutations["canonical"]].dropna().unique()
+        if len(candidates) > 1 and len(canonical) != 1:
+            raise ValueError(
+                f"{gene} is annotated on {len(candidates)} transcripts, whose "
+                "amino-acid positions cannot be combined, and CANONICAL == 'YES' "
+                f"does not single one out:\n  {listing}\n"
+                "Choose one, e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(transcripts))!r})."
+            )
+        chosen = unversioned.eq((candidates if len(candidates) == 1 else canonical)[0])
+
+    versions = ids[chosen].unique()
+    transcript = versions[0] if len(versions) == 1 else unversioned[chosen].iloc[0]
+
+    not_chosen = mutations[placed & ~chosen]
+    n_without_id = int(not_chosen["transcript_id"].isna().sum())
+    left_out = {
+        "on other transcripts": len(not_chosen) - n_without_id,
+        "without a transcript ID": n_without_id,
+    }
+    left_out = {reason: count for reason, count in left_out.items() if count}
+    if requested is None and left_out:
+        others = _describe_transcripts(not_chosen)
+        if len(candidates) > 1:
+            choice = f"the canonical transcript {transcript}"
+            fix = (
+                "To draw another transcript, call e.g. maf.plot.lollipop("
+                f"{gene!r}, transcript={next(iter(others))!r})."
+            )
+        else:
+            choice = f"transcript {transcript}"
+            fix = "Fill in the missing transcript IDs to include them."
+        warnings.warn(
+            f"{gene}: using {choice} and leaving out {len(not_chosen)} of "
+            f"{int(placed.sum())} mutation(s), whose amino-acid positions belong to "
+            "another or an unknown transcript ("
+            + "; ".join(f"{name}: {text}" for name, text in others.items())
+            + f"). {fix}",
+            UserWarning,
+            stacklevel=4,
+        )
+    return mutations[chosen], transcript, left_out
 
 
 class MAF(pd.DataFrame):
@@ -367,8 +522,12 @@ class MAF(pd.DataFrame):
             problem found; ``"warn"`` loads the data unchanged and emits one
             warning; ``"off"`` only records problems in the report.
         deduplicate : bool, default False
-            Drop exact duplicate events (same sample, chromosome, gene,
-            positions and alleles) instead of reporting them as a problem.
+            Keep one row per event (same sample, chromosome, gene, positions
+            and alleles) instead of reporting duplicates as a problem. The row
+            with the most damaging ``Variant_Classification`` is kept, ranked as
+            in :meth:`calculate_tmb_audit`; ties are broken by row content,
+            never by row order. The report gives the number of dropped rows and
+            how many of them had another class than the row kept.
 
         Returns
         -------
@@ -458,9 +617,12 @@ class MAF(pd.DataFrame):
         event_keys = ["sample_ID", "Chromosome", *cls.index_col]
         if deduplicate:
             present_keys = [key for key in event_keys if key in maf.columns]
-            duplicated = maf.duplicated(subset=present_keys)
-            report.dropped_duplicate_rows = int(duplicated.sum())
-            maf = maf.loc[~duplicated]
+            dropped = _less_damaging_copies(maf, maf[present_keys])
+            report.dropped_duplicate_rows = len(dropped)
+            report.dropped_conflicting_class_rows = maf_io.count_class_conflicts(
+                maf, dropped, key_columns=present_keys
+            )
+            maf = maf.drop(index=dropped)
 
         maf_io.audit_events(
             maf,
@@ -829,10 +991,12 @@ class MAF(pd.DataFrame):
         Duplicates are removed after all event filters, so a variant counts
         when *any* of its annotation rows passes: a variant that is missense in
         one gene and silent in an overlapping gene is one nonsynonymous
-        mutation. Among passing rows the ledger retains the most damaging
-        functional group (``variant_groups.FUNCTIONAL_ORDER``), then the
-        alphabetically first ``Variant_Classification`` and ``Hugo_Symbol``,
-        then the remaining columns compared as text. The others are marked
+        mutation. Among passing rows the ledger retains a nonsynonymous class
+        (:attr:`MAF.nonsynonymous_types`) over any other, then the most damaging
+        functional group (``variant_groups.FUNCTIONAL_ORDER``), then an
+        annotated class over a missing one, then the alphabetically first
+        ``Variant_Classification`` and ``Hugo_Symbol``, then the remaining
+        columns compared as text. The others are marked
         ``"duplicate_event"``. Neither the count nor the retained row depends
         on input row order.
         """
@@ -1421,8 +1585,21 @@ class MAF(pd.DataFrame):
             sample_manifest.validate_event_samples(self["sample_ID"])
 
         events = _record_missing_classes(self, stacklevel=2)
-        mutation_table = events.pivot_table(
-            index=events.index,
+        numbered = pd.DataFrame(events).copy()
+        mutation_index_values = events.index.to_numpy()
+        numbered.index = pd.RangeIndex(len(numbered))
+
+        cell_key = pd.DataFrame(
+            {
+                "_mutation_index": mutation_index_values,
+                "sample_ID": numbered["sample_ID"].to_numpy(),
+            },
+            index=numbered.index,
+        )
+        dropped_cells = _less_damaging_copies(numbered, cell_key)
+        cell_events = numbered.drop(index=dropped_cells)
+        mutation_table = cell_events.pivot_table(
+            index=events.index.take(cell_events.index),
             columns="sample_ID",
             values="Variant_Classification",
             aggfunc="first",
@@ -1447,15 +1624,22 @@ class MAF(pd.DataFrame):
             )
 
         # Build feature_metadata from MAF rows (one row per unique mutation index)
-        metadata = pd.DataFrame(events).copy()
+        metadata_key = pd.DataFrame(
+            {"_mutation_index": mutation_index_values},
+            index=numbered.index,
+        )
+        dropped_metadata = _less_damaging_copies(numbered, metadata_key)
+        metadata = numbered.drop(index=dropped_metadata).copy()
+        metadata.index = events.index.take(metadata.index)
         if (
             self.index.name in self._FEATURE_META_COLS
             and self.index.name not in metadata.columns
         ):
-            metadata[self.index.name] = self.index.to_numpy()
+            metadata[self.index.name] = metadata.index.to_numpy()
         present_cols = [c for c in self._FEATURE_META_COLS if c in metadata.columns]
-        deduped = metadata.loc[~metadata.index.duplicated(keep="first"), present_cols]
-        mutation_table.feature_metadata = deduped.reindex(mutation_table.index)
+        mutation_table.feature_metadata = metadata[present_cols].reindex(
+            mutation_table.index
+        )
 
         if sample_manifest is not None:
             mutation_table = mutation_table.with_scientific_context(
@@ -1490,12 +1674,20 @@ class MAF(pd.DataFrame):
         """
         Count the number of mutations per sample.
 
+        A variant listed in several rows of one sample (annotated to several
+        genes or transcripts) counts once, by the identity
+        :meth:`calculate_tmb_audit` uses: ``sample_ID``, ``Chromosome``,
+        ``Start_Position``, ``Reference_Allele`` and ``Tumor_Seq_Allele2``.
+        Rows where one of these is missing cannot be recognised as repeats, so
+        each of them counts; so does every row when a whole column is absent.
+
         Returns
         -------
         pd.Series
             Series indexed by sample ID with mutation counts as values.
         """
-        return self.groupby(self.sample_ID).size()
+        samples = pd.DataFrame(self)[["sample_ID"]]
+        return samples[~repeated_variants(self)].groupby("sample_ID").size()
 
     # Prefix for the per-functional-group mutation-count columns stored in sample_metadata.
     TMB_PREFIX = "tmb_"
@@ -1508,6 +1700,11 @@ class MAF(pd.DataFrame):
         (``core.variant_groups.FUNCTIONAL_GROUP``) and counts raw mutations per
         sample per group (integer counts, *not* per-Mb TMB).
 
+        Variants are counted once, as in :attr:`mutations_count`, so the groups
+        of a sample sum to its ``mutations_count``. A variant whose rows
+        disagree on the class counts in the group of its most damaging row, as
+        ranked in :meth:`calculate_tmb_audit`, whatever the row order.
+
         Note: counts reflect *this MAF's* events. If the MAF was filtered (e.g.
         nonsynonymous-only) before conversion, the breakdown is of that subset.
 
@@ -1515,11 +1712,14 @@ class MAF(pd.DataFrame):
         -------
         pd.DataFrame
             Indexed by sample ID; columns in ``FUNCTIONAL_ORDER``
-            (``Truncating``, ``Splice``, ``Inframe``, ``Missense``, ``Silent``,
+            (``Truncating``, ``Splice``, ``Missense``, ``In-frame``, ``Silent``,
             ``Other``), integer counts.
         """
-        groups = self.Variant_Classification.map(FUNCTIONAL_GROUP).fillna("Other")
-        return pd.crosstab(self.sample_ID, groups).reindex(
+        events = pd.DataFrame(self)[["sample_ID", "Variant_Classification"]]
+        events = events[~repeated_variants(self)]
+        canonical = _canonical_variant_classifications(events["Variant_Classification"])
+        groups = canonical.map(FUNCTIONAL_GROUP).fillna("Other")
+        return pd.crosstab(events["sample_ID"], groups).reindex(
             columns=FUNCTIONAL_ORDER, fill_value=0
         )
 
@@ -1727,7 +1927,8 @@ class MAF(pd.DataFrame):
         """
         Build a base-change pivot table with transition/transversion stats.
 
-        Only SNPs are considered.  The returned PivotTable has base-change
+        Only SNPs are considered, and a variant annotated to several genes
+        counts once per sample.  The returned PivotTable has base-change
         categories as rows and samples as columns, with ``ti``, ``tv``, and
         ``ti/tv`` ratio stored in ``sample_metadata``.
 
@@ -1737,8 +1938,9 @@ class MAF(pd.DataFrame):
             Pivot table of base-change counts with ti/tv metadata.
         """
         maf = self.copy()
-        base_change = maf.loc[
-            maf.Variant_Type == "SNP",
+        snp = maf.loc[maf.Variant_Type == "SNP"]
+        base_change = snp.loc[
+            ~repeated_variants(snp),
             ["Reference_Allele", "Tumor_Seq_Allele2", "sample_ID"],
         ]
         base_change["Base_Change"] = (
@@ -1784,14 +1986,27 @@ class MAF(pd.DataFrame):
         )
         return pivot_table
 
-    def get_protein_info(self, gene: str) -> tuple[int | None, list[dict]]:
+    def get_protein_info(
+        self, gene: str, transcript: str | None = None
+    ) -> tuple[int | None, list[dict]]:
         """
         Extract protein mutation information for a given gene.
+
+        Amino-acid positions are only comparable within one transcript, so
+        exactly one is used: ``transcript`` when given, else the only one the
+        gene is annotated on, else the only one with ``CANONICAL == "YES"``.
+        A warning gives the number of mutations left out by a choice made
+        without ``transcript``. Transcript IDs come from
+        ``Transcript_ID``, ``Annotation_Transcript`` or ``RefSeq``, the first
+        that is filled in for the gene.
 
         Parameters
         ----------
         gene : str
             Hugo gene symbol to query.
+        transcript : str, optional
+            Transcript to use, e.g. ``"ENST00000320301"``. Without a version it
+            matches every version in the MAF.
 
         Returns
         -------
@@ -1801,10 +2016,25 @@ class MAF(pd.DataFrame):
         mutations_data : list[dict]
             List of dicts with keys ``"position"``, ``"type"``, and
             ``"count"`` describing nonsynonymous mutations.
-        """
 
+        Raises
+        ------
+        ValueError
+            If the gene is on several transcripts and none can be chosen, if
+            ``transcript`` is not among them, if the chosen rows disagree on
+            the protein length, or if the MAF has no amino-acid positions.
+        """
+        AA_length, mutations_data, _, _ = self._protein_info(gene, transcript)
+        return AA_length, mutations_data
+
+    def _protein_info(
+        self, gene: str, transcript: str | None
+    ) -> tuple[int | None, list[dict], str | None, dict[str, int]]:
+        """:meth:`get_protein_info` plus the ID of the transcript used and the
+        mutations left out by that choice (see :func:`_select_transcript`)."""
         maf = self.filter_maf(self.nonsynonymous_types)
-        gene_rows = maf.loc[maf["Hugo_Symbol"] == gene]
+        gene_rows = pd.DataFrame(maf.loc[maf["Hugo_Symbol"] == gene])
+        gene_rows = gene_rows.reset_index(drop=True)
 
         # Position source, best first: VEP/GDC/cBioPortal Protein_position,
         # then HGVSp_Short (vcf2maf/cBioPortal), then Protein_Change
@@ -1826,36 +2056,56 @@ class MAF(pd.DataFrame):
                 "Protein_position, HGVSp_Short or Protein_Change."
             )
 
-        sub_df = pd.DataFrame(
-            {
-                "AA_Position": pd.to_numeric(positions, errors="coerce"),
-                "Variant_Classification": gene_rows["Variant_Classification"],
-            }
-        )
-
         # Total AA length from "858/1210" -> 1210. cBioPortal stores bare
         # positions, so the length may be unknown (None).
-        AA_length = None
+        lengths = None
         if "Protein_position" in gene_rows.columns:
             lengths = gene_rows["Protein_position"].map(maf_io.protein_length)
-            lengths = lengths.dropna()
-            if not lengths.empty:
-                AA_length = int(lengths.iloc[0])
+        canonical = False
+        if "CANONICAL" in gene_rows.columns:
+            canonical = gene_rows["CANONICAL"].eq("YES")
+        mutations = pd.DataFrame(
+            {
+                "position": pd.to_numeric(positions, errors="coerce"),
+                "type": gene_rows["Variant_Classification"],
+                "length": pd.to_numeric(lengths, errors="coerce"),
+                "transcript_id": maf_io.transcript_ids(gene_rows),
+                "canonical": canonical,
+            },
+            index=gene_rows.index,
+        )
+        mutations, transcript, left_out = _select_transcript(
+            mutations, gene, transcript
+        )
+
+        length_counts = mutations["length"].dropna().astype(int).value_counts()
+        if len(length_counts) > 1:
+            by_count = sorted(length_counts.items(), key=lambda item: (-item[1], item))
+            on_transcript = f" on transcript {transcript}" if transcript else ""
+            argument = f", transcript={transcript!r}" if transcript else ""
+            raise ValueError(
+                f"{gene} has mutations{on_transcript} with different protein lengths ("
+                + ", ".join(
+                    f"{size} aa: {count} mutation(s)" for size, count in by_count
+                )
+                + "), whose amino-acid positions cannot be combined. Keep one length, "
+                f"e.g. maf[maf['Protein_position'].str.endswith('/{by_count[0][0]}', "
+                f"na=False)].plot.lollipop({gene!r}{argument})"
+                + ("." if transcript else ", or add a Transcript_ID column.")
+            )
+        AA_length = int(length_counts.index[0]) if len(length_counts) else None
 
         # count mutations and to dict
         mutations_data = (
-            sub_df.dropna(subset=["AA_Position", "Variant_Classification"])
-            .astype({"AA_Position": int})
-            .groupby(["AA_Position", "Variant_Classification"])
+            mutations.dropna(subset=["position", "type"])
+            .astype({"position": int})
+            .groupby(["position", "type"])
             .size()
             .reset_index(name="count")
-            .rename(
-                columns={"AA_Position": "position", "Variant_Classification": "type"}
-            )
             .to_dict(orient="records")
         )
 
-        return AA_length, mutations_data
+        return AA_length, mutations_data, transcript, left_out
 
     @staticmethod
     def infer_protein_length(
@@ -1973,7 +2223,9 @@ class MAF(pd.DataFrame):
         Convert and write the MAF in SigProfilerMatrixGenerator format.
 
         Renames columns to match the SigProfilerMatrixGenerator standard and
-        filters to rows whose ``Variant_Type`` is SNP, INS, or DEL.
+        filters to rows whose ``Variant_Type`` is SNP, INS, or DEL. A variant
+        annotated to several genes is written once per sample, so mutation
+        matrices built from the file count it once.
 
         Parameters
         ----------
@@ -1981,17 +2233,17 @@ class MAF(pd.DataFrame):
             Destination TSV file path.
         """
         rename_dict = {
-            "Sample": "sample_ID",
-            "chrom": "Chromosome",
-            "pos_start": "Start_Position",
-            "pos_end": "End_Position",
-            "ref": "Reference_Allele",
-            "alt": "Tumor_Seq_Allele2",
-            "mut_type": "Variant_Type",
+            "sample_ID": "Sample",
+            "Chromosome": "chrom",
+            "Start_Position": "pos_start",
+            "End_Position": "pos_end",
+            "Reference_Allele": "ref",
+            "Tumor_Seq_Allele2": "alt",
+            "Variant_Type": "mut_type",
         }
-        maf = self.copy().rename(columns=rename_dict)
-
-        maf = maf[maf["Variant_Type"].isin(["SNP", "INS", "DEL"])]
+        maf = self[self["Variant_Type"].isin(["SNP", "INS", "DEL"])].copy()
+        maf = maf[~repeated_variants(maf)]
+        maf = maf.rename(columns=rename_dict)
         maf.to_csv(output_path, sep="\t", index=False)
 
     def select_samples(self, sample_IDs: list[str]) -> MAF:
@@ -2015,7 +2267,8 @@ class MAF(pd.DataFrame):
 
         Computes sample count, mutated gene count, variant count, median
         variants per sample, missense fraction, and (when columns permit)
-        SNV fraction and Ti/Tv ratio directly on the current MAF rows.
+        SNV fraction and Ti/Tv ratio on the current MAF. A variant annotated to
+        several genes counts once per sample, as in :attr:`mutations_count`.
 
         Returns
         -------

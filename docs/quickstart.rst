@@ -44,7 +44,8 @@ Problems that would silently change results stop the read with an explanation
      - fill (e.g. ``Unknown``) or drop those rows
    * - duplicate events
      - each copy becomes a false ``Multi_Hit``
-     - ``read_maf(..., deduplicate=True)``
+     - ``read_maf(..., deduplicate=True)`` keeps the row with the most damaging
+       class; the report says how many dropped rows had another class
    * - mixed ``NCBI_Build`` or ``chr1``/``1``
      - two coordinate systems in one table
      - lift over / harmonize first
