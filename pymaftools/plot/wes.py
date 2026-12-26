@@ -650,9 +650,7 @@ default "substitution"
             for c_name, _, _ in chrom_spans
         ]
         ax.set_xticks(centers)
-        ax.set_xticklabels(
-            labels, fontsize=7 if compact or len(labels) > 24 else 8
-        )
+        ax.set_xticklabels(labels, fontsize=7 if compact or len(labels) > 24 else 8)
         ax.set_xlabel("Chromosome", fontsize=9 if compact else None)
     else:
         ax.set_xlabel("Genomic position", fontsize=9 if compact else None)
