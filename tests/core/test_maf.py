@@ -366,8 +366,17 @@ def test_read_csv_reindex_and_sigprofiler_export(tmp_path):
     maf.to_sigprofiler(out_path)
     written = pd.read_csv(out_path, sep="\t")
 
-    assert "sample_ID" in written.columns
-    assert set(written["Variant_Type"].unique()).issubset({"SNP", "INS", "DEL"})
+    assert {
+        "Sample",
+        "pos_start",
+        "pos_end",
+        "ref",
+        "alt",
+        "mut_type",
+    }.issubset(written.columns)
+    assert "sample_ID" not in written.columns
+    assert "Variant_Type" not in written.columns
+    assert set(written["mut_type"].unique()).issubset({"SNP", "INS", "DEL"})
 
 
 def test_get_protein_info_returns_mutation_summary():

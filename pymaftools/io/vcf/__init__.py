@@ -17,6 +17,7 @@ from .adapters import (
 )
 from .consensus import (
     build_concordance_summary,
+    deduplicate_vcf_dataframe,
     merge_caller_vcfs,
     sort_vcf_dataframe,
     summarize_cohort_consensus,
@@ -49,6 +50,7 @@ __all__ = [
     "build_concordance_summary",
     "chrom_sort_key",
     "classify_variant_type",
+    "deduplicate_vcf_dataframe",
     "detect_caller_adapter",
     "get_caller_adapter",
     "list_caller_adapters",

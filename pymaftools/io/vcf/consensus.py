@@ -174,6 +174,43 @@ def _aggregate_metrics(
     return result
 
 
+def deduplicate_vcf_dataframe(frame: pd.DataFrame) -> pd.DataFrame:
+    """Deduplicate identical variant index keys deterministically.
+
+    When duplicate index labels exist, retains the row with the highest
+    ``tumor_dp``, then highest ``tumor_ad``, then highest ``tumor_af`` (missing
+    values sorted last). Remaining ties are broken by lexicographical text
+    comparison across all columns in sorted column-name order, never by input
+    row order. Frames without duplicate keys are returned unchanged.
+    """
+    if frame.empty or not frame.index.duplicated().any():
+        return frame
+
+    dup_mask = np.asarray(frame.index.duplicated(keep=False), dtype=bool)
+    dup_positions = np.flatnonzero(dup_mask)
+    dup_frame = frame.iloc[dup_positions]
+
+    ranking: list[pd.Series] = []
+    for col in ("tumor_dp", "tumor_ad", "tumor_af"):
+        if col in dup_frame.columns:
+            numeric = pd.to_numeric(dup_frame[col], errors="coerce").reset_index(
+                drop=True
+            )
+            ranking.append(numeric.isna())
+            ranking.append(-numeric.fillna(0.0))
+
+    for col in sorted(dup_frame.columns, key=str):
+        ranking.append(dup_frame[col].astype(str).reset_index(drop=True))
+
+    ranked = pd.concat(ranking, axis=1, ignore_index=True)
+    order = ranked.sort_values(list(ranked.columns), kind="stable").index.to_numpy()
+    winner_local = order[~dup_frame.index[order].duplicated(keep="first")]
+
+    keep = ~dup_mask
+    keep[dup_positions[winner_local]] = True
+    return frame.iloc[keep].copy()
+
+
 def sort_vcf_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """Sort a harmonized VCF DataFrame in natural genomic order."""
     if df.empty:
@@ -244,9 +281,9 @@ def merge_caller_vcfs(
         return pd.DataFrame(columns=empty_columns, index=pd.Index([], dtype="object"))
 
     # Deduplicate duplicate keys within each caller before cross-caller voting
-    deduped_inputs: list[pd.DataFrame] = []
-    for frame in non_empty:
-        deduped_inputs.append(frame[~frame.index.duplicated(keep="first")])
+    deduped_inputs: list[pd.DataFrame] = [
+        deduplicate_vcf_dataframe(frame) for frame in non_empty
+    ]
 
     combined = pd.concat(deduped_inputs, axis=0)
     grouped = combined.groupby(level=0, sort=False)
