@@ -734,9 +734,7 @@ class OncoPlot(BasePlot):
         # whose matrix cells are all wild-type (e.g. manually edited freq).
         missing_breakdown = (target > 0) & (~positive_totals)
         if missing_breakdown.any():
-            fallback_col = (
-                "Unknown" if "Unknown" in class_cmap else ordered_classes[0]
-            )
+            fallback_col = "Unknown" if "Unknown" in class_cmap else ordered_classes[0]
             if fallback_col not in stacked.columns:
                 stacked[fallback_col] = 0.0
             stacked.loc[missing_breakdown, fallback_col] = target[missing_breakdown]
