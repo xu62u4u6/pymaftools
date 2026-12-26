@@ -556,6 +556,56 @@ class LollipopPlot(BasePlot):
         if n_cohorts == 0:
             raise ValueError("No cohort data provided")
 
+        def _normalize_transcript_id(value):
+            if value is None:
+                return None
+            try:
+                if pd.isna(value):
+                    return None
+            except (TypeError, ValueError):
+                pass
+            text = str(value).strip()
+            if (
+                not text
+                or text.upper() in {"NA", "NAN", "NONE", "NULL"}
+                or text in {".", "-"}
+            ):
+                return None
+            return text
+
+        entries = [
+            (cohort_name, aa_len, _normalize_transcript_id(refseq_id))
+            for cohort_name, (aa_len, _muts, _doms, refseq_id) in cohorts_data.items()
+        ]
+        distinct_transcripts = list(
+            dict.fromkeys(
+                transcript for _, _, transcript in entries if transcript is not None
+            )
+        )
+        distinct_lengths = list(dict.fromkeys(aa_len for _, aa_len, _ in entries))
+        if len(distinct_transcripts) > 1 or len(distinct_lengths) > 1:
+            details = "; ".join(
+                f"{name}: transcript="
+                f"{transcript if transcript is not None else '<missing>'}, "
+                f"AA_length={aa_len}"
+                for name, aa_len, transcript in entries
+            )
+            if len(distinct_transcripts) > 1:
+                raise ValueError(
+                    f"Cannot overlay cohorts for {gene} using different transcripts "
+                    f"({details}). Amino-acid positions from different transcripts are "
+                    "incompatible; align all cohorts to the same transcript first "
+                    f"(e.g. maf.get_protein_info({gene!r}, "
+                    f"transcript={distinct_transcripts[0]!r}))."
+                )
+            raise ValueError(
+                f"Cannot overlay cohorts for {gene} with mismatched protein lengths "
+                f"({details}). Align all cohorts to the same transcript and protein "
+                "length before calling plot_multi_cohort "
+                f"(e.g. maf.get_protein_info({gene!r}, transcript=...))."
+            )
+        shared_transcript = distinct_transcripts[0] if distinct_transcripts else None
+
         # Create figure with GridSpec
         fig = plt.figure(figsize=figsize)
         gs = GridSpec(
@@ -569,7 +619,7 @@ class LollipopPlot(BasePlot):
 
         # Create main plot instance for legend management
         first_cohort_data = list(cohorts_data.values())[0]
-        AA_length, mutations_data, domains_data, refseq_ID = first_cohort_data
+        AA_length, mutations_data, domains_data, _ = first_cohort_data
 
         main_plot = cls(
             protein_name=gene,
@@ -579,6 +629,7 @@ class LollipopPlot(BasePlot):
             config=config,
             domain_label_map=domain_label_map,
             mutation_label_map=mutation_label_map,
+            transcript=shared_transcript,
         )
 
         # Set up main plot with figure
@@ -612,6 +663,7 @@ class LollipopPlot(BasePlot):
                 config=config,
                 domain_label_map=domain_label_map,
                 mutation_label_map=mutation_label_map,
+                transcript=shared_transcript,
             )
 
             # Plot without legend (will be unified later)
