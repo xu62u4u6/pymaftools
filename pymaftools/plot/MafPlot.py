@@ -129,8 +129,9 @@ class MafPlot:
         protein_domains_path : str, os.PathLike, or None, default None
             Path to a protein domains CSV; ``None`` uses the bundled dataset.
         **kwargs
-            Forwarded to :class:`LollipopPlot` (e.g. ``config``,
-            ``domain_label_map``, ``mutation_label_map``).
+            Forwarded to :class:`LollipopPlot` (e.g. ``label_domains``,
+            ``label_top_n``, ``config``, ``domain_label_map``,
+            ``mutation_label_map``).
 
         Raises
         ------
@@ -143,6 +144,7 @@ class MafPlot:
         --------
         >>> maf.plot.lollipop("TP53").plot()
         >>> maf.plot.lollipop("PCDH15", transcript="ENST00000320301").plot()
+        >>> maf.plot.lollipop("KEAP1", label_top_n=10).plot()
         """
         from .LollipopPlot import LollipopPlot, resolve_lollipop_domains
 

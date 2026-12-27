@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib import colormaps
+from matplotlib.colors import to_rgb
 
 from . import style
 from .BasePlot import BasePlot
@@ -80,6 +81,73 @@ def resolve_lollipop_domains(
         return []
 
 
+_DARK_INK = "#111827"
+_LIGHT_INK = "#FFFFFF"
+_POINTS_PER_INCH = 72
+
+
+def _relative_luminance(color) -> float:
+    """WCAG 2 relative luminance of a matplotlib colour."""
+    channels = [
+        value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+        for value in to_rgb(color)
+    ]
+    return float(np.dot(channels, (0.2126, 0.7152, 0.0722)))
+
+
+def _readable_ink(background) -> str:
+    """Dark or white text colour, whichever contrasts more with ``background``.
+
+    White wins a near tie (within 10%): on mid-tone fills such as the default
+    blue both reach the same WCAG ratio, but white is easier to read.
+    """
+    luminance = _relative_luminance(background)
+
+    def contrast(ink):
+        lighter, darker = sorted((luminance, _relative_luminance(ink)), reverse=True)
+        return (lighter + 0.05) / (darker + 0.05)
+
+    prefer_light = 1.1 * contrast(_LIGHT_INK) >= contrast(_DARK_INK)
+    return _LIGHT_INK if prefer_light else _DARK_INK
+
+
+def _widest_uncovered_span(start, end, covers) -> tuple[float, float]:
+    """Longest part of ``start``-``end`` that no ``(start, end)`` in ``covers`` hides."""
+    best = (start, start)
+    left = start
+    for cover_start, cover_end in [*sorted(covers), (end, end)]:
+        right = min(cover_start, end)
+        if right - left > best[1] - best[0]:
+            best = (left, right)
+        left = max(left, cover_end)
+    return best
+
+
+def _boxes_overlap(boxes, others) -> np.ndarray:
+    """Matrix of which ``boxes`` overlap which ``others`` (rows of x0, y0, x1, y1)."""
+    boxes = np.asarray(boxes, dtype=float).reshape(-1, 1, 4)
+    others = np.asarray(others, dtype=float).reshape(1, -1, 4)
+    return (boxes[..., :2] < others[..., 2:]).all(axis=2) & (
+        boxes[..., 2:] > others[..., :2]
+    ).all(axis=2)
+
+
+def _segments_cross(segments, boxes) -> np.ndarray:
+    """Matrix of which ``segments`` (rows of x0, y0, x1, y1) pass through which ``boxes``."""
+    segments = np.asarray(segments, dtype=float).reshape(-1, 1, 4)
+    boxes = np.asarray(boxes, dtype=float).reshape(1, -1, 4)
+    start = segments[..., :2]
+    direction = segments[..., 2:] - start
+    # Exactly horizontal or vertical segments would divide by zero.
+    direction = np.where(direction == 0, 1e-9, direction)
+    to_low = (boxes[..., :2] - start) / direction
+    to_high = (boxes[..., 2:] - start) / direction
+    # Fractions of the segment at which it has entered / first left the box.
+    entered = np.minimum(to_low, to_high).max(axis=2)
+    left = np.maximum(to_low, to_high).min(axis=2)
+    return np.maximum(entered, 0) < np.minimum(left, 1)
+
+
 class LollipopPlot(BasePlot):
     """
     LollipopPlot class for creating protein domain and mutation visualizations.
@@ -100,6 +168,8 @@ class LollipopPlot(BasePlot):
         mutation_label_map=None,
         transcript=None,
         mutations_left_out=None,
+        label_domains=None,
+        label_top_n=None,
     ):
         """
         Initialize a new LollipopPlot object.
@@ -129,6 +199,16 @@ class LollipopPlot(BasePlot):
             Number of the gene's mutations that are not in ``mutations``, by
             reason, e.g. ``{"on other transcripts": 62}``. Stated above the plot
             and in :meth:`summary`.
+        label_domains : bool, optional
+            Print each domain's name inside its box where it fits; the legend
+            names every domain either way. Sets ``config["label_domains"]``
+            (default True).
+        label_top_n : int or bool, optional
+            Label up to this many lollipops with their ``"HGVSp_Short"``,
+            highest count first, then lowest position. ``0`` or ``False``
+            draws none, ``True`` the default number. Sets
+            ``config["label_top_n"]`` (default 5). The label names the most
+            frequent change of the lollipop, whose height counts all of them.
         """
         # Initialize BasePlot
         super().__init__()
@@ -158,11 +238,16 @@ class LollipopPlot(BasePlot):
             "tight_layout_rect": [0, 0, 0.88, 1],
             "legend": True,
             "legend_width": 0.18,
+            "label_domains": True,
+            "label_top_n": 5,
+            "domain_label_fontsizes": (9, 8, 7),  # Largest that fits the box
+            "hotspot_label_fontsize": 9,
         }
         # Merge user config with defaults
         self.config = self._default_config.copy()
         if config:
             self.config.update(config)
+        self._set_label_options(label_domains, label_top_n)
 
         # Calculated Attributes
         self.domain_top_y = (
@@ -181,6 +266,23 @@ class LollipopPlot(BasePlot):
 
         # Placeholders for plot objects
         self.ax_main = None
+        self.hotspot_labels = []
+        self._hotspots_without_room = []
+
+    def _set_label_options(self, label_domains, label_top_n):
+        """Store the label options that are given (not ``None``) in the config."""
+        if label_domains is not None:
+            self.config["label_domains"] = label_domains
+        if label_top_n is not None:
+            self.config["label_top_n"] = label_top_n
+        requested = self.config["label_top_n"]
+        if requested is True:
+            self.config["label_top_n"] = self._default_config["label_top_n"]
+        elif not isinstance(requested, (int, np.integer)) or requested < 0:
+            raise ValueError(
+                f"label_top_n must be 0 or a positive integer, got {requested!r}. "
+                "Use e.g. label_top_n=5, or label_top_n=0 for no hotspot labels."
+            )
 
     def _calculate_max_mutation_count(self):
         """Calculate the maximum mutation count from the mutations list."""
@@ -307,19 +409,30 @@ class LollipopPlot(BasePlot):
             zorder=1,
         )
 
+    def _placed_domains(self):
+        """``(start, end, label)`` of every domain that has coordinates."""
+        return [
+            (domain["Start"], domain["End"], domain.get("Label", "Unknown"))
+            for domain in self.domains
+            if pd.notna(domain.get("Start")) and pd.notna(domain.get("End"))
+        ]
+
+    def _domains_in_draw_order(self):
+        """Widest first, so that no domain is hidden behind a wider one."""
+        return sorted(self._placed_domains(), key=lambda domain: domain[0] - domain[1])
+
     def _plot_domains(self):
         """Plot domains and add to legend manager with custom labels."""
         if self.ax_main is None:
             return
-        domain_colors = {}
+        domain_colors = {
+            self.domain_label_map.get(label, label): self.domain_colors.get(
+                label, "lightgrey"
+            )
+            for _, _, label in self._placed_domains()
+        }
 
-        for domain in self.domains:
-            start = domain.get("Start")
-            end = domain.get("End")
-            label = domain.get("Label", "Unknown")
-            if start is None or end is None:
-                continue  # Skip if data missing
-
+        for start, end, label in self._domains_in_draw_order():
             domain_color = self.domain_colors.get(label, "lightgrey")
             rect = patches.Rectangle(
                 (start, self.config["domain_bottom_y"]),
@@ -332,13 +445,21 @@ class LollipopPlot(BasePlot):
             )
             self.ax_main.add_patch(rect)
 
-            # Use custom label if available, otherwise use original label
-            display_label = self.domain_label_map.get(label, label)
-            domain_colors[display_label] = domain_color
-
         # Add domain legend to LegendManager
         if domain_colors:
             self.add_legend("Domains", domain_colors)
+
+    def _head_y(self, count):
+        """Height of the head of a lollipop with ``count`` mutations."""
+        return (
+            self.min_lollipop_candy_y
+            + (count / self.max_mutation_count)
+            * self.config["max_additional_scaled_height"]
+        )
+
+    def _head_area(self, count):
+        """Marker area (points squared) of a lollipop head."""
+        return 50 + (count / self.max_mutation_count) * 100
 
     def _plot_mutations(self):
         """Plot lollipop sticks and candies and add to legend manager with custom labels."""
@@ -357,11 +478,7 @@ class LollipopPlot(BasePlot):
                 m_type, "#CCCCCC"
             )
 
-            # Calculate lollipop top Y position
-            scaled_height_addition = (count / self.max_mutation_count) * self.config[
-                "max_additional_scaled_height"
-            ]
-            lollipop_top_y = self.min_lollipop_candy_y + scaled_height_addition
+            lollipop_top_y = self._head_y(count)
 
             # Draw lollipop stick (zorder=0, bottom layer)
             self.ax_main.plot(
@@ -373,14 +490,11 @@ class LollipopPlot(BasePlot):
             )
 
             # Draw lollipop candy (zorder=3, top layer)
-            marker_size = (
-                50 + (count / self.max_mutation_count) * 100
-            )  # Optional scaling
             self.ax_main.scatter(
                 pos,
                 lollipop_top_y,
                 color=mutation_color,
-                s=marker_size,
+                s=self._head_area(count),
                 zorder=3,
                 edgecolors="black",
                 linewidth=0.5,
@@ -394,7 +508,219 @@ class LollipopPlot(BasePlot):
         if mutation_colors:
             self.add_legend("Mutation Types", mutation_colors)
 
-    def plot(self, ax=None, fig=None):
+    def _plot_labels(self):
+        """Draw the domain and hotspot labels.
+
+        They are fitted to the rendered axes, so this comes after the layout.
+        """
+        if self.config["label_domains"]:
+            self._plot_domain_labels()
+        self._plot_hotspot_labels()
+
+    def _plot_domain_labels(self):
+        """Name each domain inside the visible part of its box, if it fits there."""
+        ax = self.ax_main
+        padding = 2 * ax.figure.dpi / _POINTS_PER_INCH
+        bottom = self.config["domain_bottom_y"]
+        middle = bottom + self.config["domain_height"] / 2
+        domains = self._domains_in_draw_order()
+
+        for index, (start, end, label) in enumerate(domains):
+            covers = [(left, right) for left, right, _ in domains[index + 1 :]]
+            left, right = _widest_uncovered_span(start, end, covers)
+            text = ax.text(
+                (left + right) / 2,
+                middle,
+                str(self.domain_label_map.get(label, label)),
+                ha="center",
+                va="center",
+                color=_readable_ink(self.domain_colors.get(label, "lightgrey")),
+                zorder=2.5,
+            )
+            text.set_gid("domain-label")
+            (x0, y0), (x1, y1) = ax.transData.transform(
+                [(left, bottom), (right, bottom + self.config["domain_height"])]
+            )
+            for fontsize in self.config["domain_label_fontsizes"]:
+                text.set_fontsize(fontsize)
+                box = text.get_window_extent()
+                if box.width + 2 * padding <= x1 - x0 and box.height <= y1 - y0:
+                    break
+            else:
+                text.remove()
+
+    def _hotspots(self):
+        """The lollipops to label, most mutated first."""
+        named = [
+            mutation
+            for mutation in self.mutations
+            if mutation.get("position") is not None and mutation.get("HGVSp_Short")
+        ]
+        named.sort(key=lambda m: (-m.get("count", 0), m["position"]))
+        return named[: self.config["label_top_n"]]
+
+    def _plot_hotspot_labels(self):
+        """Label the hotspots where no label covers another one or a lollipop head.
+
+        The most mutated lollipop is placed first and gets the best spot. A label
+        that has no free spot inside the axes is left out and reported by
+        :meth:`summary`.
+        """
+        self.hotspot_labels = []
+        self._hotspots_without_room = []
+        hotspots = self._hotspots()
+        if not hotspots:
+            return
+
+        ax = self.ax_main
+        pixels = ax.figure.dpi / _POINTS_PER_INCH
+        heads = []
+        sticks = []
+        for mutation in self.mutations:
+            if mutation.get("position") is None:
+                continue
+            x, y = self._head_pixels(mutation)
+            radius = self._head_radius(mutation) * pixels
+            heads.append((x - radius, y - radius, x + radius, y + radius))
+            sticks.append((x - 1, ax.transData.transform((0, 0))[1], x + 1, y))
+
+        frame = ax.get_window_extent()
+        domain_top = ax.transData.transform((0, self.domain_top_y))[1]
+        bounds = (frame.x0, domain_top, frame.x1, frame.y1)
+        labels = []
+        leaders = []
+        for mutation in hotspots:
+            name = str(mutation["HGVSp_Short"])
+            text = ax.annotate(
+                name,
+                xy=(mutation["position"], self._head_y(mutation.get("count", 0))),
+                xytext=(0, 0),
+                textcoords="offset points",
+                ha="center",
+                va="center",
+                fontsize=self.config["hotspot_label_fontsize"],
+                color=_DARK_INK,
+                zorder=5,
+            )
+            text.set_gid("hotspot-label")
+            extent = text.get_window_extent()
+            spot = self._free_label_spot(
+                head=self._head_pixels(mutation),
+                radius=self._head_radius(mutation) * pixels,
+                size=(extent.width, extent.height),
+                pixels=pixels,
+                bounds=bounds,
+                heads=heads,
+                sticks=sticks,
+                labels=labels,
+                leaders=leaders,
+            )
+            if spot is None:
+                text.remove()
+                self._hotspots_without_room.append(name)
+                continue
+
+            (dx, dy), box, leader = spot
+            text.set_position((dx / pixels, dy / pixels))
+            labels.append(box)
+            self.hotspot_labels.append(name)
+            if leader is not None:
+                leaders.append(leader)
+                # Pixels of this figure to points, so it holds at any save dpi.
+                x, y = self._head_pixels(mutation)
+                ax.annotate(
+                    "",
+                    xy=(mutation["position"], self._head_y(mutation.get("count", 0))),
+                    xytext=((leader[2] - x) / pixels, (leader[3] - y) / pixels),
+                    textcoords="offset points",
+                    arrowprops={
+                        "arrowstyle": "-",
+                        "color": style.SPINE_COLOR,
+                        "linewidth": 0.6,
+                        "shrinkA": 0,
+                        "shrinkB": 0,
+                    },
+                    zorder=2.8,
+                )
+
+    def _head_pixels(self, mutation):
+        """Display position of the centre of a lollipop head."""
+        return self.ax_main.transData.transform(
+            (mutation["position"], self._head_y(mutation.get("count", 0)))
+        )
+
+    def _head_radius(self, mutation):
+        """Radius of a lollipop head in points."""
+        return np.sqrt(self._head_area(mutation.get("count", 0))) / 2
+
+    @staticmethod
+    def _free_label_spot(
+        *, head, radius, size, pixels, bounds, heads, sticks, labels, leaders
+    ):
+        """Best free place for one hotspot label, all in display pixels.
+
+        Returns ``(offset from the head, label box, leader line or None)``, or
+        ``None`` when every place is taken. Leaving the axes, or covering a head
+        or another label, is ruled out; crossing sticks and leader lines is only
+        avoided, since in a dense gene that cannot always be prevented.
+        """
+        gap = 3 * pixels
+        half = np.array(size) / 2
+        above = radius + gap + half[1]
+        row = size[1] + 2 * gap
+        columns = np.arange(-30, 31) * 6 * pixels
+        rows = [0, *(above + level * row for level in range(-4, 9))]
+        beside = radius + gap + half[0]
+        offsets = np.array(
+            [(dx, dy) for dy in rows for dx in columns] + [(-beside, 0), (beside, 0)]
+        )
+        head = np.asarray(head)
+        boxes = np.hstack([head + offsets - half, head + offsets + half])
+        beside_heads = np.array([-0.9, 0, 0.9, 0]) * gap
+        free = (
+            (boxes[:, :2] >= bounds[:2]).all(axis=1)
+            & (boxes[:, 2:] <= bounds[2:]).all(axis=1)
+            & ~_boxes_overlap(boxes + beside_heads, heads).any(axis=1)
+            & ~_boxes_overlap(boxes + [-gap, -gap / 2, gap, gap / 2], labels).any(
+                axis=1
+            )
+        )
+        offsets, boxes = offsets[free], boxes[free]
+
+        # A leader runs from the head to the nearest point of a label moved away.
+        ends = np.clip(head, boxes[:, :2], boxes[:, 2:])
+        distance = np.hypot(*(ends - head).T) - radius
+        lines = np.hstack([np.broadcast_to(head, ends.shape), ends])
+        has_leader = distance > 2 * gap
+        blocked = has_leader & _segments_cross(lines, labels).any(axis=1)
+
+        crossings = _boxes_overlap(boxes, sticks).sum(axis=1)
+        crossings += _segments_cross(leaders, boxes).sum(axis=0)
+        # The label's own head is one of ``heads``.
+        crossings += has_leader * (_segments_cross(lines, heads).sum(axis=1) - 1)
+        # Next to another lollipop's head it is unclear whose label this is.
+        near = boxes + [-gap, -2 * gap, gap, 2 * gap]
+        own = [*(head - radius), *(head + radius)]
+        neighbours = _boxes_overlap(near, heads).sum(axis=1)
+        neighbours -= _boxes_overlap(near, own)[:, 0]
+
+        sideways = np.abs(offsets[:, 0])
+        cost = (
+            crossings * 40 * pixels
+            + neighbours * 12 * pixels
+            + distance
+            + 0.1 * sideways
+            + 0.3 * np.maximum(sideways - half[0], 0)
+            + has_leader * 10 * pixels
+        )
+        cost[blocked] = np.inf
+        if not np.isfinite(cost).any():
+            return None
+        best = int(np.argmin(cost))
+        leader = tuple(lines[best]) if has_leader[best] else None
+        return tuple(offsets[best]), tuple(boxes[best]), leader
+
+    def plot(self, ax=None, fig=None, *, label_domains=None, label_top_n=None):
         """
         Plot lollipop plot with protein domains and mutations.
 
@@ -404,12 +730,15 @@ class LollipopPlot(BasePlot):
             Axes to plot on.
         fig : matplotlib.figure.Figure, optional
             Figure to use.
+        label_domains, label_top_n : optional
+            Change these options (see :class:`LollipopPlot`) before drawing.
 
         Returns
         -------
         self : LollipopPlot
             Returns self for method chaining.
         """
+        self._set_label_options(label_domains, label_top_n)
         self._setup_plot(ax=ax, fig=fig)
         if self.ax_main is None:
             print("Error: Plot setup failed.")
@@ -448,6 +777,7 @@ class LollipopPlot(BasePlot):
                 except Exception as e2:
                     print(f"Warning: Default tight_layout also failed. Error: {e2}")
 
+        self._plot_labels()
         return self
 
     def _mutation_totals(self):
@@ -470,13 +800,21 @@ class LollipopPlot(BasePlot):
         many of the gene's mutations that covers."""
         drawn, total = self._mutation_totals()
         left_out_note = self._left_out_note()
+        notes = [left_out_note] if left_out_note else []
+        if self._hotspots_without_room:
+            notes.append(
+                "no room for hotspot label(s) "
+                f"{', '.join(self._hotspots_without_room)}; use a larger "
+                'config={"figsize": ...} or a smaller label_top_n'
+            )
         return {
             "protein_name": self.protein_name,
             "protein_length": self.protein_length,
             "transcript": self.transcript,
             "n_mutations_shown": drawn,
             "n_mutations_total": total,
-            "warnings": [left_out_note] if left_out_note else [],
+            "hotspot_labels": list(self.hotspot_labels),
+            "warnings": notes,
         }
 
     def show(self):
@@ -671,6 +1009,7 @@ class LollipopPlot(BasePlot):
             cohort_plot._plot_mutations()
             cohort_plot._plot_backbone()
             cohort_plot._plot_domains()
+            cohort_plot._plot_labels()
 
             # Set cohort name as title
             ax.set_title(f"{cohort_name}", fontsize=14, pad=10)

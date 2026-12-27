@@ -225,6 +225,32 @@ def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
     return {name: description for _, _, name, description in sorted(entries)}
 
 
+def _drop_provisional_superfamilies(domains: pd.DataFrame) -> pd.DataFrame:
+    """Drop provisional rows of one protein that overlap a curated domain.
+
+    NCBI's provisional models (PHA/PRK/PTZ/PLN...) mostly describe a whole
+    protein family: ``PHA03098`` spans 80% of KEAP1 and hides its BTB domain.
+    One that overlaps no other domain is kept, so a protein with only
+    provisional rows keeps them all.
+    """
+    provisional = pd.Series(False, index=domains.index)
+    for column in ("pfam", "domain.anno"):
+        if column in domains.columns:
+            provisional |= (
+                domains[column].astype("string").str.contains("Provisional", na=False)
+            )
+    curated = domains[~provisional]
+    overlaps_curated = pd.Series(
+        [
+            bool(((curated["Start"] <= end) & (curated["End"] >= start)).any())
+            for start, end in zip(domains["Start"], domains["End"])
+        ],
+        index=domains.index,
+        dtype=bool,
+    )
+    return domains[~(provisional & overlaps_curated)]
+
+
 def _select_transcript(
     mutations: pd.DataFrame, gene: str, requested: str | None
 ) -> tuple[pd.DataFrame, str | None, dict[str, int]]:
@@ -2015,7 +2041,11 @@ class MAF(pd.DataFrame):
             unavailable.
         mutations_data : list[dict]
             List of dicts with keys ``"position"``, ``"type"``, and
-            ``"count"`` describing nonsynonymous mutations.
+            ``"count"`` describing nonsynonymous mutations. When the MAF has
+            a protein change for them, ``"HGVSp_Short"`` holds the most
+            frequent one (the first alphabetically on a tie); otherwise the
+            key is absent. ``"count"`` covers every change at that position
+            and type, not only the one named.
 
         Raises
         ------
@@ -2061,6 +2091,13 @@ class MAF(pd.DataFrame):
         lengths = None
         if "Protein_position" in gene_rows.columns:
             lengths = gene_rows["Protein_position"].map(maf_io.protein_length)
+        protein_changes = None
+        if "HGVSp_Short" in gene_rows.columns:
+            changes = gene_rows["HGVSp_Short"]
+            # Blanks and placeholders ("", ".", "p.?") carry no position.
+            protein_changes = changes.where(
+                changes.map(maf_io.hgvsp_start).notna()
+            ).astype(object)
         canonical = False
         if "CANONICAL" in gene_rows.columns:
             canonical = gene_rows["CANONICAL"].eq("YES")
@@ -2071,6 +2108,7 @@ class MAF(pd.DataFrame):
                 "length": pd.to_numeric(lengths, errors="coerce"),
                 "transcript_id": maf_io.transcript_ids(gene_rows),
                 "canonical": canonical,
+                "HGVSp_Short": protein_changes,
             },
             index=gene_rows.index,
         )
@@ -2096,14 +2134,14 @@ class MAF(pd.DataFrame):
         AA_length = int(length_counts.index[0]) if len(length_counts) else None
 
         # count mutations and to dict
-        mutations_data = (
-            mutations.dropna(subset=["position", "type"])
-            .astype({"position": int})
-            .groupby(["position", "type"])
-            .size()
-            .reset_index(name="count")
-            .to_dict(orient="records")
-        )
+        mutations_data = []
+        placed = mutations.dropna(subset=["position", "type"]).astype({"position": int})
+        for (position, mutation_type), rows in placed.groupby(["position", "type"]):
+            entry = {"position": position, "type": mutation_type, "count": len(rows)}
+            most_frequent = rows["HGVSp_Short"].dropna().mode()  # sorted
+            if len(most_frequent):
+                entry["HGVSp_Short"] = most_frequent.iloc[0]
+            mutations_data.append(entry)
 
         return AA_length, mutations_data, transcript, left_out
 
@@ -2148,6 +2186,7 @@ class MAF(pd.DataFrame):
         gene_name: str,
         AA_length: int,
         protein_domains_path: str | os.PathLike | None = None,
+        drop_provisional_superfamilies: bool = True,
     ) -> tuple[list[dict], str]:
         """
         Look up protein domain annotations for a gene.
@@ -2161,6 +2200,10 @@ class MAF(pd.DataFrame):
         protein_domains_path : str, os.PathLike, or None, default None
             Path to a protein domains CSV.  When ``None`` the bundled
             dataset (derived from maftools) is used.
+        drop_provisional_superfamilies : bool, default True
+            Drop NCBI "Provisional" models that overlap another domain, e.g.
+            ``PHA03098``, which covers 80% of KEAP1. They are kept where they
+            are the only annotation.
 
         Returns
         -------
@@ -2200,6 +2243,8 @@ class MAF(pd.DataFrame):
                 f"Selecting the first one: {refseq_ids[0]}"
             )
             subset = subset[subset["refseq.ID"] == refseq_ids[0]]
+        if drop_provisional_superfamilies:
+            subset = _drop_provisional_superfamilies(subset)
         return subset[["Start", "End", "Label"]].to_dict(orient="records"), refseq_ids[
             0
         ]
