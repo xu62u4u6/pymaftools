@@ -14,7 +14,7 @@ from matplotlib.text import Text
 from matplotlib.textpath import TextPath
 from matplotlib.transforms import offset_copy
 from .BasePlot import BasePlot
-from .style import ACCENT
+from .style import ACCENT, TEXT_COLOR
 from .Track import (
     Track,
     MainMatrixTrack,
@@ -513,6 +513,9 @@ class OncoPlot(BasePlot):
             should be compared, so they are drawn on one scale. ``scale="log"``
             keeps small bars readable when a few samples are far above the rest;
             zeros stay on the labelled 0 baseline and the label ends in ``(log)``.
+            ``show_median=True`` adds a dashed line labelled ``Median: 10``, one
+            per sample group after :meth:`group_samples`; ``median_format`` sets
+            how the number is written.
         """
         valid_color_by = ("auto", "class", "functional_group", "none")
         if color_by not in valid_color_by:
@@ -590,8 +593,7 @@ class OncoPlot(BasePlot):
                         if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
                             track_kwargs.setdefault("show_legend", False)
 
-        track = BarTrack(data, bar_col, **track_kwargs)
-        track.side = side
+        track = BarTrack(data, bar_col, side=side, **track_kwargs)
         track._shares_main_cmap = shares_main_cmap
         track.summary_info = self._column_info(
             self.sample_metadata[bar_col], bar_col, "sample_metadata"
@@ -1155,6 +1157,7 @@ class OncoPlot(BasePlot):
         sample_labels=None,
         feature_gutter_size: float | None = None,
         sample_gutter_size: float = 3.0,
+        show_altered_summary: bool = False,
     ) -> OncoPlot:
         """Derive the layout from registered tracks and draw them in one pass.
 
@@ -1193,6 +1196,13 @@ class OncoPlot(BasePlot):
         wspace, hspace : float, optional
             Inter-axis spacing; default to the configured ``self.wspace`` /
             ``self.hspace``.
+        show_altered_summary : bool, default False
+            Write e.g. ``Altered in 898 of 958 samples (93.7%)`` above the plot:
+            how many of the displayed samples have a mutation in at least one
+            displayed gene. Cells an ``ObservationMask`` marks unobserved do not
+            count as mutated. The figure gets taller if the top margin has no
+            room, unless you pass your own ``fig``. A continuous matrix has no
+            mutated cells to count, so it gets a warning and no text.
 
         Returns
         -------
@@ -1269,6 +1279,7 @@ class OncoPlot(BasePlot):
         self._sample_gutter_axes = []  # collected by the layout, restyled by add_xticklabel
 
         self._pin_bar_scales(top, bottom, left, right)
+        axes_before = set(fig.axes)
 
         # Size the left gutter between any left-side tracks/titles and the main
         # matrix from the actual rendered text widths of BOTH feature names and
@@ -1367,7 +1378,101 @@ class OncoPlot(BasePlot):
                 colorbar_width=colorbar_width,
             )
             self._make_room_for_legend_columns(may_widen_figure)
+
+        if show_altered_summary:
+            if numeric_main:
+                warnings.warn(
+                    "show_altered_summary=True was ignored: the main matrix is "
+                    "continuous, so no cell is mutated or wild type. Use "
+                    "main(kind='mutation') with a categorical table, e.g. from "
+                    "to_binary_table(threshold=...).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                drawn_axes = [ax for ax in fig.axes if ax not in axes_before]
+                self._draw_altered_summary(drawn_axes, may_grow_figure=owns_figure)
         return self
+
+    def _altered_samples(self) -> pd.Series:
+        """Per displayed sample: is any displayed, observed gene mutated?"""
+        table = self.pivot_table
+        altered = pd.DataFrame(table.to_binary_table()).astype(bool)
+        # Blank cells and the text "False" are drawn as wild type.
+        altered &= ~pd.DataFrame(table).isin(["", "False"])
+        mask = getattr(table, "observation_mask", None)
+        if mask is not None:
+            observed = mask.to_frame().reindex(
+                index=altered.index, columns=altered.columns, fill_value=False
+            )
+            altered &= observed.astype(bool)
+            n_unassessed = int((~observed.astype(bool)).all(axis=0).sum())
+            if n_unassessed:
+                warnings.warn(
+                    f"{n_unassessed} of {altered.shape[1]} samples have no observed "
+                    "gene in this plot. The altered-samples text counts them in its "
+                    "total, which lowers the percentage; drop these samples if they "
+                    "should not count.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+        return altered.any(axis=0)
+
+    def _draw_altered_summary(self, axes: list, may_grow_figure: bool) -> None:
+        """Write the altered-samples text right above everything in ``axes``.
+
+        Room for a figure title of two lines is kept above it; a figure of our
+        own gets taller for that, and the plot keeps its size in inches.
+        """
+        fig = self.fig
+        altered = self._altered_samples()
+        n_altered, n_total = int(altered.sum()), len(altered)
+        fraction = n_altered / n_total if n_total else 0.0
+        self._render_info["altered_samples"] = n_altered
+        self._render_info["altered_fraction"] = fraction
+
+        point = fig.dpi / 72
+        fontsize, gap = 11, 5.0
+        boxes = [ax.get_tightbbox() for ax in axes]
+        content_top = max(box.y1 for box in boxes if box is not None) / point
+        needed = content_top + gap + self._LINE_HEIGHT * fontsize
+        page = fig.get_figheight() * 72
+        if may_grow_figure:
+            missing = needed + self._figure_title_pt(fig) - page
+            if missing > 0:
+                margins, height = fig.subplotpars, page + missing
+                bottom = margins.bottom * page / height
+                top = 1 - ((1 - margins.top) * page + missing) / height
+                fig.set_figheight(height / 72)
+                fig.subplots_adjust(bottom=bottom, top=top)
+        elif needed > page:
+            warnings.warn(
+                "The altered-samples text runs past the top of the figure. Leave "
+                "out fig= so that render() makes room, or call "
+                "fig.subplots_adjust(top=0.8) before render().",
+                UserWarning,
+                stacklevel=3,
+            )
+
+        # Tied to the matrix, so that later margin changes move both.
+        first, last = self._matrix_axes[0], self._matrix_axes[-1]
+        text = fig.text(
+            0,
+            1,
+            f"Altered in {n_altered} of {n_total} samples ({fraction:.1%})",
+            transform=offset_copy(
+                first.transAxes,
+                fig,
+                x=(last.bbox.x1 - first.bbox.x0) / 2 / point,
+                y=content_top + gap - first.bbox.y1 / point,
+                units="points",
+            ),
+            ha="center",
+            va="bottom",
+            fontsize=fontsize,
+            color=TEXT_COLOR,
+        )
+        text.set_gid("altered_summary")
 
     # Relative width of one legend column; longer texts widen a column.
     _LEGEND_COLUMN_WIDTH = 3
@@ -1463,6 +1568,7 @@ class OncoPlot(BasePlot):
                     "side": t.side,
                     "type": type(t).__name__,
                     **getattr(t, "summary_info", {}),
+                    **self._median_record(t),
                 }
                 for t in (
                     [
@@ -1552,6 +1658,24 @@ class OncoPlot(BasePlot):
                 )
         record["warnings"] = warnings_list
         return record
+
+    def _median_record(self, track: Track) -> dict:
+        """The medians a bar track draws, one per sample group."""
+        if not (isinstance(track, BarTrack) and track.show_median):
+            return {}
+
+        def median(part: BarTrack) -> float | None:
+            value = part.median()
+            return None if np.isnan(value) else value
+
+        if not self._sample_groups:
+            return {"median": median(track)}
+        return {
+            "group_medians": [
+                {"group": str(label), "median": median(track.subset(samp=positions))}
+                for label, positions in self._axis_sections("sample")
+            ]
+        }
 
     @staticmethod
     def _resolve_labels(override, default, kind: str) -> list:
@@ -1739,6 +1863,15 @@ class OncoPlot(BasePlot):
             points[row] * shrink * ratio_per_point if row in points else ratio
             for row, ratio in enumerate(ratios)
         ]
+
+    @classmethod
+    def _figure_title_pt(cls, fig) -> float:
+        """Height a figure title of two lines takes from the top of the page."""
+        title_size = FontProperties(size=plt.rcParams["figure.titlesize"])
+        return (
+            0.02 * fig.get_figheight() * 72  # matplotlib's distance to the edge
+            + 2 * cls._LINE_HEIGHT * title_size.get_size_in_points()
+        )
 
     @staticmethod
     def _title_ruler(fig, fontsize: float) -> Callable[[str], float]:
@@ -1988,6 +2121,7 @@ class OncoPlot(BasePlot):
         )
         self.ax_heatmap = fig.add_subplot(self.gs[main_row, main_col])
         self.ax_legend = fig.add_subplot(self.gs[main_row, legend_col])
+        self._matrix_axes = [self.ax_heatmap]
         main_track.render(self.ax_heatmap)
         for row, t in [*zip(top_rows, top), *zip(bottom_rows, bottom)]:
             t.render(fig.add_subplot(self.gs[row, main_col]))
@@ -2255,11 +2389,7 @@ class OncoPlot(BasePlot):
             # there for a figure title of two lines, so its row grows if needed.
             depth = self._titles_depth_pt(stitles, scfg)
             if depth > self._LINE_HEIGHT * scfg["title_fontsize"]:
-                title_size = FontProperties(size=plt.rcParams["figure.titlesize"])
-                figure_title_pt = (
-                    0.02 * fig.get_figheight() * 72  # matplotlib's distance to the edge
-                    + 2 * self._LINE_HEIGHT * title_size.get_size_in_points()
-                )
+                figure_title_pt = self._figure_title_pt(fig)
                 if depth > row_end - figure_title_pt:
                     fixed_rows[stitle_row] = depth + figure_title_pt - row_start
 
@@ -2275,16 +2405,16 @@ class OncoPlot(BasePlot):
         )
 
         # main matrix sub-axes (gf x gs)
-        first_ax = None
+        self._matrix_axes = []
         for fi, (_flbl, fpos) in enumerate(fsecs):
             for si, (_slbl, spos) in enumerate(ssecs):
                 ax = fig.add_subplot(self.gs[feat_rows[fi], samp_cols[si]])
                 # gene names are drawn in the feature gutter, not the matrix
                 sub = main_track.subset(feat=fpos, samp=spos)
                 sub.render(ax)
-                first_ax = first_ax or ax
+                self._matrix_axes.append(ax)
                 ax.set_xticks([])  # sample names live in the bottom gutter
-        self.ax_heatmap = first_ax
+        self.ax_heatmap = self._matrix_axes[0]
 
         # top / bottom tracks (sample sections)
         for ti, t in enumerate(top):
