@@ -24,8 +24,10 @@ from matplotlib import cm, ticker
 from matplotlib.axes import Axes
 from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.patches import Rectangle
+from matplotlib.patheffects import withStroke
 
 from .ColorManager import ColorManager
+from .style import TEXT_COLOR
 
 
 def _normalize_colorbar(value: str | bool) -> str:
@@ -438,6 +440,14 @@ class NumericMatrixTrack(Track):
         return new
 
 
+def _median_text(value: float) -> str:
+    """``10.0`` -> ``"10"``, ``10.5`` -> ``"10.5"``; a small median keeps two
+    significant digits, because ``"0.0"`` would read as zero."""
+    if float(value).is_integer():
+        return f"{value:.0f}"
+    return f"{value:.1f}" if abs(value) >= 0.05 else f"{value:.2g}"
+
+
 class BarTrack(Track):
     """Bar strip aligned to one matrix axis; single-series or stacked.
 
@@ -473,6 +483,11 @@ class BarTrack(Track):
     plain log axis has no place for 0; here 0 is the labelled baseline and a
     value of 1 is visibly above it. The drawn label ends in ``(log)``. Only a
     single series of non-negative values can be drawn this way.
+
+    ``show_median=True`` (top and bottom tracks) draws a dashed line at the
+    median bar total, labelled e.g. ``Median: 10``. In a grouped ``OncoPlot``
+    every sample group gets its own median. Samples without a value are left
+    out. ``median_format`` turns the median into text, e.g. ``"{:.2f}".format``.
     """
 
     side = "top"
@@ -495,7 +510,14 @@ class BarTrack(Track):
         vmax: float | None = None,
         scale: str = "linear",
         show_legend: bool = True,
+        show_median: bool = False,
+        median_format: Callable[[float], str] | None = None,
     ) -> None:
+        if show_median and side not in ("top", "bottom"):
+            raise ValueError(
+                f"show_median=True needs a sample-aligned track, side='top' or "
+                f"'bottom'; got side={side!r}."
+            )
         if grow not in ("out", "in"):
             raise ValueError(f"grow must be 'out' or 'in'; got {grow!r}")
         if scale not in ("linear", "log"):
@@ -520,6 +542,8 @@ class BarTrack(Track):
         self.unit = unit
         self.vmax = vmax
         self.show_legend = show_legend
+        self.show_median = show_median
+        self.median_format = median_format or _median_text
         # Pinned value-axis max (set by OncoPlot._pin_bar_scales so same-unit
         # tracks and the sliced sections of one track share one scale).
         self._shared_max: float | None = None
@@ -563,6 +587,11 @@ class BarTrack(Track):
         """Backward-compatible 1-D view: the per-position stacked total."""
         return self.frame.sum(axis=1).to_numpy()
 
+    def median(self) -> float:
+        """Median bar total; positions without any value are left out."""
+        totals = self.frame.astype(float).sum(axis=1, min_count=1).dropna()
+        return float(totals.median()) if len(totals) else float("nan")
+
     @property
     def title(self) -> str:
         """Label as drawn; a log axis says so, since a thin track may have room
@@ -575,11 +604,32 @@ class BarTrack(Track):
             return 0.0
         return float(np.nansum(self.frame.to_numpy(dtype=float), axis=1).max())
 
+    def _median_label_headroom(self, largest: float) -> float:
+        """Expand the auto linear axis limit when tall right-edge bars or a high
+        median would collide with the top-right ``Median: ...`` label."""
+        if (
+            not self.show_median
+            or self.scale != "linear"
+            or self.side not in ("top", "bottom")
+            or largest <= 0
+        ):
+            return largest
+        totals = np.nansum(self.frame.to_numpy(dtype=float), axis=1)
+        if not len(totals):
+            return largest
+        tail_n = max(1, int(np.ceil(len(totals) * 0.25)))
+        tail_max = float(np.max(totals[-tail_n:]))
+        median = self.median()
+        med_val = 0.0 if np.isnan(median) else median
+        if max(tail_max, med_val) > 0.50 * largest:
+            return largest * 2.1
+        return largest
+
     def _axis_max(self) -> float:
         """End of the value axis: pinned scale, else ``vmax``, else the data."""
         limit = self._shared_max if self._shared_max is not None else self.vmax
         if limit is None:
-            limit = self._largest_bar()
+            limit = self._median_label_headroom(self._largest_bar())
         return limit if limit > 0 else 1.0
 
     def render(self, ax: Axes) -> Axes:
@@ -687,6 +737,8 @@ class BarTrack(Track):
 
         if self.scale == "log":
             self._apply_log_axis(ax, vmax, horizontal)
+        if self.show_median:
+            self._draw_median(ax)
 
         # Value label on the track's OUTWARD edge (away from the matrix), so it
         # never intrudes into the heatmap or collides with another track's label
@@ -707,6 +759,60 @@ class BarTrack(Track):
         ax.spines[value_spine].set_linewidth(0.8)
         ax.tick_params(labelsize=self.fontsize, length=2, width=0.5)
         return ax
+
+    def _draw_median(self, ax: Axes) -> None:
+        """Dashed line at the median, labelled in the right corner away from
+        the matrix. If the line crosses that corner, the label goes just inside
+        the line; in a track too thin for that, the line ends at the label."""
+        median = self.median()
+        if np.isnan(median):
+            return
+        # In data coordinates: a log axis applies log1p to the position itself.
+        line = ax.axhline(
+            median,
+            color=TEXT_COLOR,
+            linestyle="--",
+            linewidth=0.9,
+            alpha=0.85,
+            zorder=5,
+            clip_on=False,  # a median of 0 lies on the edge of the axes
+        )
+        upward = not ax.yaxis_inverted()
+        edge, inward = (1.0, -1) if upward else (0.0, 1)
+        text = self.median_format(median)
+        label = ax.annotate(
+            f"Median: {text}",
+            xy=(1.0, edge),
+            xycoords="axes fraction",
+            xytext=(-1, inward),
+            textcoords="offset points",
+            ha="right",
+            va="top" if upward else "bottom",
+            multialignment="right",
+            fontsize=self.fontsize,
+            color=TEXT_COLOR,
+            zorder=6,
+            path_effects=[withStroke(linewidth=2, foreground="white")],
+        )
+        # A narrow sample group has no room for one line: break it, then keep
+        # only the number, so that the label stays off the next group.
+        for shorter in (f"Median:\n{text}", text):
+            if label.get_window_extent().width <= ax.bbox.width:
+                break
+            label.set_text(shorter)
+
+        point = ax.figure.dpi / 72
+        line_px = ax.transData.transform((0, median))[1]
+        box = label.get_window_extent()
+        if box.y0 - point < line_px < box.y1 + point:
+            edge_px = ax.bbox.y1 if upward else ax.bbox.y0
+            to_line = abs(edge_px - line_px) / point
+            below = to_line + 2
+            if below + box.height / point <= ax.bbox.height / point:
+                label.set_position((-1, inward * below))
+            else:
+                label_start = (box.x0 - 2 * point - ax.bbox.x0) / ax.bbox.width
+                line.set_xdata([0, max(label_start, 0.3)])
 
     def _apply_log_axis(self, ax: Axes, vmax: float, horizontal: bool) -> None:
         """Switch the value axis to ``log(1 + value)`` with ticks in original
