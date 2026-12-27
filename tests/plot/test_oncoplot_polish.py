@@ -117,6 +117,24 @@ def test_median_of_a_stack_uses_the_totals():
     assert _median_line(ax).get_ydata()[0] == 4  # totals 11, 2, 4
 
 
+def test_median_label_clears_tall_rightmost_bars():
+    """Flat/tall bars (like the 6-sample example MAF) get headroom so the
+    top-right 'Median: ...' label sits in white air above every bar."""
+    table = _table(groups={"ALL": 6}, counts=[48, 49, 44, 46, 50, 38])
+    op = _oncoplot(table, figsize=(10, 6)).add_bar("mutations_count", show_median=True).render()
+    op.fig.canvas.draw()
+    (label,) = _median_labels(op)
+    ax = label.axes
+    label_box = label.get_window_extent()
+    for patch in ax.patches:
+        bar_box = patch.get_window_extent()
+        assert not label_box.overlaps(bar_box), (
+            f"Median label {label.get_text()!r} overlapped a bar patch"
+        )
+    line_y = ax.transData.transform((0, 47.0))[1]
+    assert label_box.y0 > line_y
+
+
 def test_median_on_a_log_axis_sits_at_log1p_and_shows_the_original_value():
     _, ax = plt.subplots()
     BarTrack(np.array([1, 10, 1000]), "n", scale="log", show_median=True).render(ax)

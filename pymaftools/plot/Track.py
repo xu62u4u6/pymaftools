@@ -604,11 +604,32 @@ class BarTrack(Track):
             return 0.0
         return float(np.nansum(self.frame.to_numpy(dtype=float), axis=1).max())
 
+    def _median_label_headroom(self, largest: float) -> float:
+        """Expand the auto linear axis limit when tall right-edge bars or a high
+        median would collide with the top-right ``Median: ...`` label."""
+        if (
+            not self.show_median
+            or self.scale != "linear"
+            or self.side not in ("top", "bottom")
+            or largest <= 0
+        ):
+            return largest
+        totals = np.nansum(self.frame.to_numpy(dtype=float), axis=1)
+        if not len(totals):
+            return largest
+        tail_n = max(1, int(np.ceil(len(totals) * 0.25)))
+        tail_max = float(np.max(totals[-tail_n:]))
+        median = self.median()
+        med_val = 0.0 if np.isnan(median) else median
+        if max(tail_max, med_val) > 0.50 * largest:
+            return largest * 2.1
+        return largest
+
     def _axis_max(self) -> float:
         """End of the value axis: pinned scale, else ``vmax``, else the data."""
         limit = self._shared_max if self._shared_max is not None else self.vmax
         if limit is None:
-            limit = self._largest_bar()
+            limit = self._median_label_headroom(self._largest_bar())
         return limit if limit > 0 else 1.0
 
     def render(self, ax: Axes) -> Axes:
