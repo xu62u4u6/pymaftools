@@ -70,6 +70,13 @@ def _intervals(ax):
     }
 
 
+def _assert_same_intervals(actual, expected):
+    """Compare ``{gene: (start, end)}`` key by key; approx per tuple."""
+    assert actual.keys() == expected.keys()
+    for gene, interval in expected.items():
+        assert actual[gene] == pytest.approx(interval), gene
+
+
 def test_enrichment_result_goes_straight_into_the_forest_plot():
     result = _enriched()
     assert "gene" not in result.columns
@@ -127,7 +134,7 @@ def test_missing_intervals_are_computed_from_counts():
     result = _compared()
     expected = _intervals(plot_forest(result).axes[0])
     bare = result.drop(columns=["ci_low", "ci_high"])
-    assert _intervals(plot_forest(bare).axes[0]) == pytest.approx(expected)
+    _assert_same_intervals(_intervals(plot_forest(bare).axes[0]), expected)
 
 
 def test_without_intervals_or_counts_the_summary_says_so():
