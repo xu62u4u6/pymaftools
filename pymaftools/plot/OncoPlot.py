@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import re
 import warnings
 from collections.abc import Callable
@@ -413,37 +414,84 @@ class OncoPlot(BasePlot):
         ]
         return ordered, class_cmap
 
-    def _functional_group_counts(self, *, require_match: bool) -> pd.DataFrame | None:
-        """Build per-sample functional-group counts from ``tmb_*`` metadata columns."""
+    def _functional_group_counts(self, *, required: bool) -> pd.DataFrame | None:
+        """Build per-sample functional-group counts from ``tmb_*`` metadata columns.
+
+        Without those columns: raise if ``required``, else return None.
+        """
         order = list(self.color_manager.FUNCTIONAL_ORDER)
         tmb_cols = [f"tmb_{group}" for group in order]
         missing = [c for c in tmb_cols if c not in self.sample_metadata.columns]
         if missing:
-            if require_match:
+            if not required:
                 return None
             raise ValueError(
                 f"color_by='functional_group' requires sample_metadata columns "
                 f"{tmb_cols}; missing {missing}. Convert from a MAF (which attaches "
                 "them automatically) or pass color_by='class' or color_by='none'."
             )
-        counts = (
+        return (
             self.sample_metadata[tmb_cols]
             .rename(columns=lambda col: col.removeprefix("tmb_"))
             .apply(pd.to_numeric, errors="coerce")
         )
-        if require_match:
-            expected = pd.to_numeric(
-                self.sample_metadata["mutations_count"], errors="coerce"
-            )
-            row_sums = counts.sum(axis=1, min_count=1)
-            if not np.allclose(
-                row_sums.to_numpy(dtype=float),
-                expected.to_numpy(dtype=float),
-                equal_nan=True,
+
+    def _sums_to_column(self, counts: pd.DataFrame, bar_col: str) -> bool:
+        """Whether stacking ``counts`` gives exactly the bars of ``bar_col``.
+
+        False without a single mutation: any all-zero column would match then.
+        """
+        column = self.sample_metadata[bar_col]
+        if bar_col != "mutations_count" and (
+            not pd.api.types.is_numeric_dtype(column)
+            or pd.api.types.is_bool_dtype(column)
+        ):
+            return False
+        totals = counts.sum(axis=1, min_count=1).to_numpy(dtype=float)
+        expected = pd.to_numeric(column, errors="coerce").to_numpy(
+            dtype=float, na_value=np.nan
+        )
+        return bool((totals > 0).any()) and np.allclose(
+            totals, expected, equal_nan=True
+        )
+
+    def _bar_stack(self, bar_col: str, color_by: str) -> tuple | None:
+        """``(counts, cmap)`` to stack the bars of ``bar_col``, or None for a
+        single series. An explicit ``color_by`` that cannot be drawn raises."""
+        explicit = color_by != "auto"
+        if color_by in ("auto", "functional_group"):
+            counts = self._functional_group_counts(required=explicit)
+            if counts is not None and (
+                self._sums_to_column(counts, bar_col)
+                or (explicit and bar_col == "mutations_count")
             ):
-                return None
-        nonzero = [c for c in counts.columns if (counts[c].fillna(0) > 0).any()]
-        return counts[nonzero] if nonzero else counts
+                nonzero = [c for c in counts if (counts[c].fillna(0) > 0).any()]
+                return counts[nonzero or counts.columns], (
+                    self.color_manager.FUNCTIONAL_CMAP
+                )
+        if color_by == "class" or (
+            color_by == "auto" and self._has_categorical_classes()
+        ):
+            counts, class_cmap = self._sample_class_counts()
+            if explicit and counts.empty:
+                raise ValueError(
+                    "color_by='class' requires categorical mutation classes in the "
+                    "main matrix (not a purely numeric or boolean table)."
+                )
+            if not counts.empty and (
+                self._sums_to_column(counts, bar_col)
+                or (explicit and bar_col == "mutations_count")
+            ):
+                return counts, class_cmap
+        if explicit:
+            raise ValueError(
+                f"color_by={color_by!r} cannot stack {bar_col!r}: the mutation "
+                "counts per sample do not add up to that column, so the bars would "
+                "show other values than their label says. Use "
+                "bar_col='mutations_count' (with label= for another title), or "
+                "color_by='auto' / 'none' for single-colour bars."
+            )
+        return None
 
     def _sample_class_counts(self) -> tuple[pd.DataFrame, dict]:
         """Count per-sample occurrences of each non-wildtype class in the matrix."""
@@ -485,6 +533,7 @@ class OncoPlot(BasePlot):
         side: str = "top",
         *,
         color_by: Literal["auto", "class", "functional_group", "none"] = "auto",
+        label: str | None = None,
         **kwargs,
     ) -> OncoPlot:
         """Register a per-sample bar track for ``render()``.
@@ -496,18 +545,26 @@ class OncoPlot(BasePlot):
         side : {"top", "bottom"}, default "top"
             Side of the matrix to place the bar track on.
         color_by : {"auto", "class", "functional_group", "none"}, default "auto"
-            How to stack ``mutations_count`` bars when ``color`` is not given
-            explicitly and ``scale="linear"``:
+            How to stack the bars when ``color`` is not given explicitly and
+            ``scale="linear"``:
 
             - ``"auto"`` (default): stack by ``tmb_<group>`` functional groups
-              when present and summing to ``mutations_count`` (coloured with
+              when present and summing to ``bar_col`` (coloured with
               :attr:`ColorManager.FUNCTIONAL_CMAP`), else by per-sample matrix
-              classes when they sum to ``mutations_count``, else single-series
-              monochrome. On ``scale="log"`` falls back to monochrome.
+              classes when they sum to ``bar_col``, else single-series
+              monochrome. The values decide, so a renamed copy of
+              ``mutations_count`` is stacked too. On ``scale="log"`` falls back
+              to monochrome.
             - ``"functional_group"``: stack by ``tmb_<group>`` columns.
             - ``"class"``: stack by per-sample mutation classes in the matrix
               (coloured to match the main matrix without duplicating its legend).
             - ``"none"``: always draw a single-series monochrome bar.
+
+            ``"functional_group"`` and ``"class"`` raise for a ``bar_col`` other
+            than ``mutations_count`` whose values the counts do not add up to.
+        label : str, optional
+            Title drawn for the track, by default ``bar_col``.
+            :meth:`summary` keeps reporting ``bar_col``.
         **kwargs
             Forwarded to :class:`BarTrack`. Pass the same ``unit=`` to bars that
             should be compared, so they are drawn on one scale. ``scale="log"``
@@ -536,64 +593,29 @@ class OncoPlot(BasePlot):
         track_kwargs = dict(kwargs)
         shares_main_cmap = False
 
-        if bar_col == "mutations_count" and not explicit_color and color_by != "none":
-            if scale == "log":
-                if color_by in ("class", "functional_group"):
-                    raise ValueError(
-                        f"color_by={color_by!r} cannot be combined with scale='log' "
-                        "because stacked bars cannot be drawn on a log axis. "
-                        "Use scale='linear', or pass color_by='auto' / 'none'."
-                    )
-            elif color_by == "functional_group":
-                counts = self._functional_group_counts(require_match=False)
-                data = counts
-                bar_cmap = track_kwargs.setdefault(
-                    "cmap", self.color_manager.FUNCTIONAL_CMAP
+        if not explicit_color and color_by != "none":
+            stack = None
+            if scale != "log":
+                stack = self._bar_stack(bar_col, color_by)
+            elif color_by != "auto":
+                raise ValueError(
+                    f"color_by={color_by!r} cannot be combined with scale='log' "
+                    "because stacked bars cannot be drawn on a log axis. "
+                    "Use scale='linear', or pass color_by='auto' / 'none'."
                 )
-                if all(self.cmap.get(c) == bar_cmap.get(c) for c in counts.columns):
-                    shares_main_cmap = True
-                    if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
-                        track_kwargs.setdefault("show_legend", False)
-            elif color_by == "class":
-                counts, class_cmap = self._sample_class_counts()
-                if counts.empty:
-                    raise ValueError(
-                        "color_by='class' requires categorical mutation classes in the "
-                        "main matrix (not a purely numeric or boolean table)."
-                    )
-                data = counts
-                track_kwargs.setdefault("cmap", class_cmap)
-                shares_main_cmap = True
-                if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
+            if stack is not None:
+                data, stack_cmap = stack
+                bar_cmap = track_kwargs.setdefault("cmap", stack_cmap)
+                shares_main_cmap = (
+                    stack_cmap is not self.color_manager.FUNCTIONAL_CMAP
+                    or all(self.cmap.get(c) == bar_cmap.get(c) for c in data.columns)
+                )
+                if shares_main_cmap and any(
+                    isinstance(t, MainMatrixTrack) for t in self.tracks
+                ):
                     track_kwargs.setdefault("show_legend", False)
-            elif color_by == "auto":
-                counts = self._functional_group_counts(require_match=True)
-                if counts is not None:
-                    data = counts
-                    bar_cmap = track_kwargs.setdefault(
-                        "cmap", self.color_manager.FUNCTIONAL_CMAP
-                    )
-                    if all(self.cmap.get(c) == bar_cmap.get(c) for c in counts.columns):
-                        shares_main_cmap = True
-                        if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
-                            track_kwargs.setdefault("show_legend", False)
-                elif self._has_categorical_classes():
-                    counts, class_cmap = self._sample_class_counts()
-                    expected = pd.to_numeric(
-                        self.sample_metadata["mutations_count"], errors="coerce"
-                    )
-                    if not counts.empty and np.allclose(
-                        counts.sum(axis=1).to_numpy(dtype=float),
-                        expected.to_numpy(dtype=float),
-                        equal_nan=True,
-                    ):
-                        data = counts
-                        track_kwargs.setdefault("cmap", class_cmap)
-                        shares_main_cmap = True
-                        if any(isinstance(t, MainMatrixTrack) for t in self.tracks):
-                            track_kwargs.setdefault("show_legend", False)
 
-        track = BarTrack(data, bar_col, side=side, **track_kwargs)
+        track = BarTrack(data, label or bar_col, side=side, **track_kwargs)
         track._shares_main_cmap = shares_main_cmap
         track.summary_info = self._column_info(
             self.sample_metadata[bar_col], bar_col, "sample_metadata"
@@ -714,9 +736,15 @@ class OncoPlot(BasePlot):
         target_percent: pd.Series,
         ordered_classes: list[str],
         class_cmap: dict,
+        sample_ids=None,
     ) -> pd.DataFrame:
-        """Build per-gene stacked percentages summing to ``target_percent``."""
-        sample_ids = self._infer_freq_sample_subset(column)
+        """Build per-gene stacked percentages summing to ``target_percent``.
+
+        ``sample_ids`` are the samples behind ``column``; by default they are
+        inferred from its name.
+        """
+        if sample_ids is None:
+            sample_ids = self._infer_freq_sample_subset(column)
         sub = self._observed_matrix(sample_ids)
         counts = pd.DataFrame(
             {cls: (sub == cls).sum(axis=1).astype(float) for cls in ordered_classes},
@@ -752,8 +780,34 @@ class OncoPlot(BasePlot):
         kwargs: dict,
         *,
         color_by_class: bool | None = None,
-    ):
+    ) -> OncoPlot:
         """Register one percent :class:`BarTrack` per frequency column."""
+        for track in self._freq_bar_tracks(
+            freq_columns, side, kwargs, color_by_class=color_by_class
+        ):
+            # Read by _group_freq_tracks(), so that the bars of the sample
+            # groups look the same.
+            track._freq_bar_options = {
+                "kwargs": kwargs,
+                "color_by_class": color_by_class,
+            }
+            self._warn_uninformative(track.summary_info)
+            self.tracks.append(track)
+        return self
+
+    def _freq_bar_tracks(
+        self,
+        freq_columns: list[str],
+        side: str,
+        kwargs: dict,
+        *,
+        color_by_class: bool | None = None,
+        sample_ids: dict | None = None,
+    ) -> list[BarTrack]:
+        """Build one percent :class:`BarTrack` per frequency column.
+
+        ``sample_ids`` maps a column to the samples it was computed on.
+        """
         if "color" in kwargs or color_by_class is False:
             use_class_stack = False
         elif color_by_class is True:
@@ -784,10 +838,15 @@ class OncoPlot(BasePlot):
         largest = percent.max().max()
         if largest > 0:
             options["vmax"] = largest * self._FREQ_BAR_HEADROOM
+        tracks = []
         for column in freq_columns:
             data = (
                 self._stacked_freq_frame(
-                    column, percent[column], ordered_classes, class_cmap
+                    column,
+                    percent[column],
+                    ordered_classes,
+                    class_cmap,
+                    (sample_ids or {}).get(column),
                 )
                 if use_class_stack
                 else percent[column]
@@ -796,9 +855,8 @@ class OncoPlot(BasePlot):
             track.summary_info = self._column_info(
                 percent[column], column, "feature_metadata"
             )
-            self._warn_uninformative(track.summary_info)
-            self.tracks.append(track)
-        return self
+            tracks.append(track)
+        return tracks
 
     def _freq_bar_size(self, freq_columns: list[str], fontsize: float) -> float:
         """Width ratio that fits a bar with its label, and the column title, on
@@ -1003,8 +1061,9 @@ class OncoPlot(BasePlot):
         title_align: str = "start",
         show_n: bool = False,
         freq: bool = False,
+        freq_style: Literal["auto", "heatmap", "bar"] = "auto",
         freq_suffix: str = "_freq",
-        freq_size: float = 1.0,
+        freq_size: float | None = None,
         freq_annot: bool = True,
         show_group_bar: bool = True,
         group_bar_side: Literal["top", "bottom"] = "top",
@@ -1024,7 +1083,8 @@ class OncoPlot(BasePlot):
         to its right, reading ``feature_metadata[f"{label}{freq_suffix}"]`` (e.g.
         the ``LUAD_freq`` / ``LUSC_freq`` columns produced by
         ``PivotTable.add_freq(groups=...)``). The strips share a 0–1 colour scale
-        so groups are comparable. An overall frequency bar is independent — add it
+        so groups are comparable; as bars (``freq_style``) they share one
+        percent axis, also with ``.add_freq(style="bar")``. An overall frequency bar is independent — add it
         the usual way with ``.add_freq(freq_columns=["freq"])``.
 
         Parameters
@@ -1035,12 +1095,20 @@ class OncoPlot(BasePlot):
             has the count on a second line.
         freq : bool, default False
             Draw a per-section frequency strip right of each sample section.
+        freq_style : {"auto", "heatmap", "bar"}, default "auto"
+            ``"heatmap"`` draws blue strips labelled ``0.46``; ``"bar"`` draws
+            bars stacked by mutation class and labelled ``46%``, like
+            ``add_freq(style="bar")``, whose options they take over if it is
+            used. ``"auto"`` draws bars if the plot has such a track, whether
+            it was added before or after this call, and strips otherwise.
         freq_suffix : str, default "_freq"
             Suffix appended to each section label to find its frequency column.
-        freq_size : float, default 1.0
-            Width of each per-section frequency strip (matrix-cell units).
+        freq_size : float, optional
+            Width of each per-section frequency strip (matrix-cell units). By
+            default 1.0 for heatmap strips, and for bars the width of the
+            ``add_freq(style="bar")`` tracks, so equal lengths mean equal values.
         freq_annot : bool, default True
-            Annotate each strip cell with its frequency value.
+            Annotate each strip cell or bar with its frequency value.
         show_group_bar : bool, default True
             Automatically add a thin coloured :class:`CategoricalTrack` for
             ``by`` adjacent to the main matrix unless one with ``name == by`` is
@@ -1056,6 +1124,10 @@ class OncoPlot(BasePlot):
             raise ValueError(
                 f"group_bar_side must be 'top' or 'bottom'; got {group_bar_side!r}"
             )
+        if freq_style not in ("auto", "heatmap", "bar"):
+            raise ValueError(
+                f"freq_style must be 'auto', 'heatmap' or 'bar'; got {freq_style!r}"
+            )
         self._sample_groups = {
             "by": by,
             "gap": gap,
@@ -1064,6 +1136,7 @@ class OncoPlot(BasePlot):
             "title_align": title_align,
             "show_n": show_n,
             "freq": freq,
+            "freq_style": freq_style,
             "freq_suffix": freq_suffix,
             "freq_size": freq_size,
             "freq_annot": freq_annot,
@@ -1102,6 +1175,99 @@ class OncoPlot(BasePlot):
         )
         track.summary_info = self._column_info(series, by, "sample_metadata")
         return track
+
+    def _group_freq_tracks(self) -> list[Track]:
+        """One frequency track per sample section, for ``group_samples(freq=True)``.
+
+        Built by ``render()``, when every ``add_freq()`` call is known. Section
+        order; the tracks are not registered.
+        """
+        group_config = self._sample_groups
+        if not (group_config and group_config["freq"]):
+            return []
+        sections = self._axis_sections("sample")
+        columns = [f"{label}{group_config['freq_suffix']}" for label, _ in sections]
+        missing = [c for c in columns if c not in self.feature_metadata.columns]
+        if missing:
+            raise ValueError(
+                f"group_samples(freq=True) needs feature_metadata columns "
+                f"{missing}. Compute per-group frequencies first, e.g. "
+                "pt.add_freq(groups={'LUAD': luad_subset, ...})."
+            )
+
+        freq_bars = [t for t in self.tracks if hasattr(t, "_freq_bar_options")]
+        style = group_config["freq_style"]
+        if style == "auto":
+            style = "bar" if freq_bars else "heatmap"
+        size = group_config["freq_size"]
+
+        if style == "heatmap":
+            tracks: list[Track] = []
+            for column in columns:
+                strip = FreqTrack(
+                    self.feature_metadata[[column]],
+                    line_color=self.line_color,
+                    annot=group_config["freq_annot"],
+                    vmin=0.0,
+                    vmax=1.0,
+                )
+                strip.size = 1.0 if size is None else size
+                tracks.append(strip)
+            return tracks
+
+        options = (
+            freq_bars[0]._freq_bar_options
+            if freq_bars
+            else {"kwargs": {}, "color_by_class": None}
+        )
+        kwargs = dict(options["kwargs"])
+        if not group_config["freq_annot"]:
+            kwargs["bar_value"] = False
+        if kwargs.get("vmax") is not None:
+            largest = self.feature_metadata[columns].max().max() * 100
+            kwargs["vmax"] = np.nanmax([kwargs["vmax"], largest])
+        if size is not None:
+            kwargs["size"] = size
+        elif "size" not in kwargs:
+            all_columns = [*columns, *(t.label for t in freq_bars)]
+            kwargs["size"] = self._freq_bar_size(all_columns, kwargs.get("fontsize", 8))
+
+        # A label can come back in a later section; its column covers them all.
+        positions: dict[str, list] = {}
+        for column, (_label, section) in zip(columns, sections):
+            positions.setdefault(column, []).extend(section)
+        by_column = dict(
+            zip(
+                positions,
+                self._freq_bar_tracks(
+                    list(positions),
+                    "right",
+                    kwargs,
+                    color_by_class=options["color_by_class"],
+                    sample_ids={
+                        column: self.pivot_table.columns[section]
+                        for column, section in positions.items()
+                    },
+                ),
+            )
+        )
+        return [by_column[column] for column in columns]
+
+    @staticmethod
+    def _match_freq_bar_width(tracks: list[Track], group_freq: list[Track]) -> list:
+        """``tracks`` with the ``add_freq(style="bar")`` ones as wide as the bars
+        of the sample groups, unless their ``size=`` was given. Resized tracks
+        are copies, so that rendering again starts from the same sizes."""
+        if not (group_freq and isinstance(group_freq[0], BarTrack)):
+            return tracks
+        resized = []
+        for track in tracks:
+            options = getattr(track, "_freq_bar_options", None)
+            if options and "size" not in options["kwargs"]:
+                track = copy.copy(track)
+                track.size = group_freq[0].size
+            resized.append(track)
+        return resized
 
     @staticmethod
     def _group_runs(labels: list) -> list[tuple]:
@@ -1218,6 +1384,11 @@ class OncoPlot(BasePlot):
         left = [t for t in self.tracks if t.side == "left"]
         right = [t for t in self.tracks if t.side == "right"]
 
+        group_freq = self._group_freq_tracks()
+        left = self._match_freq_bar_width(left, group_freq)
+        right = self._match_freq_bar_width(right, group_freq)
+        group_freq_bars = [t for t in group_freq if isinstance(t, BarTrack)]
+
         auto_group_track = self._build_auto_group_track()
         self._last_auto_group_track = auto_group_track
         if auto_group_track is not None:
@@ -1276,9 +1447,13 @@ class OncoPlot(BasePlot):
             ),
             "show_feature_labels": show_feature_labels,
         }
+        if group_freq:
+            self._render_info["sample_group_freq_style"] = (
+                "bar" if group_freq_bars else "heatmap"
+            )
         self._sample_gutter_axes = []  # collected by the layout, restyled by add_xticklabel
 
-        self._pin_bar_scales(top, bottom, left, right)
+        self._pin_bar_scales(top, bottom, left, [*group_freq_bars, *right])
         axes_before = set(fig.axes)
 
         # Size the left gutter between any left-side tracks/titles and the main
@@ -1298,7 +1473,7 @@ class OncoPlot(BasePlot):
             other_width_sum = (
                 sum(t.size for t in left)
                 + main_w
-                + sum(t.size for t in right)
+                + sum(t.size for t in [*group_freq_bars, *right])
                 + (legend_pad if legend_pad > 0 else 0)
                 + legend_width
                 + (1.0 if show_ft else 0.0)
@@ -1318,6 +1493,7 @@ class OncoPlot(BasePlot):
             if (self._feature_groups or self._sample_groups)
             else self._render_simple
         )
+        layout_options = {"group_freq": group_freq} if group_freq else {}
         try:
             layout(
                 fig,
@@ -1339,6 +1515,7 @@ class OncoPlot(BasePlot):
                 sample_labels=sample_labels,
                 feature_gutter_size=feature_gutter_size,
                 sample_gutter_size=sample_gutter_size,
+                **layout_options,
             )
         finally:
             main_track.yticklabels = original_yticklabels
@@ -1346,10 +1523,19 @@ class OncoPlot(BasePlot):
         # legends: single source of truth, gathered from every track —
         # categorical swatches plus any numeric tracks set to colorbar="legend".
         self.clear_legends()
+        other_legends = {
+            name
+            for track in render_tracks
+            if not isinstance(track, BarTrack)
+            for name in track.legend_entries() or {}
+        }
         for track in render_tracks:
             if getattr(track, "_shares_main_cmap", False) and not numeric_main:
                 continue
             for name, color_dict in (track.legend_entries() or {}).items():
+                # A bar labelled e.g. "Mutation" must not replace that legend.
+                if isinstance(track, BarTrack) and name in other_legends:
+                    name = f"{name} (bar)"
                 self.add_legend(name, color_dict)
             spec = (
                 track.colorbar_legend() if hasattr(track, "colorbar_legend") else None
@@ -2237,9 +2423,12 @@ class OncoPlot(BasePlot):
         sample_labels=None,
         feature_gutter_size=3.0,
         sample_gutter_size=3.0,
+        group_freq=(),
     ) -> None:
         """Grouped layout: split the matrix into sections with whitespace gaps,
-        rendering a sliced copy of each track per section, plus group titles."""
+        rendering a sliced copy of each track per section, plus group titles.
+
+        ``group_freq`` has one frequency track per sample section, or none."""
         fsecs = self._axis_sections("feature")
         ssecs = self._axis_sections("sample")
         gf, gs_ = len(fsecs), len(ssecs)
@@ -2289,23 +2478,6 @@ class OncoPlot(BasePlot):
             width_ratios.append(w)
             return len(width_ratios) - 1
 
-        # Per-section sample frequency strips (group_samples(freq=True)): one
-        # narrow column right after each sample section, before its gap.
-        sfreq = bool(scfg and scfg.get("freq"))
-        sfreq_suffix = scfg.get("freq_suffix", "_freq") if scfg else "_freq"
-        if sfreq:
-            missing = [
-                f"{lbl}{sfreq_suffix}"
-                for lbl, _ in ssecs
-                if f"{lbl}{sfreq_suffix}" not in self.feature_metadata.columns
-            ]
-            if missing:
-                raise ValueError(
-                    f"group_samples(freq=True) needs feature_metadata columns "
-                    f"{missing}. Compute per-group frequencies first, e.g. "
-                    "pt.add_freq(groups={'LUAD': luad_subset, ...})."
-                )
-
         # Size the feature-group title column tightly around the rotated group
         # labels; gene names and horizontal track labels already live inside
         # fgut_col, so ftitle_col only needs room for the rotated title lines.
@@ -2329,9 +2501,9 @@ class OncoPlot(BasePlot):
                 sum(t.size for t in left)
                 + (feature_gutter_size if reserve_left_gutter else 0.0)
                 + main_w
-                + (scfg["freq_size"] * gs_ if sfreq else 0.0)
+                + sum(t.size for t in group_freq)
                 + samp_gap * max(gs_ - 1, 0)
-                + (samp_gap if (sfreq and right) else 0.0)
+                + (samp_gap if (group_freq and right) else 0.0)
                 + sum(t.size for t in right)
                 + (legend_pad if legend_pad > 0 else 0.0)
                 + legend_width
@@ -2347,14 +2519,16 @@ class OncoPlot(BasePlot):
         # the matrix so gene names and horizontal track labels stay clear.
         fgut_col = add_col(feature_gutter_size) if reserve_left_gutter else None
         samp_cols = []
-        sfreq_cols: list[int | None] = []
+        # One narrow column right after each sample section, before its gap.
+        group_freq_cols: list[int] = []
         for si, (_lbl, pos) in enumerate(ssecs):
             samp_cols.append(add_col(main_w * len(pos) / n_samp))
-            sfreq_cols.append(add_col(scfg["freq_size"]) if sfreq else None)
+            if group_freq:
+                group_freq_cols.append(add_col(group_freq[si].size))
             if si < gs_ - 1:
                 add_col(samp_gap)
         # keep the overall freq bar (a right track) clear of the per-section strips
-        if sfreq and right:
+        if group_freq and right:
             add_col(samp_gap)
         right_cols = [add_col(t.size) for t in right]
         if legend_pad > 0:
@@ -2378,7 +2552,11 @@ class OncoPlot(BasePlot):
             bar_labels = [(top[0], sum(spans[0]) / 2, 0.0)] if top else []
             bar_labels += [
                 (t, (starts[col] + ends[col]) / 2 * page, matrix_start - row_end)
-                for col, t in [*zip(left_cols, left), *zip(right_cols, right)]
+                for col, t in [
+                    *zip(left_cols, left),
+                    *zip(group_freq_cols, group_freq),
+                    *zip(right_cols, right),
+                ]
             ]
             stitles = self._place_sample_titles(
                 ssecs,
@@ -2443,9 +2621,13 @@ class OncoPlot(BasePlot):
                     ax.spines["left"].set_visible(False)
                 ax.set_xticks([])  # sample names live in the bottom gutter
 
-        # left / right tracks (feature sections): label above the first section,
-        # value axis below the last one.
-        for col, t in [*zip(left_cols, left), *zip(right_cols, right)]:
+        # left / right tracks and the frequency of each sample group (feature
+        # sections): label above the first section, value axis below the last one.
+        for col, t in [
+            *zip(left_cols, left),
+            *zip(right_cols, right),
+            *zip(group_freq_cols, group_freq),
+        ]:
             for fi, (_flbl, fpos) in enumerate(fsecs):
                 ax = fig.add_subplot(self.gs[feat_rows[fi], col])
                 sub = t.subset(feat=fpos)
@@ -2470,23 +2652,6 @@ class OncoPlot(BasePlot):
                     ax, [sample_labels[i] for i in spos], axis="x", n=len(spos)
                 )
                 self._sample_gutter_axes.append(ax)
-
-        # per-section sample frequency strips (group_samples(freq=True)):
-        # each section's own freq column, on a shared 0-1 scale for comparison.
-        if sfreq:
-            for si, (slbl, _spos) in enumerate(ssecs):
-                strip = FreqTrack(
-                    self.feature_metadata[[f"{slbl}{sfreq_suffix}"]],
-                    line_color=self.line_color,
-                    annot=scfg["freq_annot"],
-                    vmin=0.0,
-                    vmax=1.0,
-                )
-                for fi, (_flbl, fpos) in enumerate(fsecs):
-                    ax = fig.add_subplot(self.gs[feat_rows[fi], sfreq_cols[si]])
-                    strip.subset(feat=fpos).render(ax)
-                    if fi < gf - 1:
-                        ax.set_xticks([])
 
         # group titles
         if show_st:
