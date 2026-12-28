@@ -69,6 +69,29 @@ class PivotStatsPlot(BasePlot):
     def __call__(self, *args, **kwargs):
         raise_accessor_not_callable(self, "table")
 
+    def save(self, *args, **kwargs) -> None:
+        """Save the figure drawn by this plotter; see :meth:`BasePlot.save`.
+
+        ``table.plot`` makes a new plotter on every access, so keep it in a
+        variable (``plotter = table.plot``) or pass ``save_path=`` to the plot.
+        """
+        self._require_figure("save")
+        super().save(*args, **kwargs)
+
+    def summary(self, dpi: float | None = None) -> dict[str, object]:
+        """Describe the figure drawn by this plotter; see :meth:`BasePlot.summary`."""
+        self._require_figure("summary")
+        return super().summary(dpi=dpi)
+
+    def _require_figure(self, method: str) -> None:
+        if self.fig is None:
+            raise RuntimeError(
+                f"This plotter has no figure to use with {method}() yet. Every "
+                "`table.plot` access makes a new plotter, so keep one: "
+                "`plotter = table.plot`, draw with it (e.g. `plotter.boxplot(...)`), "
+                f"then call `plotter.{method}(...)`."
+            )
+
     def _plot_summary(self, dpi: float) -> dict[str, object]:
         """Domain summary for :meth:`BasePlot.summary` / ``save(summary=True)``."""
         return dict(self._last_plot_summary)
@@ -226,6 +249,8 @@ class PivotStatsPlot(BasePlot):
         is_paired: bool = False,
         pair_col: str | None = None,
         verbose: bool = False,
+        figsize: tuple[float, float] = (10, 6),
+        show_points: bool = False,
     ) -> Axes:
         """
         Create boxplot with statistical annotations.
@@ -242,7 +267,10 @@ class PivotStatsPlot(BasePlot):
         group_col : str, default "subtype"
             Column name in data to use for grouping samples.
         test_col : str, default "mutations_count"
-            Column name in data containing values to plot on y-axis.
+            Values to plot on the y-axis: a column in data or, when ``data`` is
+            None, a feature (row) name of the table such as ``"SBS4"``. A
+            ``sample_metadata`` column wins if both exist. Samples with a missing
+            feature value are left out.
         palette : str or dict, optional
             Color palette for the boxplot. Can be a seaborn palette name or
             a dictionary mapping group values to colors.
@@ -278,6 +306,11 @@ class PivotStatsPlot(BasePlot):
             Column name identifying paired samples. Required when is_paired=True.
         verbose : bool, default False
             Whether to show detailed statistical test output.
+        figsize : tuple of float, default (10, 6)
+            Figure size when creating a new figure (``ax`` is None).
+        show_points : bool, default False
+            Overlay every sample as a jittered point. Outlier markers are then
+            hidden, since the points already show them.
 
         Returns
         -------
@@ -288,7 +321,8 @@ class PivotStatsPlot(BasePlot):
         -----
         This method uses statannotations library for statistical annotations.
         P-values are displayed as stars: ``*`` p<0.05, ``**`` p<0.01,
-        ``***`` p<0.001.
+        ``***`` p<0.001. The test name and each pairwise p-value are recorded in
+        :meth:`summary` (keep the plotter: ``plotter = table.plot``).
 
         Examples
         --------
@@ -296,6 +330,11 @@ class PivotStatsPlot(BasePlot):
         >>> pivot_table.plot.boxplot(
         ...     test_col="TMB",
         ...     group_col="subtype"
+        ... )
+
+        >>> # Compare one feature (row) of the table directly
+        >>> signature_table.plot.boxplot(
+        ...     test_col="SBS4", group_col="subtype", show_points=True
         ... )
 
         >>> # Custom styling with specific order and colors
@@ -322,8 +361,21 @@ class PivotStatsPlot(BasePlot):
         ... )
         """
         # Use sample_metadata if no data provided
+        value_source = "data"
+        feature_hint = ""
         if data is None:
             data = self.pivot_table.sample_metadata
+            value_source = "sample_metadata"
+            if test_col in data.columns:
+                pass
+            elif test_col in self.pivot_table.index:
+                data = data.assign(**{test_col: self._numeric_feature(test_col)})
+                value_source = "feature"
+            else:
+                feature_hint = (
+                    f"It is not one of the table's {len(self.pivot_table.index)} "
+                    f"features either (e.g. {list(self.pivot_table.index[:5])}). "
+                )
 
         available_cols = list(data.columns)
         for param_name, col_name in [("group_col", group_col), ("test_col", test_col)]:
@@ -331,8 +383,11 @@ class PivotStatsPlot(BasePlot):
                 raise ValueError(
                     f"{param_name}={col_name!r} not found in data. "
                     f"Available columns: {available_cols}. "
+                    f"{feature_hint if param_name == 'test_col' else ''}"
                     "Attach sample metadata with `table = table.add_sample_metadata(df)`."
                 )
+        if value_source == "feature":
+            data = data.dropna(subset=[test_col])
 
         # Check paired test requirements
         if is_paired and pair_col is None:
@@ -345,7 +400,7 @@ class PivotStatsPlot(BasePlot):
             )
 
         if ax is None:
-            self.fig, ax = plt.subplots(figsize=(10, 6))
+            self.fig, ax = plt.subplots(figsize=figsize)
         else:
             self.fig = ax.figure
 
@@ -404,6 +459,7 @@ class PivotStatsPlot(BasePlot):
             hue=group_col,
             palette=palette,
             order=order,
+            showfliers=not show_points,
         )
 
         # alpha
@@ -417,50 +473,47 @@ class PivotStatsPlot(BasePlot):
                 )
             )
 
-        # stat
-        if is_paired and pair_col is not None:
-            # For paired tests, we need to configure the annotator differently
-            annotator = Annotator(
-                ax=ax,
-                pairs=group_pairs,
-                data=data,
-                x=group_col,
-                y=test_col,
-                order=order,
-            )
-            # Configure for paired test - Wilcoxon is typically used for paired data
-            paired_test = "Wilcoxon" if test == "Mann-Whitney" else test
-            annotator.configure(
-                test=paired_test,
-                comparisons_correction=comparisons_correction,
-                text_format="star",
-                loc="inside",
-                verbose=verbose,
-            )
-            annotator.apply_and_annotate()
-        else:
-            # Unpaired tests (original logic)
-            annotator = Annotator(
-                ax=ax,
-                pairs=group_pairs,
-                data=data,
-                x=group_col,
-                y=test_col,
-                order=order,
-            )
-            annotator.configure(
-                test=test,
-                comparisons_correction=comparisons_correction,
-                text_format="star",
-                loc="inside",
-                verbose=verbose,
-            )
-            annotator.apply_and_annotate()
+        groups_list = order if order is not None else list(gb.groups.keys())
+        if show_points:
+            from . import style
+
+            # A local generator keeps the figure reproducible and leaves the
+            # user's global random state alone.
+            rng = np.random.default_rng(0)
+            for position, group in enumerate(groups_list):
+                values = data.loc[data[group_col] == group, test_col].dropna()
+                ax.scatter(
+                    position + rng.uniform(-0.15, 0.15, len(values)),
+                    values,
+                    s=14,
+                    color=style.TEXT_COLOR,
+                    alpha=0.5,
+                    linewidths=0,
+                    zorder=3,
+                )
+
+        # stat: Wilcoxon signed-rank replaces the unpaired default for paired data
+        applied_test = "Wilcoxon" if is_paired and test == "Mann-Whitney" else test
+        annotator = Annotator(
+            ax=ax,
+            pairs=group_pairs,
+            data=data,
+            x=group_col,
+            y=test_col,
+            order=order,
+        )
+        annotator.configure(
+            test=applied_test,
+            comparisons_correction=comparisons_correction,
+            text_format="star",
+            loc="inside",
+            verbose=verbose,
+        )
+        _, annotations = annotator.apply_and_annotate()
 
         # xticklabel with sample size
         sample_counts = gb.size().to_dict()
         # Use order if provided, otherwise use natural groupby order
-        groups_list = order if order is not None else list(gb.groups.keys())
         xticks_labels = [f"{group} (n={sample_counts[group]})" for group in groups_list]
         # Set tick positions first, then labels
         ax.set_xticks(range(len(groups_list)))
@@ -478,7 +531,19 @@ class PivotStatsPlot(BasePlot):
             "plot_type": "boxplot",
             "group_col": group_col,
             "test_col": test_col,
-            "test": test,
+            "value_source": value_source,
+            "test": applied_test,
+            "comparisons_correction": comparisons_correction,
+            "comparisons": [
+                {
+                    "groups": [str(struct["label"]) for struct in annotation.structs],
+                    "test": annotation.data.test_description,
+                    "statistic": float(annotation.data.stat_value),
+                    "pvalue": float(annotation.data.pvalue),
+                    "significant": bool(annotation.data.is_significant),
+                }
+                for annotation in annotations
+            ],
             "is_paired": bool(is_paired),
             "groups": {str(k): int(v) for k, v in sample_counts.items()},
         }
@@ -487,6 +552,23 @@ class PivotStatsPlot(BasePlot):
         if save_path is not None:
             self.save(save_path, dpi=dpi, bbox_inches="tight", facecolor="white")
         return ax
+
+    def _numeric_feature(self, feature: str) -> pd.Series:
+        """One table row as a numeric per-sample series."""
+        values = pd.DataFrame(self.pivot_table).loc[feature]
+        if isinstance(values, pd.DataFrame):
+            raise ValueError(
+                f"Feature {feature!r} appears {len(values)} times in the table; "
+                "make feature names unique before plotting it."
+            )
+        try:
+            return pd.to_numeric(values)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Feature {feature!r} holds non-numeric values (e.g. "
+                f"{list(values.dropna().unique()[:3])}), so it has no boxplot. "
+                "Use a numeric table or a numeric sample_metadata column."
+            ) from exc
 
     plot_boxplot_with_annot = deprecated_alias(
         boxplot,
