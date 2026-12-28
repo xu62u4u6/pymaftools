@@ -112,6 +112,8 @@ def test_cli_interactions_patient_unit_merges_samples_and_matches_api(
             top=4,
             analysis_unit="patient",
         )
+    # The CLI orders tied FDR values by the raw p-value.
+    expected = expected.sort_values(["adjusted_p_value", "p_value"])
 
     assert record["n_rows"] == len(expected)
     assert [r["p_value"] for r in record["records"]] == pytest.approx(
