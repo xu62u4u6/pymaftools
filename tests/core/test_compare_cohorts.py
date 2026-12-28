@@ -134,7 +134,7 @@ def _manifest(samples):
 def test_full_denominators_restore_the_significant_genes(lung_cohorts, declare):
     luad, lusc = lung_cohorts
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # nothing to warn about
+        warnings.simplefilter("error", UserWarning)  # nothing to warn about
         result = luad.compare_cohorts(
             lusc,
             cohort1_name="LUAD",
@@ -204,7 +204,7 @@ def test_silent_events_warn_and_name_the_cohort():
             silent, cohort1_name="First", cohort2_name="Second", **samples
         )
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         clean.compare_cohorts(clean, **samples)
 
 

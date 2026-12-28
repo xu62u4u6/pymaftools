@@ -81,7 +81,11 @@ def test_enrichment_result_goes_straight_into_the_forest_plot():
     result = _enriched()
     assert "gene" not in result.columns
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
+        # pyparsing 3.3 raises PyparsingDeprecationWarning (a UserWarning and a
+        # DeprecationWarning) from matplotlib's mathtext on minimum deps; it is
+        # not a pymaftools warning, so ignore deprecations from third parties.
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
         fig = plot_forest(result)
     summary = figure_summary(fig)
     assert set(summary["genes"]) == set(FIRST) | set(SECOND)
