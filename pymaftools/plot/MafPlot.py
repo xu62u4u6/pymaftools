@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -23,11 +24,33 @@ class MafPlot:
     def __call__(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise_accessor_not_callable(self, "maf")
 
-    def titv(self, **kwargs):
-        """Draw per-sample Ti/Tv substitution composition."""
+    def titv(
+        self,
+        fraction: bool = True,
+        figsize: tuple[float, float] = (10, 5),
+        show_sample_labels: bool | None = None,
+        *,
+        shorten_labels: bool = True,
+        ax: Axes | None = None,
+        save_path: str | os.PathLike | None = None,
+        dpi: int = 300,
+    ):
+        """Draw per-sample substitution composition with Ti/Tv ratios.
+
+        See :func:`~pymaftools.plot.wes.plot_titv` for the parameters.
+        """
         from .wes import plot_titv
 
-        return plot_titv(self.maf, **kwargs)
+        return plot_titv(
+            self.maf,
+            fraction=fraction,
+            figsize=figsize,
+            show_sample_labels=show_sample_labels,
+            shorten_labels=shorten_labels,
+            ax=ax,
+            save_path=save_path,
+            dpi=dpi,
+        )
 
     def rainfall(self, **kwargs):
         """Draw an inter-mutation distance rainfall plot."""
@@ -35,11 +58,37 @@ class MafPlot:
 
         return plot_rainfall(self.maf, **kwargs)
 
-    def vaf(self, **kwargs):
-        """Draw VAF distribution."""
+    def vaf(
+        self,
+        vaf_col: str | None = None,
+        by: str | None = None,
+        figsize: tuple[float, float] | None = None,
+        *,
+        genes: list[str] | None = None,
+        top: int | None = None,
+        ax: Axes | None = None,
+        save_path: str | os.PathLike | None = None,
+        dpi: int = 300,
+    ):
+        """Draw the VAF distribution of the cohort, of groups, or per gene.
+
+        ``top=10`` or ``genes=["TP53", "KRAS"]`` draws one strip with a median
+        bar per gene. See :func:`~pymaftools.plot.wes.plot_vaf` for the
+        parameters.
+        """
         from .wes import plot_vaf
 
-        return plot_vaf(self.maf, **kwargs)
+        return plot_vaf(
+            self.maf,
+            vaf_col=vaf_col,
+            by=by,
+            figsize=figsize,
+            genes=genes,
+            top=top,
+            ax=ax,
+            save_path=save_path,
+            dpi=dpi,
+        )
 
     def compare_cohorts(
         self,
