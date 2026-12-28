@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sys
 import warnings
+from collections.abc import Iterable
 from itertools import combinations
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
-from scipy.stats import fisher_exact
+from scipy.stats import fisher_exact, norm
 from statsmodels.stats.multitest import multipletests
 
 from ..core.MAF import repeated_variants
@@ -21,6 +23,9 @@ from ..provenance import (
     sample_universe,
     table_inputs,
 )
+
+if TYPE_CHECKING:
+    from ..core.SampleManifest import SampleManifest
 
 
 BASE_CHANGE_ORDER = [
@@ -1685,6 +1690,134 @@ def _interaction_figure_summary(
     return record
 
 
+def _caller_stacklevel() -> int:
+    """``stacklevel`` that points a warning at the code calling pymaftools.
+
+    The functions here are reached directly or through one or two accessor
+    layers, so no fixed number is right for every entry point.
+    """
+    package = __name__.partition(".")[0]
+    level = 1
+    frame = sys._getframe(1)
+    while (
+        frame.f_back is not None
+        and frame.f_globals.get("__name__", "").partition(".")[0] == package
+    ):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def _resolve_sample_universe(samples, event_samples: pd.Series, argument: str):
+    """Return ``(sample IDs, source)`` for one cohort.
+
+    ``samples`` is a ``SampleManifest`` (its eligible samples are used), an
+    iterable of sample IDs, or ``None`` for the samples seen in the events.
+    Events from samples outside a declared universe are an error.
+    """
+    from ..core.SampleManifest import SampleManifest
+
+    observed = pd.Index(event_samples.dropna().unique())
+    if samples is None:
+        return observed, "maf_events"
+    if isinstance(samples, SampleManifest):
+        samples.validate_event_samples(observed)
+        return samples.eligible_samples, "sample_manifest"
+    if isinstance(samples, (str, bytes, pd.DataFrame)):
+        raise TypeError(
+            f"{argument} must be a list of sample IDs or a SampleManifest, got "
+            f"{type(samples).__name__}."
+        )
+    declared = pd.Index(list(samples)).unique()
+    if declared.empty or declared.hasnans:
+        raise ValueError(
+            f"{argument} must hold at least one sample ID and no missing values."
+        )
+    unknown = observed.difference(declared)
+    if not unknown.empty:
+        raise ValueError(
+            f"{len(unknown)} sample(s) with mutation events are missing from "
+            f"{argument}: {unknown[:5].tolist()}"
+            f"{' ...' if len(unknown) > 5 else ''}. Check that the IDs use the "
+            "same barcode level (aliquot / sample / patient), or restrict the "
+            "events first with maf.select_samples(samples)."
+        )
+    return declared, "sample_list"
+
+
+def _warn_comparison_pitfalls(cohorts, undeclared: list[str]) -> None:
+    """Warn about event-only denominators and kept non-nonsynonymous events.
+
+    ``cohorts`` holds ``(name, maf)`` pairs; ``undeclared`` names the
+    ``compare_cohorts`` arguments that were left out.
+    """
+    from ..core.MAF import MAF
+
+    if undeclared:
+        warnings.warn(
+            f"compare_cohorts() was called without {' and '.join(undeclared)}, so "
+            "the denominator is the number of samples that have at least one row "
+            "in the MAF. Samples without mutations have no rows; leaving them out "
+            "inflates frequencies and can change which genes are significant. "
+            "Pass every profiled sample, e.g. compare_cohorts(other, "
+            "cohort1_samples=all_ids_1, cohort2_samples=all_ids_2) (ID lists or "
+            "SampleManifest objects), or use the denominator-aware "
+            "PivotTable.mutation_enrichment_test().",
+            UserWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+    kept_classes = {}
+    for name, maf in cohorts:
+        if "Variant_Classification" not in maf.columns:
+            continue
+        classes = set(maf["Variant_Classification"].dropna().astype(str))
+        kept = sorted(
+            label for label in classes - set(MAF.nonsynonymous_types) if label.strip()
+        )
+        if kept:
+            kept_classes[name] = kept
+    if kept_classes:
+        described = "; ".join(
+            f"{name}: {kept[:6]}{'...' if len(kept) > 6 else ''}"
+            for name, kept in kept_classes.items()
+        )
+        warnings.warn(
+            "compare_cohorts is keeping non-nonsynonymous events (such as Silent) "
+            f"in {described}. They count as mutations. For a driver-focused "
+            "comparison, call maf.filter_maf(MAF.nonsynonymous_types) on both "
+            "cohorts first; ignore this warning if keeping them is intended.",
+            UserWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+
+
+def _odds_ratio_interval(
+    cohort1_mutated,
+    cohort1_wildtype,
+    cohort2_mutated,
+    cohort2_wildtype,
+    confidence_level: float = 0.95,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Woolf log-odds-ratio confidence limits for one 2 x 2 table per gene.
+
+    Tables with a zero cell get the Haldane-Anscombe correction (0.5 added to
+    each cell). The side on which the sample odds ratio is unbounded stays
+    open: ``ci_low`` is 0 when the ratio is 0, ``ci_high`` is ``inf`` when it
+    is ``inf``, and both hold when it is undefined.
+    """
+    cells = np.column_stack(
+        [cohort1_mutated, cohort1_wildtype, cohort2_mutated, cohort2_wildtype]
+    ).astype(float)
+    zero_numerator = (cells[:, 0] == 0) | (cells[:, 3] == 0)
+    zero_denominator = (cells[:, 1] == 0) | (cells[:, 2] == 0)
+    cells[zero_numerator | zero_denominator] += 0.5
+    log_odds_ratio = np.log(cells) @ np.array([1.0, -1.0, -1.0, 1.0])
+    margin = norm.ppf(0.5 + confidence_level / 2) * np.sqrt((1 / cells).sum(axis=1))
+    ci_low = np.where(zero_numerator, 0.0, np.exp(log_odds_ratio - margin))
+    ci_high = np.where(zero_denominator, np.inf, np.exp(log_odds_ratio + margin))
+    return ci_low, ci_high
+
+
 def compare_cohorts(
     cohort1_maf: pd.DataFrame,
     cohort2_maf: pd.DataFrame,
@@ -1692,15 +1825,26 @@ def compare_cohorts(
     cohort2_name: str | None = None,
     min_mutated: int = 1,
     *,
+    cohort1_samples: Iterable[object] | SampleManifest | None = None,
+    cohort2_samples: Iterable[object] | SampleManifest | None = None,
     name1: str | None = None,
     name2: str | None = None,
 ) -> pd.DataFrame:
     """Compare gene mutation frequencies between two MAF cohorts.
 
+    ``cohort1_samples`` and ``cohort2_samples`` list every profiled sample of
+    each cohort (IDs or a ``SampleManifest``), including samples without any
+    mutation. Without them the denominators count only samples that have rows
+    in the MAF, and a ``UserWarning`` says so.
+
     ``odds_ratio`` is the odds of a sample being mutated in ``cohort1_maf``
     divided by the odds in ``cohort2_maf``: above 1 the gene is mutated more
     often in the first cohort, below 1 in the second. ``0`` and ``inf`` are
-    reported as such (no continuity correction).
+    reported as such (no continuity correction). ``ci_low`` and ``ci_high``
+    are its 95% Woolf limits, with the Haldane-Anscombe correction for tables
+    with a zero cell; an infinite ratio has ``ci_high = inf`` and a zero ratio
+    has ``ci_low = 0``. The denominators used are in
+    ``{cohort}_denominator``.
     """
     if cohort1_name is not None and name1 is not None:
         raise ValueError(
@@ -1742,8 +1886,23 @@ def compare_cohorts(
         set(cohort1_maf["Hugo_Symbol"].dropna())
         | set(cohort2_maf["Hugo_Symbol"].dropna())
     )
-    c1_samples = cohort1_maf[cohort1_sample_col].dropna().unique().tolist()
-    c2_samples = cohort2_maf[cohort2_sample_col].dropna().unique().tolist()
+    c1_samples, cohort1_source = _resolve_sample_universe(
+        cohort1_samples, cohort1_maf[cohort1_sample_col], "cohort1_samples"
+    )
+    c2_samples, cohort2_source = _resolve_sample_universe(
+        cohort2_samples, cohort2_maf[cohort2_sample_col], "cohort2_samples"
+    )
+    _warn_comparison_pitfalls(
+        [(cohort1_name, cohort1_maf), (cohort2_name, cohort2_maf)],
+        undeclared=[
+            argument
+            for argument, samples in (
+                ("cohort1_samples", cohort1_samples),
+                ("cohort2_samples", cohort2_samples),
+            )
+            if samples is None
+        ],
+    )
     cohort1_sample_count = len(c1_samples)
     cohort2_sample_count = len(c2_samples)
     cohort1_gene_counts = (
@@ -1770,11 +1929,16 @@ def compare_cohorts(
                 [cohort2_mutated, cohort2_wildtype],
             ]
         )
+        (ci_low,), (ci_high,) = _odds_ratio_interval(
+            cohort1_mutated, cohort1_wildtype, cohort2_mutated, cohort2_wildtype
+        )
         rows.append(
             {
                 "gene": gene,
                 f"{cohort1_name}_mutated": cohort1_mutated,
                 f"{cohort2_name}_mutated": cohort2_mutated,
+                f"{cohort1_name}_denominator": cohort1_sample_count,
+                f"{cohort2_name}_denominator": cohort2_sample_count,
                 f"{cohort1_name}_freq": (
                     cohort1_mutated / cohort1_sample_count
                     if cohort1_sample_count
@@ -1786,6 +1950,8 @@ def compare_cohorts(
                     else np.nan
                 ),
                 "odds_ratio": odds_ratio,
+                "ci_low": ci_low,
+                "ci_high": ci_high,
                 "p_value": p_value,
             }
         )
@@ -1795,6 +1961,11 @@ def compare_cohorts(
             "cohort1_name": cohort1_name,
             "cohort2_name": cohort2_name,
             "min_mutated": min_mutated,
+            "cohort1_sample_count": cohort1_sample_count,
+            "cohort2_sample_count": cohort2_sample_count,
+            "cohort1_samples_source": cohort1_source,
+            "cohort2_samples_source": cohort2_source,
+            "confidence_level": 0.95,
         },
         inputs=table_inputs(cohort1_maf) + table_inputs(cohort2_maf),
         sample_universe=sample_universe(
@@ -1823,40 +1994,141 @@ def compare_cohorts(
     return attach_provenance(result, provenance)
 
 
-def _compared_cohort_names(compare_result: pd.DataFrame) -> tuple[str, str] | None:
-    """``(cohort1, cohort2)`` from the provenance record, if there is one.
+_COMPARISON_NAME_PARAMETERS = {
+    "compare_cohorts": ("cohort1", "cohort2", "cohort1_name", "cohort2_name"),
+    "mutation_enrichment_test": ("group1", "group2", "group1", "group2"),
+}
+"""Per analysis: the two parameter prefixes and the two cohort-name parameters."""
 
-    Column names are not used: a reordered table would swap the two sides.
+
+def _compared_cohorts(compare_result: pd.DataFrame) -> list[dict] | None:
+    """``[{"name", "n"}, ...]`` of both cohorts from the provenance record.
+
+    ``n`` is ``None`` when the record holds no sample count. Column names are
+    not used: a reordered table would swap the two sides.
     """
     record = get_provenance(compare_result)
-    if not record or record["analysis"] != "compare_cohorts":
+    if not record or record["analysis"] not in _COMPARISON_NAME_PARAMETERS:
         return None
     parameters = record["parameters"]
-    return parameters["cohort1_name"], parameters["cohort2_name"]
+    prefix1, prefix2, name1, name2 = _COMPARISON_NAME_PARAMETERS[record["analysis"]]
+    return [
+        {"name": str(parameters[name]), "n": parameters.get(f"{prefix}_sample_count")}
+        for prefix, name in ((prefix1, name1), (prefix2, name2))
+    ]
 
 
-def _label_odds_ratio_sides(fig, ax, cohort1_name: str, cohort2_name: str) -> None:
+def _cohort_counts(data: pd.DataFrame, name: str):
+    """``(mutated, denominator)`` columns of one cohort, or ``None``."""
+    for mutated in (f"{name}_mutated", f"{name}_True"):
+        if mutated not in data.columns:
+            continue
+        if f"{name}_denominator" in data.columns:
+            return data[mutated], data[f"{name}_denominator"]
+        if f"{name}_False" in data.columns:
+            return data[mutated], data[mutated] + data[f"{name}_False"]
+    return None
+
+
+def _forest_rows(
+    compare_result: pd.DataFrame, cohorts: list[dict] | None, top: int
+) -> tuple[pd.DataFrame, float]:
+    """``top`` genes by FDR with their intervals, and the confidence level.
+
+    Missing ``ci_low`` / ``ci_high`` columns are computed from the 2 x 2 counts
+    when the table has them, and are NaN otherwise.
+    """
+    data = pd.DataFrame(compare_result).copy()
+    if "gene" not in data.columns and not pd.api.types.is_integer_dtype(data.index):
+        data["gene"] = data.index  # mutation_enrichment_test keeps genes there
+    missing_columns = sorted(
+        {"gene", "odds_ratio", "adjusted_p_value"}.difference(data.columns)
+    )
+    if missing_columns:
+        raise ValueError(
+            "compare_result is missing required column(s): "
+            f"{missing_columns}. Pass the DataFrame returned by "
+            "table.mutation_enrichment_test(group_col, group1, group2) (genes in "
+            "the index) or by maf.compare_cohorts(other) with cohort1_samples= "
+            "and cohort2_samples= listing every profiled sample."
+        )
+    if data.empty:
+        raise ValueError("compare_result is empty.")
+    data = data.dropna(subset=["odds_ratio", "adjusted_p_value"])
+    if data.empty:
+        raise ValueError("No odds ratios available for plotting.")
+    order = [c for c in ("adjusted_p_value", "p_value") if c in data.columns]
+    data = data.sort_values(order, kind="stable").head(top)
+
+    record = get_provenance(compare_result) or {"parameters": {}}
+    confidence_level = float(record["parameters"].get("confidence_level", 0.95))
+    if "confidence_level" in data.columns:
+        confidence_level = float(data["confidence_level"].iloc[0])
+    if not {"ci_low", "ci_high"} <= set(data.columns):
+        data["ci_low"] = data["ci_high"] = np.nan
+        counts = [_cohort_counts(data, cohort["name"]) for cohort in cohorts or []]
+        if counts and None not in counts:
+            (mutated1, n1), (mutated2, n2) = counts
+            data["ci_low"], data["ci_high"] = _odds_ratio_interval(
+                mutated1, n1 - mutated1, mutated2, n2 - mutated2, confidence_level
+            )
+    return data, confidence_level
+
+
+def _forest_axis_edges(data: pd.DataFrame) -> tuple[float, float]:
+    """x positions where open-ended intervals and 0 / inf ratios are drawn.
+
+    The range covers the intervals, but reaches at most 10-fold past the most
+    extreme estimate: one sparse gene would otherwise flatten all others.
+    """
+
+    def usable(column):
+        values = data[column].to_numpy(dtype=float)
+        return values[np.isfinite(values) & (values > 0)]
+
+    odds_ratios = usable("odds_ratio")
+    ci_low, ci_high = usable("ci_low"), usable("ci_high")
+    # ci_low of an infinite ratio (ci_high of a zero one) must stay visible too.
+    lowest = min([1.0, *odds_ratios, *ci_high])
+    highest = max([1.0, *odds_ratios, *ci_low])
+    low = min(0.5, max(min([lowest, *ci_low]), lowest / 10))
+    high = max(2.0, min(max([highest, *ci_high]), highest * 10))
+    # Markers of 0 / inf ratios sit outside everything finite.
+    if data["odds_ratio"].eq(0).any():
+        low /= 1.5
+    if np.isinf(data["odds_ratio"]).any():
+        high *= 1.5
+    return low, high
+
+
+def _label_odds_ratio_sides(fig, ax, cohorts: list[dict], *, resize: bool) -> None:
     """Name the favoured cohort on each side of the OR = 1 line.
 
-    Widens the log x axis where needed so both names fit inside it. Names wider
-    than the axes are left out, with a warning that states the direction.
+    The names sit between the tick labels and the x-axis title. Widens the log
+    x axis where needed so both fit inside it. Names wider than the axes are
+    left out, with a warning that states the direction.
     """
     offset_points = 4
+    cohort1, cohort2 = cohorts
+
+    def described(cohort):
+        return cohort["name"] + (f" (n={cohort['n']})" if cohort["n"] else "")
+
     labels = [
         ax.annotate(
             text,
-            xy=(1, 1),
+            xy=(1, 0),
             xycoords=ax.get_xaxis_transform(),
-            xytext=(direction * offset_points, 3),
+            xytext=(direction * offset_points, -20),
             textcoords="offset points",
             ha=alignment,
-            va="bottom",
-            fontsize=8,
+            va="top",
+            fontsize=9,
             annotation_clip=False,
         )
         for text, direction, alignment in (
-            (f"\u2190 higher in {cohort2_name}", -1, "right"),
-            (f"higher in {cohort1_name} \u2192", 1, "left"),
+            (f"\u2190 higher in {described(cohort2)}", -1, "right"),
+            (f"higher in {described(cohort1)} \u2192", 1, "left"),
         )
     ]
     for label in labels:
@@ -1872,119 +2144,346 @@ def _label_odds_ratio_sides(fig, ax, cohort1_name: str, cohort2_name: str) -> No
         for label in labels:
             label.remove()
         warnings.warn(
-            "Cohort names do not fit above the plot, so the sides of OR = 1 are "
-            f"not labelled: an odds ratio above 1 favours {cohort1_name!r} (right "
-            f"of the line), below 1 favours {cohort2_name!r} (left). Pass a wider "
-            "figsize, e.g. figsize=(12, 6), or shorter cohort1_name/cohort2_name "
-            "to compare_cohorts().",
+            "Cohort names do not fit below the plot, so the sides of OR = 1 are "
+            f"not labelled: an odds ratio above 1 favours {cohort1['name']!r} "
+            f"(right of the line), below 1 favours {cohort2['name']!r} (left). Pass "
+            "a wider figsize, e.g. figsize=(12, 6), or use shorter names "
+            "(cohort1_name/cohort2_name in compare_cohorts()).",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
         return
-    ax.set_title(ax.get_title(), pad=18)  # room for the names under the title
-    fig.tight_layout()
+    ax.xaxis.labelpad = 20  # room for the names above the axis title
+    if resize:
+        fig.tight_layout()
     low, high = np.log10(ax.get_xlim())
     span = max(high - low, high / (1 - left_share), -low / (1 - right_share))
     ax.set_xlim(10 ** min(low, -left_share * span), 10 ** max(high, right_share * span))
 
 
+def _add_forest_keys(fig, ax, handles, capped_handles, title: str) -> None:
+    """Stack the legends between the axes and the title, clear of all data."""
+    from matplotlib.legend import Legend
+    from matplotlib.transforms import ScaledTranslation
+
+    def height_inches(legend):
+        fig.draw_without_rendering()
+        return legend.get_window_extent().height / fig.dpi
+
+    style_options = {
+        "loc": "lower left",
+        "fontsize": 8,
+        "frameon": False,
+        "borderaxespad": 0.2,
+        "borderpad": 0.2,
+        "columnspacing": 1.4,
+    }
+
+    def significance_key(column_count):
+        key = Legend(
+            ax,
+            handles,
+            [handle.get_label() for handle in handles],
+            bbox_to_anchor=(0, 1),
+            ncols=column_count,
+            **style_options,
+        )
+        key.set_in_layout(False)
+        ax.add_artist(key)
+        return key
+
+    key = significance_key(len(handles))
+    fig.draw_without_rendering()
+    if key.get_window_extent().width > ax.get_window_extent().width:
+        key.remove()
+        key = significance_key(1)
+    height = height_inches(key)
+    if capped_handles:
+        above_key = ax.transAxes + ScaledTranslation(0, height, fig.dpi_scale_trans)
+        capped_key = ax.legend(
+            handles=capped_handles,
+            bbox_to_anchor=(0, 1),
+            bbox_transform=above_key,
+            ncols=len(capped_handles),
+            **style_options,
+        )
+        capped_key.set_in_layout(False)
+        height += height_inches(capped_key)
+    ax.set_title(title, pad=height * 72 + 6)
+
+
 def plot_cohort_comparison_forest(
     compare_result: pd.DataFrame,
     top: int = 20,
-    figsize=(7, 6),
+    figsize: tuple[float, float] | None = None,
+    *,
+    alpha: float = 0.05,
+    title: str | None = None,
+    ax=None,
 ):
-    """Draw cohort-comparison odds ratios as a forest-style plot.
+    """Draw cohort-comparison odds ratios with confidence intervals.
 
     An odds ratio above 1 (right of the dashed line) means the gene is mutated
-    more often in the first cohort of :func:`compare_cohorts`, below 1 in the
-    second; both sides are labelled with the cohort names. Without a
-    provenance record, or when the names are too long for ``figsize``, the plot
-    is drawn without those labels, with a warning.
+    more often in the first cohort, below 1 in the second; both sides are
+    labelled with the cohort names and sizes. Without a provenance record, or
+    when the names are too long for ``figsize``, the plot is drawn without
+    those labels, with a warning.
+
+    Horizontal bars are the ``ci_low`` to ``ci_high`` interval of each gene
+    (95% unless the table records another level). They are not adjusted for
+    multiple testing, so a bar can miss 1 while the FDR stays above ``alpha``.
+    A bar that runs past the axis, or has no finite end, ends in an arrow.
+
+    Parameters
+    ----------
+    compare_result : pd.DataFrame
+        Output of :meth:`MAF.compare_cohorts` or of
+        :meth:`PivotTable.mutation_enrichment_test` (genes in the index).
+        Genes that were not tested are left out.
+    top : int, default 20
+        Number of genes to draw, lowest FDR first.
+    figsize : tuple of float, optional
+        Figure size in inches; by default the height follows the number of
+        genes. Ignored when ``ax`` is given.
+    alpha : float, default 0.05
+        Genes with FDR below ``alpha`` are drawn filled, others hollow.
+    title : str, optional
+        Replaces the default title.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+
+    Returns
+    -------
+    matplotlib.figure.Figure or matplotlib.axes.Axes
+        The new figure, or ``ax`` when it was given. What was drawn is recorded
+        in its ``pymaftools_summary`` attribute.
     """
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
     from . import style
 
-    required_columns = {"gene", "odds_ratio", "adjusted_p_value"}
-    missing_columns = sorted(required_columns.difference(compare_result.columns))
-    if missing_columns:
-        raise ValueError(
-            "compare_result is missing required column(s): "
-            f"{missing_columns}. Pass the DataFrame returned by "
-            "maf.compare_cohorts(other)."
-        )
-    if compare_result.empty:
-        raise ValueError("compare_result is empty.")
-    data = compare_result.dropna(subset=["odds_ratio"]).head(top).copy()
-    if data.empty:
-        raise ValueError("No odds ratios available for plotting.")
-    finite_odds = data.loc[
-        np.isfinite(data["odds_ratio"]) & data["odds_ratio"].gt(0),
-        "odds_ratio",
-    ]
-    upper_cap = max(10.0, finite_odds.max() * 10 if not finite_odds.empty else 10.0)
-    lower_cap = min(0.1, finite_odds.min() / 10 if not finite_odds.empty else 0.1)
-    data["plot_odds_ratio"] = data["odds_ratio"].replace(
-        {np.inf: upper_cap, -np.inf: lower_cap}
+    if not 0 < alpha < 1:
+        raise ValueError(f"alpha must be between 0 and 1, got {alpha!r}.")
+    if top < 1:
+        raise ValueError(f"top must be at least 1, got {top!r}.")
+    cohorts = _compared_cohorts(compare_result)
+    data, confidence_level = _forest_rows(compare_result, cohorts, top)
+    for cohort in cohorts or []:
+        counts = _cohort_counts(data, cohort["name"])
+        if counts is not None:  # an observation mask gives genes their own n
+            fewest, most = int(counts[1].min()), int(counts[1].max())
+            cohort["n"] = fewest if fewest == most else f"{fewest}\u2013{most}"
+
+    data = data.iloc[::-1]  # the lowest FDR ends up on top
+    rows = np.arange(len(data))
+    odds_ratio = data["odds_ratio"].to_numpy(dtype=float)
+    significant = data["adjusted_p_value"].lt(alpha).to_numpy()
+    ci_low = data["ci_low"].to_numpy(dtype=float)
+    ci_high = data["ci_high"].to_numpy(dtype=float)
+    has_interval = ~(np.isnan(ci_low) | np.isnan(ci_high))
+    low_edge, high_edge = _forest_axis_edges(data)
+    line_colors = np.where(significant, style.ACCENT, style.MUTED)
+    face_colors = np.where(significant, style.ACCENT, "white")
+
+    standalone = ax is None
+    if standalone:
+        if figsize is None:
+            figsize = (7.5, max(3.0, 1.8 + 0.28 * len(data)))
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+
+    ax.hlines(
+        rows[has_interval],
+        ci_low[has_interval].clip(low_edge, high_edge),
+        ci_high[has_interval].clip(low_edge, high_edge),
+        colors=line_colors[has_interval],
+        linewidth=1.6,
+        zorder=2,
     )
-    data.loc[data["plot_odds_ratio"].eq(0), "plot_odds_ratio"] = lower_cap
-    data = data.iloc[::-1]
-    fdr = -np.log10(data["adjusted_p_value"].clip(lower=np.finfo(float).tiny))
-    fdr_max = float(fdr.max()) if len(fdr) else 1.0
-    fdr_max = max(fdr_max, 1e-6)
-    fig, ax = plt.subplots(figsize=figsize)
-    ax.scatter(
-        data["plot_odds_ratio"],
-        data["gene"],
-        c=fdr,
-        cmap=style.SEQUENTIAL_CMAP,
-        vmin=0,
-        vmax=fdr_max,
-        s=55,
-        edgecolors=style.SPINE_COLOR,
-        linewidths=0.5,
-        zorder=3,
-    )
-    # Mark genes whose odds ratio was zero/infinite (capped to the axis edge),
-    # pointing the way the true value lies.
-    for capped, marker, label in (
-        (data["odds_ratio"].eq(0), "<", "OR = 0 (capped)"),
-        (np.isinf(data["odds_ratio"]), ">", "OR = inf (capped)"),
+    is_zero, is_infinite = odds_ratio == 0, np.isinf(odds_ratio)
+    # The triangle of a 0 / inf ratio already points the way of its interval.
+    open_low = has_interval & (ci_low < low_edge) & ~is_zero
+    open_high = has_interval & (ci_high > high_edge) & ~is_infinite
+    for is_open, edge, marker in (
+        (open_low, low_edge, "<"),
+        (open_high, high_edge, ">"),
     ):
-        if capped.any():
-            ax.scatter(
-                data.loc[capped, "plot_odds_ratio"],
-                data.loc[capped, "gene"],
-                marker=marker,
-                color=style.ACCENT_2,
-                s=55,
-                zorder=4,
-                label=label,
+        ax.scatter(
+            np.full(is_open.sum(), edge),
+            rows[is_open],
+            marker=marker,
+            c=line_colors[is_open],
+            s=22,
+            linewidths=0,
+            zorder=2,
+        )
+    capped_handles = []
+    finite = ~(is_zero | is_infinite)
+    for drawn, position, marker, label in (
+        (finite, odds_ratio, "o", None),
+        (is_zero, np.full(len(data), low_edge), "<", "OR = 0 (capped)"),
+        (is_infinite, np.full(len(data), high_edge), ">", "OR = inf (capped)"),
+    ):
+        if not drawn.any():
+            continue
+        ax.scatter(
+            position[drawn],
+            rows[drawn],
+            marker=marker,
+            facecolors=face_colors[drawn],
+            edgecolors=line_colors[drawn],
+            linewidths=1.3,
+            s=48,
+            zorder=3,
+            label=label,
+        )
+        if label:
+            capped_handles.append(
+                Line2D([], [], marker=marker, linestyle="", label=label)
             )
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(loc="lower right", fontsize=8, frameon=False)
+            capped_handles[-1].set(
+                markerfacecolor="white", markeredgecolor=style.SPINE_COLOR
+            )
     ax.axvline(1, color=style.SPINE_COLOR, linestyle="--", linewidth=1, zorder=1)
     ax.set_xscale("log")
-    ax.set_xlabel("Odds ratio")
-    ax.set_ylabel("Gene")
-    cohort_names = _compared_cohort_names(compare_result)
-    ax.set_title("Differentially Mutated Genes")
+    ax.set_xlim(low_edge / 1.1, high_edge * 1.1)
+    ax.set_ylim(-0.7, len(data) - 0.3)
     style.style_axes(ax)
-    style.add_vertical_colorbar(
-        ax, style.SEQUENTIAL_CMAP, 0.0, fdr_max, label="-log10 FDR"
+    ax.set_yticks(rows, [str(gene) for gene in data["gene"]], fontstyle="italic")
+
+    fdr_axis = ax.secondary_yaxis("right")
+    fdr_axis.set_yticks(
+        rows,
+        [f"{p:.3f}" if p >= 0.001 else f"{p:.0e}" for p in data["adjusted_p_value"]],
     )
-    fig.tight_layout()
-    if cohort_names:
-        _label_odds_ratio_sides(fig, ax, *cohort_names)
+    fdr_axis.tick_params(length=0, labelsize=8, labelcolor=style.TEXT_COLOR)
+    fdr_axis.spines["right"].set_visible(False)
+    # A column header: level with the top of the axes, above the first value.
+    fdr_axis.set_ylabel(
+        "FDR", fontsize=8, color=style.TEXT_COLOR, rotation=0, ha="left", va="bottom"
+    )
+    fdr_axis.yaxis.set_label_coords(1.01, 1.0, transform=ax.transAxes)
+
+    interval_name = f"{confidence_level * 100:g}% CI"
+    ci_drawn = bool(has_interval.any())
+    ax.set_xlabel(
+        f"Odds ratio ({interval_name}, log scale)"
+        if ci_drawn
+        else "Odds ratio (log scale)"
+    )
+    handles = [
+        Line2D(
+            [],
+            [],
+            marker="o",
+            linestyle="-" if ci_drawn else "",
+            color=color,
+            markerfacecolor=face,
+            label=label,
+        )
+        for color, face, label in (
+            (style.ACCENT, style.ACCENT, f"FDR < {alpha:g}"),
+            (style.MUTED, "white", f"FDR \u2265 {alpha:g}"),
+        )
+    ]
+    if open_low.any() or open_high.any():
+        handles.append(
+            Line2D(
+                [],
+                [],
+                marker=">",
+                linestyle="",
+                markersize=5,
+                color=style.SPINE_COLOR,
+                label="CI continues past the axis",
+            )
+        )
+    if title is None:
+        title = "Differentially Mutated Genes"
+    _add_forest_keys(fig, ax, handles, capped_handles, title)
+    if standalone:
+        fig.tight_layout()
+    if cohorts:
+        _label_odds_ratio_sides(fig, ax, cohorts, resize=standalone)
     else:
         warnings.warn(
             "compare_result records no cohort names, so the sides of OR = 1 are "
             "not labelled. Pass the DataFrame returned by "
-            "maf.compare_cohorts(other, cohort1_name=..., cohort2_name=...).",
+            "table.mutation_enrichment_test(...) or maf.compare_cohorts(other, "
+            "cohort1_name=..., cohort2_name=...) itself; its names are lost, for "
+            "example, when it is reloaded from CSV.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_caller_stacklevel(),
         )
-    return fig
+    low, high = np.log10(ax.get_xlim())
+    ax.xaxis.set_major_locator(
+        LogLocator(subs=(1.0, 2.0, 5.0) if high - low < 3 else (1.0,), numticks=20)
+    )
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+
+    genes = [str(gene) for gene in data["gene"]][::-1]
+    extreme_count = int((is_zero | is_infinite).sum())
+    summary = {
+        "plot_type": "cohort_comparison_forest",
+        "genes": genes,
+        "n_genes": len(genes),
+        "alpha": alpha,
+        "n_significant": int(significant.sum()),
+        "significant_genes": [
+            gene for gene, passed in zip(genes, significant[::-1]) if passed
+        ],
+        "ci_drawn": ci_drawn,
+        "confidence_level": confidence_level if ci_drawn else None,
+        "n_ci_past_axis": int((open_low | open_high).sum()),
+        "n_infinite_or_zero_odds_ratio": extreme_count,
+        "cohorts": cohorts,
+        "warnings": _forest_summary_warnings(
+            compare_result, alpha, ci_drawn, significant.any(), extreme_count
+        ),
+    }
+    ax.pymaftools_summary = summary
+    if standalone:
+        fig.pymaftools_summary = summary
+        return fig
+    return ax
+
+
+def _forest_summary_warnings(
+    compare_result: pd.DataFrame,
+    alpha: float,
+    ci_drawn: bool,
+    any_significant: bool,
+    extreme_count: int,
+) -> list[str]:
+    """Reading hints for the forest plot's ``pymaftools_summary``."""
+    found = []
+    parameters = (get_provenance(compare_result) or {}).get("parameters", {})
+    if "maf_events" in (
+        parameters.get("cohort1_samples_source"),
+        parameters.get("cohort2_samples_source"),
+    ):
+        found.append(
+            "cohort sizes count only samples with rows in the MAF; pass "
+            "cohort1_samples/cohort2_samples to compare_cohorts() to include "
+            "samples without mutations"
+        )
+    if not ci_drawn:
+        found.append(
+            "no confidence intervals: the table has neither ci_low/ci_high nor "
+            "the counts to compute them"
+        )
+    if not any_significant:
+        found.append(f"no gene drawn reaches FDR < {alpha:g}")
+    if extreme_count:
+        found.append(
+            f"{extreme_count} gene(s) have an odds ratio of 0 or infinity (a zero "
+            "cell, usually sparse counts); do not read them as strong effects"
+        )
+    return found
 
 
 plot_forest = plot_cohort_comparison_forest
@@ -2011,8 +2510,14 @@ def _functional_order(present) -> list[str]:
     return [g for g in ColorManager.FUNCTIONAL_ORDER if g in set(present)]
 
 
-def summary_stats(maf: pd.DataFrame) -> dict:
+def summary_stats(
+    maf: pd.DataFrame, samples: Iterable[object] | SampleManifest | None = None
+) -> dict:
     """Cohort-level summary numbers for the overview header (no plotting).
+
+    ``samples`` lists every profiled sample (IDs or a ``SampleManifest``), so
+    that samples without mutations count in ``samples`` and, as zero, in
+    ``median_per_sample``. Without it only samples with rows in ``maf`` count.
 
     A variant annotated to several genes counts once, except in
     ``genes_mutated``, which counts every gene.
@@ -2020,10 +2525,11 @@ def summary_stats(maf: pd.DataFrame) -> dict:
     sample_col = _get_sample_col(maf)
     _require_columns(maf, [sample_col, "Hugo_Symbol", "Variant_Classification"])
     variants = maf[~repeated_variants(maf)]
-    per_sample = variants.groupby(sample_col).size()
+    universe, _ = _resolve_sample_universe(samples, maf[sample_col], "samples")
+    per_sample = variants.groupby(sample_col).size().reindex(universe, fill_value=0)
     func = _functional_series(variants)
     stats = {
-        "samples": int(maf[sample_col].nunique()),
+        "samples": int(len(universe)),
         "genes_mutated": int(maf["Hugo_Symbol"].nunique()),
         "variants": int(len(variants)),
         "median_per_sample": float(per_sample.median()) if len(per_sample) else 0.0,
@@ -2152,7 +2658,7 @@ def plot_snv_spectrum(maf: pd.DataFrame, ax=None, figsize=(7, 4)):
     prop = counts / counts.sum()
     ti = counts.get("C>T", 0) + counts.get("T>C", 0)
     tv = counts.sum() - ti
-    titv_ratio = ti / tv if tv else float("nan")
+    titv_label = f"{ti / tv:.2f}" if tv else "N/A (no Tv)"
 
     standalone = ax is None
     if standalone:
@@ -2163,7 +2669,7 @@ def plot_snv_spectrum(maf: pd.DataFrame, ax=None, figsize=(7, 4)):
         color=[ColorManager.TITV_CMAP[c] for c in BASE_CHANGE_ORDER],
         width=0.8,
     )
-    ax.set_title("SNV spectrum  (Ti/Tv = %.2f)" % titv_ratio)
+    ax.set_title(f"SNV spectrum  (Ti/Tv = {titv_label})")
     ax.set_ylabel("fraction")
     ax.set_ylim(0, max(0.05, float(prop.max()) * 1.15))
     style.style_axes(ax)
@@ -2263,17 +2769,26 @@ def plot_top_genes(maf: pd.DataFrame, ax=None, top: int = 10, figsize=(7, 4)):
     return ax
 
 
-def plot_overview(maf: pd.DataFrame, figsize=(15, 10)):
+def plot_overview(
+    maf: pd.DataFrame,
+    figsize=(15, 10),
+    *,
+    samples: Iterable[object] | SampleManifest | None = None,
+):
     """MAF-only overview dashboard: a summary header plus complementary panels
     at the sample / variant / nucleotide / gene levels, composed from the
-    primitives above. Colours/legend come from ColorManager's fixed palettes."""
+    primitives above. Colours/legend come from ColorManager's fixed palettes.
+
+    ``samples`` lists every profiled sample (IDs or a ``SampleManifest``); the
+    header then counts samples without mutations too. The burden panel draws
+    mutated samples only and says how many of the total they are."""
     import matplotlib.pyplot as plt
 
     from .ColorManager import ColorManager
     from . import style
 
     _require_columns(maf, ["Variant_Classification", "Hugo_Symbol"])
-    stats = summary_stats(maf)
+    stats = summary_stats(maf, samples=samples)
 
     # Bump the base font sizes — this is a large multi-panel figure, so the
     # matplotlib defaults read too small.
@@ -2300,9 +2815,14 @@ def plot_overview(maf: pd.DataFrame, figsize=(15, 10)):
             left=0.06,
             right=0.99,
         )
-        plot_sample_burden(
-            maf, ax=fig.add_subplot(gs[0, 0:3]), show_sample_labels=False
-        )
+        burden_ax = fig.add_subplot(gs[0, 0:3])
+        plot_sample_burden(maf, ax=burden_ax, show_sample_labels=False)
+        mutated_sample_count = maf[_get_sample_col(maf)].nunique()
+        if mutated_sample_count < stats["samples"]:
+            burden_ax.set_xlabel(
+                f"mutated sample (n={mutated_sample_count} of {stats['samples']}, "
+                "sorted)"
+            )
         plot_mutation_composition(maf, ax=fig.add_subplot(gs[1, 0]))
         plot_snv_spectrum(maf, ax=fig.add_subplot(gs[1, 1]))
         plot_top_genes(maf, ax=fig.add_subplot(gs[1, 2:4]), top=10)

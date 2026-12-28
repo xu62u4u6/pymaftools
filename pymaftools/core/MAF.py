@@ -2307,13 +2307,22 @@ class MAF(pd.DataFrame):
         """
         return self[self.sample_ID.isin(sample_IDs)].copy()
 
-    def summary_stats(self) -> dict[str, Any]:
+    def summary_stats(
+        self, samples: "Iterable[object] | SampleManifest | None" = None
+    ) -> dict[str, Any]:
         """Return cohort-level summary statistics for this MAF.
 
         Computes sample count, mutated gene count, variant count, median
         variants per sample, missense fraction, and (when columns permit)
         SNV fraction and Ti/Tv ratio on the current MAF. A variant annotated to
         several genes counts once per sample, as in :attr:`mutations_count`.
+
+        Parameters
+        ----------
+        samples : iterable or SampleManifest, optional
+            Every profiled sample, including those without mutations. They
+            count in ``samples`` and, as zero, in ``median_per_sample``.
+            Without it only samples that have rows in this MAF count.
 
         Returns
         -------
@@ -2322,7 +2331,7 @@ class MAF(pd.DataFrame):
         """
         from ..plot.wes import summary_stats
 
-        return summary_stats(self)
+        return summary_stats(self, samples=samples)
 
     def detect_kataegis(
         self,
@@ -2368,6 +2377,8 @@ class MAF(pd.DataFrame):
         cohort2_name: str | None = None,
         min_mutated: int = 1,
         *,
+        cohort1_samples: "Iterable[object] | SampleManifest | None" = None,
+        cohort2_samples: "Iterable[object] | SampleManifest | None" = None,
         name1: str | None = None,
         name2: str | None = None,
     ) -> pd.DataFrame:
@@ -2385,14 +2396,39 @@ class MAF(pd.DataFrame):
             (defaults to ``"Cohort2"``).
         min_mutated : int, default 1
             Minimum mutated samples in at least one cohort to include a gene.
+        cohort1_samples, cohort2_samples : iterable or SampleManifest, optional
+            Every profiled sample of this cohort and of ``other``, including
+            samples without mutations. A manifest contributes its eligible
+            samples. A MAF has no rows for samples without mutations, so
+            without these arguments the denominators are too small and a
+            ``UserWarning`` is raised.
         name1, name2 : str, optional
             Backward-compatible aliases for ``cohort1_name`` and ``cohort2_name``.
 
         Returns
         -------
         pd.DataFrame
-            Per-gene counts, frequencies, Fisher exact odds ratio, p-value,
-            and Benjamini-Hochberg adjusted p-value.
+            Per-gene counts, denominators (``{cohort}_denominator``),
+            frequencies, odds ratio with its 95% confidence interval
+            (``ci_low``, ``ci_high``), Fisher exact p-value and
+            Benjamini-Hochberg adjusted p-value.
+
+        Raises
+        ------
+        ValueError
+            If a sample with mutation events is missing from its cohort's
+            sample list.
+
+        Examples
+        --------
+        >>> result = luad.compare_cohorts(
+        ...     lusc,
+        ...     cohort1_name="LUAD",
+        ...     cohort2_name="LUSC",
+        ...     cohort1_samples=all_luad_ids,
+        ...     cohort2_samples=all_lusc_ids,
+        ... )
+        >>> luad.plot.forest(result)
         """
         from ..plot.wes import compare_cohorts
 
@@ -2402,6 +2438,8 @@ class MAF(pd.DataFrame):
             cohort1_name=cohort1_name,
             cohort2_name=cohort2_name,
             min_mutated=min_mutated,
+            cohort1_samples=cohort1_samples,
+            cohort2_samples=cohort2_samples,
             name1=name1,
             name2=name2,
         )
