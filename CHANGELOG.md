@@ -192,6 +192,18 @@ removal release.
   3 meaning 3 or more. Numeric operations on the encoded cells raise with the
   explicit conversion to use; oncoplots and somatic interactions decode first;
   HDF5 stores and checks the encoding, and SQLite is not supported (#77).
+* **`PivotTable.read_tsv()` and hardened `Cohort` alignment (#108, #115):**
+  `SmallVariationTable` (and `to_binary_table()`, `add_freq()`, `Cohort.gene()`)
+  normalizes stringified booleans (`"False"` / `"FALSE"`) with a warning instead
+  of counting them as mutated; `Cohort.add_sample_metadata()` auto-aligns by
+  sample ID with deterministic column order; `Cohort.add_table(..., join="inner")`
+  reconciles extra samples; `Cohort.subset()` keeps all samples when
+  `samples=None`; and `Cohort.to_h5()` preserves metadata-only cohorts with
+  quiet default output (`verbose=False`).
+* **`ExpressionTable.differential_expression()` (#111, #113):** adds log2/linear
+  Welch *t*, Student *t*, and Mann-Whitney differential expression keeping all
+  genes and writing `log2FoldChange`, `pvalue`, `padj`, and contrast metadata
+  directly consumed by `find_deg()` and `plot.volcano()`.
 
 ### 🎛️ OncoPlot options
 
@@ -217,6 +229,18 @@ look different for another reason, see *Plot fixes*.
 * **`OncoPlot.render(legend_ncols=...)`** lays legends out in several columns
   (#78); `"auto"` opens a new column when one is full. The figure gets wider, so
   the matrix keeps its size. The default stays one column.
+* **Stacked mutation-class bars and group colour strip (#97, #98, #105, #106):**
+  `add_bar("mutations_count", color_by="auto")` stacks linear bars by functional
+  group (`tmb_*`) or matrix class (including renamed columns whose values match,
+  plus optional `label=`); `add_freq(..., style="bar")` stacks by mutation class
+  with `%` labels and `ObservationMask` support; `group_samples()` draws a
+  coloured group strip by default (`show_group_bar=True`); and
+  `group_samples(..., freq=True, freq_style="auto"|"bar"|"heatmap")` matches
+  `add_freq(style="bar")` automatically.
+* **Per-group median lines and altered-samples subtitle (#101, #103):**
+  `add_bar(..., show_median=True)` adds per-group dashed median lines labelled
+  `Median: <value>` (linear and log), and `render(show_altered_summary=True)`
+  prints `"Altered in X of Y samples (Z%)"` and records it in `summary()`.
 
 ### 🧭 Error messages
 
@@ -386,6 +410,33 @@ look different for another reason, see *Plot fixes*.
 
 * `read_maf()` builds its composite row index column-wise instead of row by
   row: about 2x faster on large files (600k rows: 38 s → 19 s), identical labels.
+* **Deterministic MAF/VCF deduplication and alias severity (#99):** fixed
+  reversed column renaming in `MAF.to_sigprofiler()`, resolved classification
+  aliases (e.g. `Start_Codon_SNP` → `Translation_Start_Site`) in severity
+  ranking, and made `MAF.to_mutation_table()`, multi-file `VCF.read_vcf()`, and
+  `merge_caller_vcfs()` deduplication order-independent.
+* **CNV `band_ratio()` groups by full genomic locus (#107, #116):** groups by
+  `(Chromosome, Arm, Band)` in genomic order instead of merging same-number
+  subbands across chromosomes (e.g. `1q21.3`, `8p21.3`, `9p21.3`), guards
+  `value_scale="absolute_cn"` and negative thresholds, excludes all-NaN samples
+  from band denominators cleanly, exposes explicit parameters (`cluster_id=None`,
+  optional `sample_type`, configurable `group_col`, `mode="both"` paired
+  gain/loss view), and fixes unreachable `show=True`.
+* **`MAF.compare_cohorts()` sample universes and 95% CI (#109, #114):** accepts
+  `cohort1_samples=` / `cohort2_samples=` (ID lists or `SampleManifest`),
+  reports explicit denominators and 95% CI columns, warns when denominators come
+  only from mutated rows or when non-nonsynonymous events are kept, and accepts
+  `samples=` on `MAF.summary_stats()`.
+* **`MAF.calculate_tmb_audit()` and VAF consistency (#110, #117):** supports
+  scalar `callable_mb=`, warns on Silent-event inclusion and implausible
+  `callable_mb > 3500`, validates `variant_classifications`, unifies VAF
+  resolution between `infer_vaf()` and `filter_events(min_vaf=...)` with
+  percent-rescale warnings, and fails loud on unknown `vaf_col` / `by` in
+  `plot_vaf()`.
+* **`SignatureTable` orientation guard and `boxplot()` feature lookup (#111, #113):**
+  `SignatureTable.read_signature()` warns when COSMIC signature labels
+  contradict `orientation`, and `PivotStatsPlot.boxplot()` resolves feature row
+  names directly (plus `figsize=` and `show_points=True`).
 
 ### 🗣️ LLM usability: fail loud, hint the fix
 
@@ -467,6 +518,13 @@ rendered PNG bytes verified identical to the previous `dev`).
     `oncoplot`; interaction JSON no longer includes a positional `index`
     column; CLI provenance records `validate`, `all_classes` and
     `samples_file` for every command.
+* **CLI patient-unit interactions, JSON reporting, and CI guardrails (#100, #112, #118):**
+  `pymaftools interactions` adds `--analysis-unit {sample,patient}` and
+  `--patient-col`, exposes top-level `analysis_unit` and `n_units_tested` in
+  `--json`, and secondary-sorts tied FDR rows by `p_value`; `inspect --samples`
+  reports `n_patients` and `n_multi_sample_patients`; CLI warnings suggest CLI
+  flags instead of Python API calls; and `tests/test_package_invariants.py`
+  locks 6 cross-module CI guardrails.
 
 ### 🎨 Plot fixes
 
@@ -508,6 +566,22 @@ rendered PNG bytes verified identical to the previous `dev`).
   subjects with a value in every group, so pairs are no longer mismatched.
 * Legend swatches are no longer clipped when a legend is taller than its axis
   (labels stayed, colours disappeared).
+* **Lollipop domain filtering, in-box labels, and hotspot annotations (#100, #102, #104):**
+  `LollipopPlot` filters overlapping NCBI `Provisional` models (e.g.
+  `PHA03098`), prints high-contrast in-box domain labels (`label_domains=True`),
+  annotates top-N hotspot `HGVSp_Short` mutations with collision avoidance
+  (`label_top_n=5`), and validates transcript / `AA_length` consistency in
+  `plot_multi_cohort()`.
+* **Forest, volcano, VAF, Ti/Tv, signature, and compact rainfall upgrades (#100, #109, #110, #111, #113, #114, #117):**
+  `plot_forest()` accepts `PivotTable.mutation_enrichment_test()` directly,
+  draws 95% CI whiskers, distinguishes FDR < 0.05, and adds a right FDR column
+  and cohort sizes; `ExpressionTable.plot.volcano()` adds a symmetric x-axis,
+  contrast counts, and offset italic labels; `plot_vaf(genes=..., top=...)`
+  draws per-gene strip + median plots; `plot_titv()` annotates per-sample Ti/Tv
+  ratios with compact labels; `SignatureTable.plot.stacked_bar()` adds
+  `group_col` dividers and `save_path`; `plot_snv_spectrum()` avoids literal
+  `Ti/Tv = nan`; and `plot_rainfall()` fixes small `figsize=(6, 3)` label
+  clipping.
 
 * **OncoPlot sample labels (#16):** sample-label gutters now share the heatmap's
   `(0, n)` data limits, so labels sit on their column centres instead of half a
