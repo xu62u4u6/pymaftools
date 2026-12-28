@@ -10,9 +10,41 @@ from typing import TYPE_CHECKING
 from .PivotTable import PivotTable
 
 if TYPE_CHECKING:
-    import matplotlib.pyplot as plt
-
     from ..plot.CopyNumberVariationTablePlot import CopyNumberVariationTablePlot
+
+_CHROMOSOME_ORDER = [*(str(number) for number in range(1, 23)), "X", "Y"]
+_ARM_ORDER = ["p", "q"]
+_CYTOBAND_PATTERN = (
+    r"^\s*(?:chr)?(?P<Chromosome>[0-9]{1,2}|X|Y)(?P<Arm>[pq])(?P<Band>\d+(?:\.\d+)?)"
+)
+
+
+def _parse_cytobands(cytobands: pd.Series) -> pd.DataFrame:
+    """Split loci such as ``9p21.3`` or ``chr9p21.3`` into Chromosome/Arm/Band.
+
+    Labels that are not a full locus (e.g. a bare ``21.3``) give missing values.
+    """
+    parsed = (
+        cytobands.astype("string")
+        .str.extract(_CYTOBAND_PATTERN, flags=re.IGNORECASE)
+        .astype(object)
+    )
+    parsed["Chromosome"] = _normalize_chromosomes(parsed["Chromosome"])
+    parsed["Arm"] = parsed["Arm"].str.lower()
+    return parsed.where(parsed["Chromosome"].notna())
+
+
+def _normalize_chromosomes(chromosomes: pd.Series) -> pd.Series:
+    """Map ``chr9`` / ``9`` / ``9.0`` / ``chrx`` to ``9`` / ``X``; others to NaN."""
+    names = (
+        chromosomes.astype("string")
+        .str.strip()
+        .str.replace(r"^chr", "", case=False, regex=True)
+        .str.replace(r"\.0$", "", regex=True)
+        .str.upper()
+        .astype(object)
+    )
+    return names.where(names.isin(_CHROMOSOME_ORDER))
 
 
 class CopyNumberVariationTable(PivotTable):
@@ -553,7 +585,9 @@ class CopyNumberVariationTable(PivotTable):
         5. Subsets data to specified samples if provided
 
         The Cytoband parsing supports both numeric chromosomes (1-22) and
-        sex chromosomes (X, Y) using the pattern: chromosome + arm (p/q) + band.
+        sex chromosomes (X, Y) using the pattern: chromosome + arm (p/q) + band,
+        with or without a ``chr`` prefix. Labels that cannot be parsed get
+        missing Chromosome/Arm/Band values and a warning.
 
         Examples
         --------
@@ -596,13 +630,7 @@ class CopyNumberVariationTable(PivotTable):
 
         # Process chromosome information - parse cytoband into components
         if "Cytoband" in table.feature_metadata.columns:
-            cytoband_extract = table.feature_metadata["Cytoband"].str.extract(
-                r"(\w+)([pq])([\d.]+)", expand=True
-            )
-            table.feature_metadata[["Chromosome", "Arm", "Band"]] = cytoband_extract
-
-            # Prepare chromosomal data for sorting
-            table._prepare_chromosomal_sorting()
+            table._set_cytoband_columns(table.feature_metadata["Cytoband"])
 
         # Subset samples if specified
         if samples is not None:
@@ -617,6 +645,141 @@ class CopyNumberVariationTable(PivotTable):
                 )
 
         return table.rename_index_and_columns()
+
+    def annotate_cytobands(
+        self, cytoband_col: str | None = None
+    ) -> "CopyNumberVariationTable":
+        """
+        Add ``Chromosome``, ``Arm`` and ``Band`` parsed from full cytobands.
+
+        ``9p21.3``, ``chr9p21.3`` and ``chrXq28`` are all accepted. The result
+        works with :meth:`sort_by_chromosome` and ``.plot.band_ratio()``.
+
+        Parameters
+        ----------
+        cytoband_col : str, optional
+            ``feature_metadata`` column holding the cytobands. By default the
+            column named ``cytoband`` (any letter case) is used.
+
+        Returns
+        -------
+        CopyNumberVariationTable
+            A copy with the annotation columns added (existing ones with the
+            same names are replaced). Features whose cytoband cannot be parsed
+            get missing values and a warning.
+
+        Raises
+        ------
+        ValueError
+            If the column is missing or none of its values is a full cytoband.
+
+        Examples
+        --------
+        >>> cnv.feature_metadata["cytoband"] = ["chr9p21.3", "1q21.3"]
+        >>> cnv = cnv.annotate_cytobands()
+        >>> cnv.feature_metadata["Chromosome"].tolist()
+        ['9', '1']
+        """
+        available = list(self.feature_metadata.columns)
+        if cytoband_col is None:
+            cytoband_col = self._feature_column("Cytoband")
+            if cytoband_col is None:
+                raise ValueError(
+                    "No 'cytoband' column in feature_metadata; pass "
+                    f"cytoband_col=... (available columns: {available})."
+                )
+        elif cytoband_col not in available:
+            raise ValueError(
+                f"cytoband_col={cytoband_col!r} not found in feature_metadata; "
+                f"available columns: {available}."
+            )
+
+        cytobands = self.feature_metadata[cytoband_col]
+        if _parse_cytobands(cytobands)["Chromosome"].isna().all():
+            raise ValueError(
+                f"No value in feature_metadata[{cytoband_col!r}] is a full "
+                "cytoband such as '9p21.3' or 'chr9p21.3'; got e.g. "
+                f"{cytobands.head(3).tolist()}."
+            )
+        table = self.copy()
+        table._set_cytoband_columns(cytobands)
+        return table
+
+    def _set_cytoband_columns(self, cytobands: pd.Series) -> None:
+        """Write parsed, sortable cytoband columns in place; warn on bad labels."""
+        parsed = _parse_cytobands(cytobands)
+        unparsed = cytobands[parsed["Chromosome"].isna() & cytobands.notna()]
+        if len(unparsed):
+            warnings.warn(
+                f"{len(unparsed)} of {len(cytobands)} cytobands could not be "
+                f"parsed, e.g. {unparsed.unique()[:3].tolist()}; expected labels "
+                "such as '9p21.3' or 'chr9p21.3'. Their Chromosome/Arm/Band are "
+                "missing.",
+                UserWarning,
+                stacklevel=3,
+            )
+        for column in ("Chromosome", "Arm", "Band"):
+            self.feature_metadata[column] = parsed[column].to_numpy()
+        self._prepare_chromosomal_sorting()
+
+    def _feature_column(self, name: str) -> str | None:
+        """Find a ``feature_metadata`` column by name, ignoring letter case."""
+        columns = list(self.feature_metadata.columns)
+        if name in columns:
+            return name
+        return next((c for c in columns if str(c).lower() == name.lower()), None)
+
+    def _cytoband_loci(self) -> pd.Series | None:
+        """Full locus (``9p21.3``) per feature, as a genomically ordered categorical.
+
+        Uses the first source that yields a locus: a cytoband column, separate
+        Chromosome/Arm/Band columns, a ``Band`` column that already holds full
+        loci, then the feature index. A bare ``Band`` such as ``21.3`` exists on
+        many chromosomes and is never used alone. Returns ``None`` if no source
+        works.
+        """
+        metadata = self.feature_metadata
+        cytoband, chromosome, arm, band = (
+            self._feature_column(name)
+            for name in ("Cytoband", "Chromosome", "Arm", "Band")
+        )
+        sources = []
+        if cytoband is not None:
+            sources.append(metadata[cytoband])
+        if None not in (chromosome, arm, band):
+            sources.append(
+                _normalize_chromosomes(metadata[chromosome]).astype("string")
+                + metadata[arm].astype("string")
+                + metadata[band].astype("string").str.replace(r"\.0$", "", regex=True)
+            )
+        if band is not None:
+            sources.append(metadata[band])
+        sources.append(pd.Series(self.index, index=self.index))
+
+        for source in sources:
+            parsed = _parse_cytobands(source)
+            if parsed["Chromosome"].notna().any():
+                break
+        else:
+            return None
+
+        parsed["locus"] = parsed["Chromosome"] + parsed["Arm"] + parsed["Band"]
+        ordered_loci = (
+            parsed.dropna(subset=["locus"])
+            .drop_duplicates("locus")
+            .assign(
+                chromosome_rank=lambda df: df["Chromosome"].map(
+                    _CHROMOSOME_ORDER.index
+                ),
+                band_number=lambda df: df["Band"].astype(float),
+            )
+            .sort_values(["chromosome_rank", "Arm", "band_number"])["locus"]
+        )
+        return pd.Series(
+            pd.Categorical(parsed["locus"], categories=ordered_loci, ordered=True),
+            index=self.index,
+            name="Cytoband",
+        )
 
     def _prepare_chromosomal_sorting(self) -> None:
         """
@@ -640,15 +803,15 @@ class CopyNumberVariationTable(PivotTable):
 
         # Convert chromosome to categorical for proper sorting
         # Define the order: 1, 2, ..., 22, X, Y
-        chrom_order = [str(i) for i in range(1, 23)] + ["X", "Y"]
         self.feature_metadata["Chromosome"] = pd.Categorical(
-            self.feature_metadata["Chromosome"], categories=chrom_order, ordered=True
+            _normalize_chromosomes(self.feature_metadata["Chromosome"]),
+            categories=_CHROMOSOME_ORDER,
+            ordered=True,
         )
 
         # Convert arm to categorical (p comes before q)
-        arm_order = ["p", "q"]
         self.feature_metadata["Arm"] = pd.Categorical(
-            self.feature_metadata["Arm"], categories=arm_order, ordered=True
+            self.feature_metadata["Arm"], categories=_ARM_ORDER, ordered=True
         )
 
         # Convert band to numeric for proper sorting
@@ -893,154 +1056,203 @@ class CopyNumberVariationTable(PivotTable):
             "CopyNumberVariationTable.plot_cnv_band_ratio()",
             "CopyNumberVariationTable.plot.band_ratio()",
         )
-        return self._cnv_band_ratio(*args, **kwargs)
+        return self.plot.band_ratio(*args, **kwargs)
 
     def _cnv_band_ratio(
         self,
-        cluster_id: str,
-        mode: str = "gain",
+        cluster_id: str | None = None,
+        modes: tuple[str, ...] = ("gain", "loss"),
         threshold: float = 0.1,
-        sample_type: str = "T",
+        sample_type: str | None = None,
         subtype_order: list[str] | None = None,
-        ax: "plt.Axes | None" = None,
-        cmap: str | None = None,
-        show: bool = True,
-        title: str | None = None,
-    ) -> pd.DataFrame:
+        group_col: str = "subtype",
+    ) -> tuple[dict[str, pd.DataFrame], pd.Series]:
         """
-        Plot gain or loss frequency across cytobands for a specific CNV cluster and sample type.
+        Compute the statistics drawn by ``.plot.band_ratio()``.
 
-        Parameters
-        ----------
-        cluster_id : str
-            Cluster ID to extract features (e.g., "C47" or "C6").
-        mode : {"gain", "loss"}
-            Type of alteration to compute.
-        threshold : float
-            Threshold for gain or loss (default: 0.1).
-        sample_type : str
-            Sample type to subset (default: "T").
-        subtype_order : list of str, optional
-            Order of subtypes to show in columns. If None, all subtypes present
-            are shown in sorted order.
-        ax : matplotlib Axes, optional
-            If provided, plot on this Axes object.
-        cmap : str, optional
-            Colormap (default: "Reds" for gain, "Blues" for loss).
-        show : bool
-            Whether to show the plot.
-        title : str, optional
-            Title to display on plot.
+        Features are averaged per full locus (``9p21.3``) and sample; a sample
+        is altered when that mean exceeds ``threshold`` (gain) or falls below
+        ``-threshold`` (loss). Samples without any observed value in a band are
+        left out of that band's denominator. See
+        :meth:`CopyNumberVariationTablePlot.band_ratio` for the parameters.
 
         Returns
         -------
-        pd.DataFrame
-            Cytoband × Subtype frequency table.
+        tuple[dict[str, pd.DataFrame], pd.Series]
+            One cytoband x group frequency table per mode, and the number of
+            samples per group.
         """
-        try:
-            import seaborn as sns
-            import matplotlib.pyplot as plt
-        except ImportError as e:
-            raise ImportError(
-                f"Required plotting libraries not available: {e}. "
-                "Please install matplotlib and seaborn."
-            )
-
-        # Select default colormap
-        if cmap is None:
-            cmap = "Reds" if mode == "gain" else "Blues"
-
-        # Validate mode
-        if mode not in ["gain", "loss"]:
-            raise ValueError("mode must be either 'gain' or 'loss'")
-
-        # Check if required columns exist
-        if "cluster" not in self.feature_metadata.columns:
-            raise ValueError("Column 'cluster' not found in feature_metadata.")
-        if "Band" not in self.feature_metadata.columns:
+        if not threshold >= 0:
             raise ValueError(
-                "Column 'Band' not found in feature_metadata. This is typically created by parsing Cytoband information."
+                f"threshold must be >= 0, got {threshold!r}; losses are already "
+                "compared against -threshold."
             )
-        if "sample_type" not in self.sample_metadata.columns:
-            raise ValueError("Column 'sample_type' not found in sample_metadata.")
-        if "subtype" not in self.sample_metadata.columns:
-            raise ValueError("Column 'subtype' not found in sample_metadata.")
+        self._require_diploid_centred_values()
 
-        # 1. Subset cluster & sample type
-        cluster_features = self.feature_metadata[
-            self.feature_metadata["cluster"] == cluster_id
-        ].index
-        sample_type_samples = self.sample_metadata[
-            self.sample_metadata["sample_type"] == sample_type
-        ].index
+        # Report every missing prerequisite at once.
+        problems = []
+        feature_columns = list(self.feature_metadata.columns)
+        sample_columns = list(self.sample_metadata.columns)
+        if cluster_id is not None and "cluster" not in feature_columns:
+            problems.append(
+                f"cluster_id={cluster_id!r} needs a 'cluster' column in "
+                "feature_metadata; omit cluster_id to use all features"
+            )
+        loci = self._cytoband_loci()
+        if loci is None:
+            problems.append(
+                "full cytobands such as '9p21.3' are needed in feature_metadata: "
+                "a 'cytoband' column, or 'Chromosome' + 'Arm' + 'Band' (a bare "
+                f"Band is ambiguous); available columns: {feature_columns}"
+            )
+        if group_col not in sample_columns:
+            problems.append(
+                f"group_col={group_col!r} not found in sample_metadata; "
+                f"available columns: {sample_columns}"
+            )
+        if problems:
+            raise ValueError(
+                "band_ratio() is missing prerequisites:\n- " + "\n- ".join(problems)
+            )
 
-        if len(cluster_features) == 0:
-            raise ValueError(f"No features found for cluster '{cluster_id}'")
-        if len(sample_type_samples) == 0:
-            raise ValueError(f"No samples found for sample_type '{sample_type}'")
+        # Select features and samples.
+        features = pd.Series(True, index=self.index)
+        if cluster_id is not None:
+            features = self.feature_metadata["cluster"] == cluster_id
+            if not features.any():
+                raise ValueError(
+                    f"No features found for cluster {cluster_id!r}; available: "
+                    f"{self.feature_metadata['cluster'].dropna().unique().tolist()}."
+                )
+        n_without_locus = int((features & loci.isna()).sum())
+        if n_without_locus:
+            warnings.warn(
+                f"band_ratio() leaves out {n_without_locus} of "
+                f"{int(features.sum())} features without a parseable cytoband.",
+                UserWarning,
+                stacklevel=3,
+            )
+            features &= loci.notna()
+            if not features.any():
+                raise ValueError("No selected feature has a parseable cytoband.")
 
-        subset = self.subset(features=cluster_features, samples=sample_type_samples)
+        samples = self._band_ratio_samples(sample_type)
+        groups = self.sample_metadata[group_col]
+        n_without_group = int((samples & groups.isna()).sum())
+        if n_without_group:
+            warnings.warn(
+                f"band_ratio() leaves out {n_without_group} samples without a "
+                f"{group_col!r} value.",
+                UserWarning,
+                stacklevel=3,
+            )
+            samples &= groups.notna()
+        if subtype_order is not None:
+            samples &= groups.isin(subtype_order)
+        if not samples.any():
+            raise ValueError(
+                f"No samples left to plot; {group_col!r} values are "
+                f"{groups.dropna().unique().tolist()}, "
+                f"subtype_order={subtype_order!r}."
+            )
+        groups = groups[samples]
 
-        # Order samples by subtype if specified
-        if subtype_order:
-            available_subtypes = [
-                s
-                for s in subtype_order
-                if s in subset.sample_metadata["subtype"].values
+        # Mean per band and sample; NaN marks bands without any observed value.
+        values = pd.DataFrame(self)
+        if self.observation_mask is not None:
+            values = values.where(self.observation_mask.to_frame())
+        band_means = (
+            values.loc[features, samples].groupby(loci[features], observed=True).mean()
+        )
+        band_means.index = pd.Index(band_means.index.astype(str), name="Cytoband")
+        evaluable = band_means.notna()
+        n_incomplete = int((~evaluable).any(axis=0).sum())
+        if n_incomplete:
+            warnings.warn(
+                f"{n_incomplete} of {evaluable.shape[1]} samples have no data in "
+                "at least one cytoband; they are excluded from the denominator of "
+                "those cytobands.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+        group_sizes = groups.groupby(groups, observed=True).size()
+        if subtype_order is not None:
+            group_sizes = group_sizes.loc[
+                [group for group in subtype_order if group in group_sizes.index]
             ]
-            if available_subtypes:
-                ordered_samples = []
-                for subtype in available_subtypes:
-                    subtype_samples = subset.sample_metadata[
-                        subset.sample_metadata["subtype"] == subtype
-                    ].index
-                    ordered_samples.extend(subtype_samples.tolist())
-                subset = subset.subset(samples=ordered_samples)
+        frequencies = {}
+        for mode in modes:
+            altered = (
+                band_means > threshold if mode == "gain" else band_means < -threshold
+            )
+            frequencies[mode] = pd.DataFrame(
+                {
+                    group: altered.loc[:, groups == group].sum(axis=1)
+                    / evaluable.loc[:, groups == group].sum(axis=1)
+                    for group in group_sizes.index
+                }
+            ).rename_axis(columns=group_col)
+        return frequencies, group_sizes
 
-        # 2. Compute cytoband average table
-        tmp = pd.DataFrame(subset.copy())
-        tmp["Band"] = subset.feature_metadata["Band"]
-        band_df = tmp.groupby("Band").mean()
+    def _band_ratio_samples(self, sample_type: str | None) -> pd.Series:
+        """Boolean sample selection for ``band_ratio(sample_type=...)``."""
+        everything = pd.Series(True, index=self.columns)
+        if "sample_type" not in self.sample_metadata.columns:
+            if sample_type is not None:
+                warnings.warn(
+                    f"sample_type={sample_type!r} is ignored because sample_metadata "
+                    "has no 'sample_type' column; all samples are used.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+            return everything
 
-        # 3. Compute binary gain/loss
-        if mode == "gain":
-            binary_df = band_df > threshold
-        elif mode == "loss":
-            binary_df = band_df < -threshold
+        sample_types = self.sample_metadata["sample_type"]
+        available = sample_types.dropna().unique().tolist()
+        if sample_type is None:
+            if "T" not in available:
+                if len(available) > 1:
+                    warnings.warn(
+                        f"band_ratio() pools sample types {available}; pass "
+                        "sample_type=... to select one.",
+                        UserWarning,
+                        stacklevel=4,
+                    )
+                return everything
+            sample_type = "T"
+        selected = (sample_types == sample_type).fillna(False).astype(bool)
+        if not selected.any():
+            raise ValueError(
+                f"No samples found for sample_type {sample_type!r}; "
+                f"available: {available}."
+            )
+        return selected
 
-        # 4. Compute frequency table by subtype
-        freq_df = (
-            binary_df.T.assign(subtype=subset.sample_metadata["subtype"].values)
-            .groupby("subtype")
-            .mean()
-            .T
+    def _require_diploid_centred_values(self) -> None:
+        """Reject absolute copy numbers, whose neutral value is 2 rather than 0."""
+        conversion = (
+            "Convert to log2 ratios first, e.g. `log2 = np.log2((table + 0.01) / 2); "
+            "log2.value_scale = 'log2_ratio'` (use each sample's ploidy instead of 2 "
+            "for non-diploid tumors)."
         )
-
-        if subtype_order:
-            freq_df = freq_df[[s for s in subtype_order if s in freq_df.columns]]
-
-        # 5. Plot
-        if ax is None:
-            fig, ax = plt.subplots(figsize=(5, 10))
-
-        sns.heatmap(
-            freq_df,
-            ax=ax,
-            cmap=cmap,
-            vmin=0,
-            vmax=1,
-            annot=True,
-            fmt=".0%",
-            cbar_kws={"label": f"{mode.capitalize()} Frequency"},
-        )
-        ax.set_title(title or f"{mode.capitalize()} Ratio - Cluster {cluster_id}")
-        ax.set_xlabel("Subtype")
-        ax.set_ylabel("Cytoband")
-
-        if show and ax is None:
-            plt.show()
-
-        return freq_df
+        if self.value_scale == "absolute_cn":
+            raise ValueError(
+                "band_ratio() compares values with +/-threshold around 0, but this "
+                "table has value_scale='absolute_cn' where diploid is 2, so every "
+                f"normal sample would count as a gain. {conversion}"
+            )
+        if self.value_scale is None:
+            values = pd.DataFrame(self).to_numpy(dtype=float)
+            values = values[~np.isnan(values)]
+            if values.size and values.min() >= 0 and np.median(values) >= 1.5:
+                warnings.warn(
+                    "value_scale is not set and the values look like absolute copy "
+                    "numbers (no negatives, median >= 1.5); band_ratio() expects "
+                    f"values centred on 0. {conversion}",
+                    UserWarning,
+                    stacklevel=4,
+                )
 
     @staticmethod
     def to_cnv_table(all_sample_df: pd.DataFrame) -> CopyNumberVariationTable:
