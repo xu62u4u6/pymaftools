@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, NoReturn
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .BasePlot import raise_accessor_not_callable
+
+if TYPE_CHECKING:
+    import pandas as pd
+    from matplotlib.axes import Axes
+
+    from ..core.SampleManifest import SampleManifest
 
 
 class MafPlot:
@@ -34,7 +41,18 @@ class MafPlot:
 
         return plot_vaf(self.maf, **kwargs)
 
-    def compare_cohorts(self, other, **kwargs):
+    def compare_cohorts(
+        self,
+        other,
+        cohort1_name: str | None = None,
+        cohort2_name: str | None = None,
+        min_mutated: int = 1,
+        *,
+        cohort1_samples: Iterable[object] | SampleManifest | None = None,
+        cohort2_samples: Iterable[object] | SampleManifest | None = None,
+        name1: str | None = None,
+        name2: str | None = None,
+    ):
         """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.compare_cohorts`.
 
         ``odds_ratio`` above 1 means the gene is mutated more often in this
@@ -46,27 +64,84 @@ class MafPlot:
         from .._deprecation import warn_deprecated
 
         warn_deprecated("MAF.plot.compare_cohorts()", "MAF.compare_cohorts()")
-        return self.maf.compare_cohorts(other, **kwargs)
+        return self.maf.compare_cohorts(
+            other,
+            cohort1_name=cohort1_name,
+            cohort2_name=cohort2_name,
+            min_mutated=min_mutated,
+            cohort1_samples=cohort1_samples,
+            cohort2_samples=cohort2_samples,
+            name1=name1,
+            name2=name2,
+        )
 
-    def forest(self, compare_result, **kwargs):
-        """Draw a forest-style plot from ``compare_cohorts`` output.
+    def forest(
+        self,
+        compare_result: pd.DataFrame,
+        top: int = 20,
+        figsize: tuple[float, float] | None = None,
+        *,
+        alpha: float = 0.05,
+        title: str | None = None,
+        ax: Axes | None = None,
+    ):
+        """Draw per-gene odds ratios with confidence intervals.
 
         ``odds_ratio`` above 1 (right of the dashed line) favours the first
-        cohort, i.e. the MAF ``compare_cohorts`` was called on; below 1 the
-        other. Both sides are labelled with the cohort names.
+        cohort, i.e. the MAF ``compare_cohorts`` was called on (or ``group1``
+        of ``mutation_enrichment_test``); below 1 the other. Both sides are
+        labelled with the cohort names and sizes.
+
+        Parameters
+        ----------
+        compare_result : pd.DataFrame
+            Output of :meth:`MAF.compare_cohorts` or
+            :meth:`PivotTable.mutation_enrichment_test`.
+        top : int, default 20
+            Number of genes to draw, lowest FDR first.
+        figsize : tuple of float, optional
+            Figure size in inches; by default the height follows the number of
+            genes. Ignored when ``ax`` is given.
+        alpha : float, default 0.05
+            Genes with FDR below ``alpha`` are drawn filled, others hollow.
+        title : str, optional
+            Replaces the default title.
+        ax : matplotlib.axes.Axes, optional
+            Axes to draw on.
+
+        Returns
+        -------
+        matplotlib.figure.Figure or matplotlib.axes.Axes
+            The new figure, or ``ax`` when it was given.
         """
         from .wes import plot_cohort_comparison_forest
 
-        return plot_cohort_comparison_forest(compare_result, **kwargs)
+        return plot_cohort_comparison_forest(
+            compare_result,
+            top=top,
+            figsize=figsize,
+            alpha=alpha,
+            title=title,
+            ax=ax,
+        )
 
     # --- MAF-only overview dashboard + its primitives -------------------- #
 
-    def overview(self, **kwargs):
+    def overview(
+        self,
+        figsize: tuple[float, float] = (15, 10),
+        *,
+        samples: Iterable[object] | SampleManifest | None = None,
+    ):
         """Composite MAF-only overview dashboard (summary header + sample /
-        variant / nucleotide / gene panels)."""
+        variant / nucleotide / gene panels).
+
+        ``samples`` lists every profiled sample (IDs or a ``SampleManifest``),
+        so the header also counts samples without mutations.
+        """
         from .wes import plot_overview
 
-        return plot_overview(self.maf, **kwargs)
+        return plot_overview(self.maf, figsize=figsize, samples=samples)
 
     def summary_stats(self):
         """Deprecated alias for :meth:`~pymaftools.core.MAF.MAF.summary_stats`.

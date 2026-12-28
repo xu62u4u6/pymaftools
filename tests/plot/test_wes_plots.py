@@ -12,6 +12,7 @@ from matplotlib.colors import to_hex
 from statsmodels.stats.multitest import multipletests
 
 from pymaftools.core.MAF import MAF
+from pymaftools.core.SampleManifest import SampleManifest
 from pymaftools.plot.wes import (
     compare_cohorts,
     infer_vaf,
@@ -182,7 +183,16 @@ def _kataegis_maf_frame() -> pd.DataFrame:
             }
         )
     # Dense APOBEC-like kataegis cluster on chr17 (8 SNVs: 7 C>T/G + 1 C>A)
-    cluster_positions = [500_000, 500_120, 500_250, 500_410, 500_620, 500_890, 501_100, 501_400]
+    cluster_positions = [
+        500_000,
+        500_120,
+        500_250,
+        500_410,
+        500_620,
+        500_890,
+        501_100,
+        501_400,
+    ]
     alleles = [
         ("C", "T"),
         ("G", "A"),  # C>T reverse complement
@@ -288,7 +298,9 @@ def test_rainfall_highlights_kataegis_and_matches_detect_kataegis():
     pd.testing.assert_frame_equal(fig.kataegis_clusters, clusters)
     ax = fig.axes[0]
     assert "1 kataegis cluster detected" in ax.get_title()
-    assert any("K1: chr17" in t.get_text() and "APOBEC-like" in t.get_text() for t in ax.texts)
+    assert any(
+        "K1: chr17" in t.get_text() and "APOBEC-like" in t.get_text() for t in ax.texts
+    )
     # Collections must remain strictly the mutation scatter series (no extra scatter collections)
     n_scatter_points = sum(len(c.get_offsets()) for c in ax.collections)
     assert n_scatter_points == 12  # 4 chr1 diffs + 8 chr17 diffs
@@ -353,6 +365,43 @@ def test_summary_stats_reports_cohort_level_numbers():
     assert stats["missense_fraction"] == pytest.approx(0.5)  # 3 / 6
     assert stats["snv_fraction"] == pytest.approx(5 / 6)
     assert stats["titv_ratio"] == pytest.approx(4.0)  # 4 Ti / 1 Tv
+
+
+def test_summary_stats_and_overview_count_samples_without_mutations():
+    maf = _maf()
+    samples = ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"]
+    manifest = SampleManifest(
+        pd.DataFrame({"patient_id": samples, "eligible": True}, index=samples)
+    )
+    for universe in (samples, manifest):
+        stats = maf.summary_stats(samples=universe)
+        assert stats["samples"] == 9
+        assert stats["median_per_sample"] == 0  # 5 of 9 samples have none
+        assert stats["variants"] == 6
+    with pytest.raises(ValueError, match="missing from samples"):
+        maf.summary_stats(samples=["S1"])
+
+    fig = maf.plot.overview(samples=samples)
+    assert any(text.get_text().startswith("9 samples") for text in fig.texts)
+    assert fig.axes[0].get_xlabel() == "mutated sample (n=4 of 9, sorted)"
+    plt.close(fig)
+
+
+def test_snv_spectrum_title_without_transversions():
+    frame = _maf_frame()
+    transitions = frame[
+        frame["Reference_Allele"].eq("C") & frame["Tumor_Seq_Allele2"].eq("T")
+    ]
+    assert not transitions.empty
+    fig = MAF(transitions).plot.snv_spectrum()
+    title = fig.axes[0].get_title()
+    assert "Ti/Tv = N/A (no Tv)" in title
+    assert "nan" not in title
+    plt.close(fig)
+
+    fig = _maf().plot.snv_spectrum()
+    assert "Ti/Tv = 4.00" in fig.axes[0].get_title()
+    plt.close(fig)
 
 
 def test_titv_summary_uses_six_pyrimidine_context_classes():
@@ -601,5 +650,10 @@ def test_compare_cohorts_applies_bh_fdr_and_attaches_provenance():
         "cohort1_name": "LUAD",
         "cohort2_name": "LUSC",
         "min_mutated": 1,
+        "cohort1_sample_count": 20,
+        "cohort2_sample_count": 20,
+        "cohort1_samples_source": "maf_events",
+        "cohort2_samples_source": "maf_events",
+        "confidence_level": 0.95,
     }
     assert prov["sample_universe"]["n_samples"] == 40
