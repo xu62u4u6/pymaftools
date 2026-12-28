@@ -17,6 +17,8 @@ from ._atomic import atomic_output_path
 _SQLITE_FALSE_SENTINEL = "__PYMAFTOOLS_FALSE__"
 _SQLITE_TRUE_SENTINEL = "__PYMAFTOOLS_TRUE__"
 _LEGACY_SQLITE_FALSE_SENTINELS = frozenset({_SQLITE_FALSE_SENTINEL, "WT"})
+_STRING_FALSE = frozenset({"False", "false", "FALSE"})
+_STRING_TRUE = frozenset({"True", "true", "TRUE"})
 
 
 def quote_sql_identifier(name: str) -> str:
@@ -41,6 +43,63 @@ def warn_sqlite_unpersisted_attributes(table, *, table_name: str | None = None) 
             UserWarning,
             stacklevel=3,
         )
+
+
+def normalize_string_booleans(frame: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Replace text cells ``"False"``/``"True"`` with real booleans.
+
+    ``pd.read_csv`` parses a column as bool only when every cell is a boolean;
+    a column mixing variant classes and ``False`` keeps the text ``"False"``,
+    which is truthy and would count as an event. Only the spellings that
+    ``pd.read_csv`` itself treats as booleans are converted.
+
+    Returns
+    -------
+    tuple of (pandas.DataFrame, int)
+        The frame and the number of converted cells. The input is returned
+        unchanged when there is nothing to convert, and is never modified.
+    """
+    text_positions = [
+        position
+        for position, dtype in enumerate(frame.dtypes)
+        if not (
+            pd.api.types.is_numeric_dtype(dtype)
+            or pd.api.types.is_datetime64_any_dtype(dtype)
+        )
+    ]
+    if not text_positions:
+        return frame, 0
+
+    text = pd.DataFrame(frame).iloc[:, text_positions]
+    is_string_boolean = text.isin([*_STRING_FALSE, *_STRING_TRUE]).to_numpy()
+    converted_count = int(is_string_boolean.sum())
+    if converted_count == 0:
+        return frame, 0
+
+    normalized = pd.DataFrame(frame).copy()
+    for offset in np.flatnonzero(is_string_boolean.any(axis=0)):
+        values = text.iloc[:, offset].to_numpy(dtype=object, copy=True)
+        converted = is_string_boolean[:, offset]
+        values[converted] = [value in _STRING_TRUE for value in values[converted]]
+        normalized.isetitem(
+            text_positions[offset], pd.Series(values, index=frame.index, dtype=object)
+        )
+    return normalized, converted_count
+
+
+def warn_string_booleans(count: int, source: str, *, stacklevel: int = 2) -> None:
+    """Tell the user that ``source`` held booleans stored as text.
+
+    ``stacklevel`` counts from the calling function: 2 is that function's caller.
+    """
+    warnings.warn(
+        f"{source}: converted {count} text cell(s) such as 'False'/'True' to "
+        "real booleans, so 'False' counts as wild type. pd.read_csv() leaves "
+        "this text in columns that mix variant classes and False; load the "
+        "file with SmallVariationTable.read_tsv(path) instead.",
+        UserWarning,
+        stacklevel=stacklevel + 1,
+    )
 
 
 def _is_missing_scalar(value: Any) -> bool:
@@ -299,6 +358,32 @@ def read_h5(table_cls, base_table_cls, h5_path: str | Path):
         )
     table._validate_metadata()
     print(f"[PivotTable] loaded from {h5_path}")
+    return table
+
+
+def read_tsv(
+    table_cls,
+    path: str | Path,
+    *,
+    sep: str = "\t",
+    index_col: int | str = 0,
+    **read_csv_kwargs: Any,
+):
+    """Load a feature x sample text matrix as ``table_cls``."""
+    from ..provenance import INPUTS_ATTR, file_fingerprint
+
+    # Bit-encoded tables cannot be decoded without the schema a TSV lacks.
+    check_encoding_schema(table_cls, {}, source=f"Text file '{path}'")
+    frame = pd.read_csv(path, sep=sep, index_col=index_col, **read_csv_kwargs)
+    if frame.shape[1] == 0:
+        raise ValueError(
+            f"No sample columns found in '{path}' with sep={sep!r}. Pass the "
+            "file's separator, e.g. read_tsv(path, sep=',') for a CSV file."
+        )
+    frame, _ = normalize_string_booleans(frame)
+    table = table_cls(frame)
+    if Path(path).is_file():
+        table.attrs[INPUTS_ATTR] = [file_fingerprint(path)]
     return table
 
 

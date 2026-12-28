@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
 
+from .pivot_io import normalize_string_booleans, warn_string_booleans
 from .PivotTable import PivotTable, _carry_inputs_attr
 
 if TYPE_CHECKING:
@@ -18,7 +19,78 @@ class SmallVariationTable(PivotTable):
     Inherits from PivotTable and provides specific functionality for
     small variation analysis. The ``_constructor`` property ensures that
     pandas operations return SmallVariationTable objects.
+
+    Wild-type cells are the boolean ``False``. Text cells ``"False"``/``"True"``,
+    which ``pd.read_csv`` leaves in mixed columns, are converted to booleans
+    with a warning. Use :meth:`read_tsv` to load a text matrix.
     """
+
+    def __init__(
+        self,
+        data: Any = None,
+        *args: Any,
+        _normalize: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(data, *args, **kwargs)
+        if not _normalize or isinstance(data, SmallVariationTable):
+            return
+        normalized, converted_count = normalize_string_booleans(self)
+        if converted_count == 0:
+            return
+        warn_string_booleans(converted_count, "SmallVariationTable")
+        context = {name: getattr(self, name) for name in self._metadata}
+        attrs = dict(self.attrs)
+        super().__init__(normalized)
+        for name, value in context.items():
+            setattr(self, name, value)
+        self.attrs.update(attrs)
+
+    @property
+    def _constructor(self):
+        # pandas builds every derived frame through here. Skipping the text
+        # scan keeps operations fast and lets ``astype(str)`` return text.
+        def _new_constructor(*args, **kwargs):
+            table = type(self)(*args, _normalize=False, **kwargs)
+            table._copy_metadata(self)
+            table._validate_metadata()
+            return table
+
+        return _new_constructor
+
+    def _with_real_booleans(self, stacklevel: int = 3) -> "SmallVariationTable":
+        """Return self, or a converted copy if text booleans were written later."""
+        normalized, converted_count = normalize_string_booleans(self)
+        if converted_count == 0:
+            return self
+        warn_string_booleans(
+            converted_count, "SmallVariationTable", stacklevel=stacklevel
+        )
+        table = self._from_dataframe(
+            normalized,
+            self.feature_metadata,
+            self.sample_metadata,
+            observation_mask=self.observation_mask,
+            sample_manifest=self.sample_manifest,
+        )
+        _carry_inputs_attr(self, table)
+        return table
+
+    def to_binary_table(
+        self,
+        threshold: float | None = None,
+        comparison: Literal["gt", "ge", "lt", "le", "abs_gt"] = "gt",
+    ) -> PivotTable:
+        """
+        Convert to a boolean table where True marks a mutated cell.
+
+        Same as :meth:`PivotTable.to_binary_table`, except that text
+        ``"False"`` written into the table after construction is read as wild
+        type, with a warning.
+        """
+        return PivotTable.to_binary_table(
+            self._with_real_booleans(), threshold=threshold, comparison=comparison
+        )
 
     @property
     def plot(self) -> "SmallVariationTablePlot":
@@ -97,7 +169,11 @@ class SmallVariationTable(PivotTable):
         gene_col = self.feature_metadata["Hugo_Symbol"]
 
         # Collapse data matrix: group rows by gene, apply merge_mutations per sample
-        gene_matrix = self.groupby(gene_col).agg(lambda col: MAF.merge_mutations(col))
+        gene_matrix = (
+            self._with_real_booleans()
+            .groupby(gene_col)
+            .agg(lambda col: MAF.merge_mutations(col))
+        )
         result = SmallVariationTable(gene_matrix)
         result.sample_metadata = self.sample_metadata.copy()
         result.sample_manifest = (

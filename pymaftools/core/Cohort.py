@@ -9,9 +9,14 @@ import warnings
 from .PivotTable import PivotTable
 from ._atomic import atomic_output_path
 from .._deprecation import deprecated_alias, warn_deprecated
-from .pivot_io import check_encoding_schema
+from .pivot_io import (
+    check_encoding_schema,
+    normalize_string_booleans,
+    warn_string_booleans,
+)
 import sqlite3
 from pathlib import Path
+from typing import Literal
 
 
 def _encoding_fields(table: PivotTable) -> dict[str, str]:
@@ -20,6 +25,23 @@ def _encoding_fields(table: PivotTable) -> dict[str, str]:
     if hasattr(table, "_encoding_schema"):
         fields.update(table._encoding_schema())
     return fields
+
+
+def _sample_id_difference(
+    expected: pd.Index, actual: pd.Index
+) -> tuple[list[object], list[object]]:
+    """Return (missing from ``actual``, extra in ``actual``), in input order."""
+    return (
+        expected[~expected.isin(actual)].tolist(),
+        actual[~actual.isin(expected)].tolist(),
+    )
+
+
+def _format_ids(ids: list[object], limit: int = 10) -> str:
+    """List sample IDs for a message, giving the total when it is shortened."""
+    if len(ids) <= limit:
+        return str(ids)
+    return f"{str(ids[:limit])[:-1]}, ...] ({len(ids)} in total)"
 
 
 class Cohort:
@@ -55,6 +77,10 @@ class Cohort:
         """
         Add or merge sample metadata into the cohort.
 
+        Rows are matched by sample ID, so their order does not matter. The
+        cohort keeps its own sample order, and new columns are appended in the
+        order they have in ``new_metadata``.
+
         Parameters
         ----------
         new_metadata : pd.DataFrame
@@ -68,28 +94,47 @@ class Cohort:
         TypeError
             If ``new_metadata`` is not a pandas DataFrame.
         ValueError
-            If the index of ``new_metadata`` does not match the existing cohort
-            index, or if shared columns have conflicting values.
+            If ``new_metadata`` has duplicate sample IDs, if its sample IDs
+            differ from the cohort's, or if shared columns have conflicting
+            values.
         """
         if not isinstance(new_metadata, pd.DataFrame):
             raise TypeError("Sample metadata must be a pandas DataFrame.")
+
+        label = f"Sample metadata from '{source}'" if source else "Sample metadata"
+        if not new_metadata.index.is_unique:
+            duplicated = new_metadata.index[new_metadata.index.duplicated()].unique()
+            raise ValueError(
+                f"{label} has duplicate sample IDs: "
+                f"{_format_ids(duplicated.tolist())}. Keep one row per sample, "
+                "e.g. metadata[~metadata.index.duplicated()]."
+            )
 
         if self.sample_metadata is None:
             self.sample_metadata = new_metadata.copy()
             self.sample_IDs = new_metadata.index
             return
 
-        if not new_metadata.index.equals(self.sample_metadata.index):
+        cohort_samples = self.sample_metadata.index
+        missing, extra = _sample_id_difference(cohort_samples, new_metadata.index)
+        if missing or extra:
             raise ValueError(
-                f"Sample metadata index from '{source}' does not match existing cohort index."
+                f"{label} does not match the cohort's sample IDs "
+                f"(missing={_format_ids(missing)}, extra={_format_ids(extra)}). "
+                "The index must hold sample IDs; if they are in a column, use "
+                "metadata.set_index('<sample ID column>'). To drop extra rows "
+                "and leave missing samples as NaN: cohort.add_sample_metadata("
+                "metadata.reindex(cohort.sample_IDs))."
             )
+        new_metadata = new_metadata.loc[cohort_samples]
 
-        shared_cols = set(self.sample_metadata.columns) & set(new_metadata.columns)
-        new_cols = set(new_metadata.columns) - set(self.sample_metadata.columns)
+        existing = self.sample_metadata.columns
+        shared_cols = [col for col in new_metadata.columns if col in existing]
+        new_cols = [col for col in new_metadata.columns if col not in existing]
 
         if shared_cols:
-            cohort_shared = self.sample_metadata[list(shared_cols)]
-            incoming_shared = new_metadata[list(shared_cols)]
+            cohort_shared = self.sample_metadata[shared_cols]
+            incoming_shared = new_metadata[shared_cols]
 
             equal_mask = (cohort_shared == incoming_shared) | (
                 cohort_shared.isna() & incoming_shared.isna()
@@ -101,15 +146,20 @@ class Cohort:
                 )
 
         self.sample_metadata = pd.concat(
-            [self.sample_metadata, new_metadata[list(new_cols)]], axis=1
+            [self.sample_metadata, new_metadata[new_cols]], axis=1
         )
 
         for key, table in self.tables.items():
             table.sample_metadata = self.sample_metadata.copy()
 
-    def add_table(self, table: PivotTable, table_name: str) -> None:
+    def add_table(
+        self,
+        table: PivotTable,
+        table_name: str,
+        join: Literal["strict", "inner"] = "strict",
+    ) -> None:
         """
-        Add a PivotTable to the cohort.
+        Add a PivotTable to the cohort, aligned to the cohort's sample order.
 
         Parameters
         ----------
@@ -117,11 +167,20 @@ class Cohort:
             The PivotTable to add.
         table_name : str
             Name to assign to the table within the cohort.
+        join : {"strict", "inner"}, default "strict"
+            What to do when the sample IDs differ. ``"strict"`` raises.
+            ``"inner"`` keeps only the shared samples: extra samples in
+            ``table`` are left out, and cohort samples absent from ``table``
+            are removed from the whole cohort, with a warning.
 
         Raises
         ------
         TypeError
             If ``table`` is not an instance of PivotTable.
+        ValueError
+            If the sample IDs differ with ``join="strict"``, if no sample is
+            shared with ``join="inner"``, or if ``join``, ``table_name`` or the
+            table's sample IDs are invalid.
         """
         if not isinstance(table, PivotTable):
             if isinstance(table, str) and isinstance(table_name, PivotTable):
@@ -135,6 +194,8 @@ class Cohort:
                 f"got {type(table).__name__}."
             )
 
+        if join not in {"strict", "inner"}:
+            raise ValueError(f"join must be 'strict' or 'inner', got {join!r}.")
         if not isinstance(table_name, str) or not table_name:
             raise ValueError("table_name must be a non-empty string.")
         if table_name in self.tables:
@@ -151,13 +212,36 @@ class Cohort:
         else:
             expected = pd.Index(self.sample_IDs)
             actual = pd.Index(table.columns)
-            missing = expected.difference(actual).tolist()
-            extra = actual.difference(expected).tolist()
-            if missing or extra:
+            missing, extra = _sample_id_difference(expected, actual)
+            if (missing or extra) and join == "strict":
                 raise ValueError(
                     f"Table '{table_name}' sample identifiers do not exactly "
-                    f"match the cohort (missing={missing}, extra={extra})."
+                    f"match the cohort (missing={_format_ids(missing)}, "
+                    f"extra={_format_ids(extra)}). To keep only shared samples, "
+                    f"use cohort.add_table(table, '{table_name}', join='inner'), "
+                    "or select samples first with table.subset(samples=[...]) "
+                    "or cohort.subset(samples=[...])."
                 )
+            if missing:
+                expected = expected[expected.isin(actual)]
+                if expected.empty:
+                    raise ValueError(
+                        f"Table '{table_name}' shares no sample IDs with the "
+                        f"cohort (cohort: {_format_ids(missing)}, table: "
+                        f"{_format_ids(extra)}). Check that both use the same "
+                        "sample ID format."
+                    )
+                warnings.warn(
+                    f"add_table(join='inner') removed {len(missing)} sample(s) "
+                    f"from the whole cohort because table '{table_name}' lacks "
+                    f"them: {_format_ids(missing)}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                shared_cohort = self.subset(samples=expected.tolist())
+                self.tables = shared_cohort.tables
+                self.sample_metadata = shared_cohort.sample_metadata
+                self.sample_IDs = shared_cohort.sample_IDs
             table_to_add = table.reindex(columns=expected)
 
         # Reindex sample_metadata to the cohort's canonical sample order.
@@ -227,17 +311,18 @@ class Cohort:
 
         Parameters
         ----------
-        samples : list of str, optional
-            Sample IDs to keep, by default [].
+        samples : list of str or boolean mask, optional
+            Samples to keep. ``None`` (default) keeps all samples, as in
+            :meth:`PivotTable.subset`.
 
         Returns
         -------
         Cohort
             A new Cohort containing only the specified samples.
         """
-        if samples is None:
-            samples = []
         cohort = self.copy()
+        if samples is None:
+            return cohort
         for table_name, table in cohort.tables.items():
             cohort.tables[table_name] = table.subset(samples=samples)
 
@@ -319,7 +404,8 @@ class Cohort:
         pd.DataFrame
             Index = ``self.sample_IDs``; one column per table that contains
             ``symbol``. ``df.attrs["feature_ids"]`` maps each column to the
-            feature ID it was read from.
+            feature ID it was read from. Text cells ``"False"``/``"True"`` are
+            returned as booleans, with a warning.
 
         Raises
         ------
@@ -381,7 +467,11 @@ class Cohort:
                 f"feature_metadata['{gene_column}']). Check the symbol, or pass "
                 "gene_column=... if symbols live in another metadata column."
             )
-        result = pd.DataFrame(columns, index=self.sample_IDs)
+        result, converted_count = normalize_string_booleans(
+            pd.DataFrame(columns, index=self.sample_IDs)
+        )
+        if converted_count:
+            warn_string_booleans(converted_count, f"Cohort.gene('{symbol}')")
         result.attrs["feature_ids"] = feature_ids
         return result
 
@@ -592,7 +682,7 @@ class Cohort:
         print(f"[Cohort] loaded from {db_path}")
         return cohort
 
-    def to_h5(self, h5_path: str) -> None:
+    def to_h5(self, h5_path: str, *, verbose: bool = False) -> None:
         """
         Save Cohort to HDF5 format.
 
@@ -603,6 +693,8 @@ class Cohort:
         ----------
         h5_path : str
             Path to the output HDF5 file.
+        verbose : bool, default False
+            Print the output path when done.
         """
         h5_path = Path(h5_path)
 
@@ -612,6 +704,8 @@ class Cohort:
                     {"name": [self.name], "description": [self.description]}
                 )
                 store.put("cohort_metadata", cohort_meta)
+                if self.sample_metadata is not None:
+                    store.put("cohort_sample_metadata", self.sample_metadata)
 
                 table_registry = pd.DataFrame(
                     [
@@ -658,11 +752,16 @@ class Cohort:
                             table_copy.observation_mask.to_frame(),
                         )
 
-        print(f"[Cohort] saved to {h5_path}")
+        if verbose:
+            print(f"[Cohort] saved to {h5_path}")
 
     @classmethod
     def read_h5(
-        cls, h5_path: str, *, tables: Iterable[str] | str | None = None
+        cls,
+        h5_path: str,
+        *,
+        tables: Iterable[str] | str | None = None,
+        verbose: bool = False,
     ) -> Cohort:
         """
         Load Cohort from HDF5 format.
@@ -674,6 +773,8 @@ class Cohort:
         tables : iterable of str, optional
             Load only these tables (in this order); unselected tables are not
             read from disk. Default: all tables.
+        verbose : bool, default False
+            Print the input path when done.
 
         Raises
         ------
@@ -691,6 +792,9 @@ class Cohort:
                 name=cohort_meta["name"].iloc[0],
                 description=cohort_meta["description"].iloc[0],
             )
+            # Absent from files written before 0.6.0; tables carry a copy.
+            if "cohort_sample_metadata" in store:
+                cohort.add_sample_metadata(store.get("cohort_sample_metadata"))
 
             table_registry = store.get("table_registry")
             has_class_info = "class_name" in table_registry.columns
@@ -781,7 +885,8 @@ class Cohort:
 
                 cohort.add_table(pivot, table_name)
 
-        print(f"[Cohort] loaded from {h5_path}")
+        if verbose:
+            print(f"[Cohort] loaded from {h5_path}")
         return cohort
 
     to_hdf5 = deprecated_alias(to_h5, "Cohort.to_hdf5()", "Cohort.to_h5()")

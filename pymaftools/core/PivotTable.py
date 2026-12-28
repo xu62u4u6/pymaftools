@@ -508,6 +508,55 @@ class PivotTable(pd.DataFrame):
 
         return pivot_io.read_h5(cls, PivotTable, h5_path)
 
+    @classmethod
+    def read_tsv(
+        cls,
+        path: str | Path,
+        *,
+        sep: str = "\t",
+        index_col: int | str = 0,
+        **read_csv_kwargs: Any,
+    ) -> Self:
+        """
+        Load a feature x sample text matrix (rows = genes, columns = samples).
+
+        Call it on the class you want back, e.g.
+        ``SmallVariationTable.read_tsv("mutation.tsv")``. Text cells
+        ``False``/``True`` (also lower and upper case) become real booleans, so
+        wild-type cells are never counted as mutated.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path
+            Path to the text file; compressed files work as in pandas.
+        sep : str, default tab
+            Column separator.
+        index_col : int or str, default 0
+            Column holding the feature IDs.
+        **read_csv_kwargs
+            Passed to :func:`pandas.read_csv`.
+
+        Returns
+        -------
+        PivotTable
+            Table of the calling class with empty metadata.
+
+        Raises
+        ------
+        ValueError
+            If no sample columns are found, usually because of a wrong ``sep``.
+
+        Examples
+        --------
+        >>> mutations = SmallVariationTable.read_tsv("mutation.tsv")
+        >>> expression = ExpressionTable.read_tsv("expression.csv", sep=",")
+        """
+        from . import pivot_io
+
+        return pivot_io.read_tsv(
+            cls, path, sep=sep, index_col=index_col, **read_csv_kwargs
+        )
+
     # ------------------------------------------------------------------ #
     #  AnnData interoperability
     # ------------------------------------------------------------------ #
