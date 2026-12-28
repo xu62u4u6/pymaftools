@@ -210,6 +210,86 @@ def repeated_variants(events: pd.DataFrame) -> np.ndarray:
     return numbered.index.isin(_less_damaging_copies(numbered, key))
 
 
+VAF_COLUMNS = (
+    "VAF",
+    "t_vaf",
+    "Tumor_VAF",
+    "tumor_f",
+    "tumor_vaf",
+    "i_TumorVAF_WU",
+    "i_TumorVAF",
+)
+"""Tumor VAF columns tried, in order, when read counts are unavailable."""
+
+
+def resolve_vaf(
+    events: pd.DataFrame, vaf_col: str | None = None, *, stacklevel: int = 1
+) -> pd.Series:
+    """Return the tumor VAF of each event as a fraction.
+
+    The single resolution order of the package: ``vaf_col`` if given, then
+    ``t_alt_count / t_depth``, then ``t_alt_count / (t_alt_count +
+    t_ref_count)``, then the first of :data:`VAF_COLUMNS`. Read counts come
+    first because they are unambiguous; a generic ``AF`` column is never used
+    because VEP stores population frequencies there.
+
+    A VAF column whose 95th percentile exceeds 1 is taken as percent and
+    divided by 100, with a warning. Fewer values above 1 are reported but left
+    unchanged, so one outlier cannot rescale a column of fractions.
+    """
+    stacklevel += 1
+    if vaf_col is not None:
+        if vaf_col not in events.columns:
+            raise ValueError(
+                f"MAF is missing requested vaf column {vaf_col!r}; "
+                f"available columns: {list(events.columns)}."
+            )
+        column = vaf_col
+    else:
+
+        def numbers(name: str) -> pd.Series:
+            return pd.to_numeric(events[name], errors="coerce")
+
+        if {"t_alt_count", "t_depth"}.issubset(events.columns):
+            depth = numbers("t_depth")
+            return numbers("t_alt_count") / depth.where(depth > 0)
+        if {"t_alt_count", "t_ref_count"}.issubset(events.columns):
+            depth = numbers("t_alt_count") + numbers("t_ref_count")
+            return numbers("t_alt_count") / depth.where(depth > 0)
+        column = next((name for name in VAF_COLUMNS if name in events.columns), None)
+        if column is None:
+            raise ValueError(
+                "Cannot compute VAF: no ('t_alt_count', 't_depth'/'t_ref_count') "
+                f"or explicit tumor VAF ({'/'.join(map(repr, VAF_COLUMNS))}) "
+                "columns found (generic 'AF' is ignored because VEP uses it for "
+                "population allele frequency). Pass vaf_col=... explicitly; "
+                f"available columns: {list(events.columns)}."
+            )
+
+    vaf = pd.to_numeric(events[column], errors="coerce")
+    above_one = int((vaf > 1).sum())
+    if not above_one:
+        return vaf
+    if vaf.quantile(0.95) > 1:
+        warnings.warn(
+            f"VAF column {column!r} looks like percent (95th percentile "
+            f"{vaf.quantile(0.95):.3g}, maximum {vaf.max():.3g}); dividing it by "
+            "100. Convert the column to fractions in [0, 1] to silence this.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+        return vaf / 100
+    warnings.warn(
+        f"VAF column {column!r} has {above_one} value(s) above 1 (maximum "
+        f"{vaf.max():.3g}) but is otherwise in [0, 1]; it was read as fractions "
+        "and not rescaled. Check those rows, or divide the column by 100 if it "
+        "is in percent.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    return vaf
+
+
 def _describe_transcripts(mutations: pd.DataFrame) -> dict[str, str]:
     """Map each transcript ID to its mutation count and protein length.
 
@@ -837,10 +917,10 @@ class MAF(pd.DataFrame):
     @staticmethod
     def _resolve_qc_series(
         frame: pd.DataFrame,
-        kind: Literal["vaf", "depth", "gnomad"],
+        kind: Literal["depth", "gnomad"],
         explicit_col: str | None = None,
     ) -> pd.Series:
-        """Resolve a numeric VAF, depth, or population-AF Series from a MAF frame."""
+        """Resolve a numeric depth or population-AF Series from a MAF frame."""
         if explicit_col is not None:
             if explicit_col not in frame.columns:
                 raise ValueError(
@@ -848,27 +928,6 @@ class MAF(pd.DataFrame):
                     f"available columns: {list(frame.columns)}."
                 )
             return pd.to_numeric(frame[explicit_col], errors="coerce")
-
-        if kind == "vaf":
-            if {"t_alt_count", "t_depth"}.issubset(frame.columns):
-                alt = pd.to_numeric(frame["t_alt_count"], errors="coerce")
-                depth = pd.to_numeric(frame["t_depth"], errors="coerce")
-                return alt / depth.where(depth > 0)
-            if {"t_alt_count", "t_ref_count"}.issubset(frame.columns):
-                alt = pd.to_numeric(frame["t_alt_count"], errors="coerce")
-                ref = pd.to_numeric(frame["t_ref_count"], errors="coerce")
-                total = alt + ref
-                return alt / total.where(total > 0)
-            for col in ("VAF", "t_vaf", "Tumor_VAF", "tumor_f"):
-                if col in frame.columns:
-                    return pd.to_numeric(frame[col], errors="coerce")
-            raise ValueError(
-                "Cannot compute VAF: no ('t_alt_count', 't_depth'/'t_ref_count') "
-                "or explicit tumor VAF ('VAF'/'t_vaf'/'Tumor_VAF'/'tumor_f') "
-                "columns found (generic 'AF' is ignored because VEP uses it for "
-                "population allele frequency). Pass vaf_col=... explicitly; "
-                f"available columns: {list(frame.columns)}."
-            )
 
         if kind == "depth":
             for col in ("t_depth", "DP", "depth", "Tumor_Depth"):
@@ -913,6 +972,9 @@ class MAF(pd.DataFrame):
         ----------
         min_vaf : float, optional
             Minimum tumor variant allele fraction (inclusive, in ``[0, 1]``).
+            VAF comes from ``vaf_col``, else read counts, else a VAF column,
+            exactly as in :func:`pymaftools.infer_vaf`; percent columns are
+            converted to fractions with a warning.
         min_depth : float, optional
             Minimum tumor read depth (inclusive, ``>= 0``).
         max_gnomad_af : float, optional
@@ -934,7 +996,7 @@ class MAF(pd.DataFrame):
 
         keep = pd.Series(True, index=self.index)
         if min_vaf is not None:
-            vaf = self._resolve_qc_series(self, "vaf", vaf_col)
+            vaf = resolve_vaf(self, vaf_col, stacklevel=2)
             keep &= vaf.notna() & (vaf >= min_vaf)
         if min_depth is not None:
             depth = self._resolve_qc_series(self, "depth", depth_col)
@@ -944,10 +1006,58 @@ class MAF(pd.DataFrame):
             keep &= pop_af.isna() | (pop_af <= max_gnomad_af)
         return self[keep]
 
+    def _checked_tmb_classes(self, requested: Iterable[str]) -> list[str]:
+        """Return ``requested`` as a list; reject typos that would count nothing."""
+        if isinstance(requested, str):
+            raise TypeError(
+                "variant_classifications must be a list of class names, e.g. "
+                f"[{requested!r}]."
+            )
+        requested = list(requested)
+        if "Variant_Classification" not in self.columns:
+            raise ValueError(
+                "MAF is missing requested TMB filter column 'Variant_Classification'."
+            )
+        classes = self["Variant_Classification"]
+        aliases = _load_variant_classification_aliases()
+        known = {
+            *self.valid_variant_classification,
+            *aliases,
+            *aliases.values(),
+            *classes.dropna().unique(),
+        }
+        unknown = [name for name in requested if name not in known]
+        if len(unknown) == len(requested):
+            raise ValueError(
+                f"No known class in variant_classifications={requested}, so every "
+                "TMB would be 0. Names are case-sensitive; valid examples: "
+                f"{self.nonsynonymous_types} (= MAF.nonsynonymous_types). Classes in "
+                f"this MAF: {sorted(classes.dropna().astype(str).unique())}."
+            )
+        if unknown:
+            warnings.warn(
+                f"variant_classifications has unknown class(es) {unknown}, which "
+                "match no event. Names are case-sensitive; valid classes: "
+                f"{self.valid_variant_classification}.",
+                UserWarning,
+                stacklevel=3,
+            )
+        elif len(classes) and not classes.isin(requested).any():
+            warnings.warn(
+                "No event has a class in variant_classifications, so every TMB is "
+                f"0. Classes in this MAF: "
+                f"{sorted(classes.dropna().astype(str).unique())}. If they are not "
+                "GDC names, call maf.normalize_variant_classifications() first.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return requested
+
     def calculate_tmb_audit(
         self,
-        sample_manifest: "SampleManifest",
+        sample_manifest: "SampleManifest | None" = None,
         *,
+        callable_mb: float | None = None,
         callable_mb_col: str = "callable_mb",
         pass_col: str | None = None,
         pass_values: tuple[object, ...] = ("PASS",),
@@ -966,16 +1076,22 @@ class MAF(pd.DataFrame):
     ) -> "TMBAudit":
         """Calculate TMB with an event-level inclusion and exclusion ledger.
 
-        Unlike :meth:`PivotTable.calculate_tmb`, this method requires an
-        explicit sample universe and per-sample callable territory. Optional
+        Callable territory is required: per sample in a ``SampleManifest``, or
+        one ``callable_mb`` for a cohort sequenced with a single assay. Optional
         event filters are applied before the numerator is counted, and every
         excluded row retains a machine-readable reason.
 
         Parameters
         ----------
-        sample_manifest : SampleManifest
+        sample_manifest : SampleManifest, optional
             Complete sample universe. Eligible samples with zero events remain
-            in the output summary.
+            in the output summary. Required unless ``callable_mb`` is given.
+        callable_mb : float, optional
+            Callable territory in megabases (not base pairs) shared by every
+            sample, e.g. ``35.8``. The samples are those of ``sample_manifest``,
+            else of the manifest attached to the MAF, else the samples with rows
+            in the MAF; in the last case samples without any mutation are
+            unknown and absent from the summary.
         callable_mb_col : str, default "callable_mb"
             Positive callable territory in megabases stored in the manifest.
         pass_col, somatic_col : str, optional
@@ -983,7 +1099,9 @@ class MAF(pd.DataFrame):
             named column is required to exist; no undocumented guessing occurs.
         variant_classifications : list of str, optional
             Allowed ``Variant_Classification`` values. For nonsynonymous TMB,
-            pass :attr:`MAF.nonsynonymous_types` explicitly.
+            pass :attr:`MAF.nonsynonymous_types` explicitly. ``None`` counts
+            every class and warns when that includes ``Silent`` or other classes
+            that are not nonsynonymous.
         genome_build_col, expected_genome_build : str, optional
             Both must be provided together to enforce a single build.
         min_vaf, min_depth, max_gnomad_af : float, optional
@@ -1009,8 +1127,18 @@ class MAF(pd.DataFrame):
         Raises
         ------
         ValueError
-            With ``deduplicate=True``, if one of the identity columns is absent
-            or is missing for an event that passes the filters.
+            If neither ``sample_manifest`` nor ``callable_mb`` is given, or both
+            define the territory; if no ``variant_classifications`` entry is a
+            known class; or, with ``deduplicate=True``, if one of the identity
+            columns is absent or is missing for an event that passes the filters.
+
+        Warns
+        -----
+        UserWarning
+            If classes that are not nonsynonymous are counted by default, a
+            requested class is unknown, no event has a requested class, or the
+            callable territory exceeds 3,500 Mb (more than the human genome,
+            usually base pairs passed as megabases).
 
         Notes
         -----
@@ -1029,8 +1157,22 @@ class MAF(pd.DataFrame):
         from .SampleManifest import SampleManifest
         from .TMBAudit import TMBAudit
 
-        if not isinstance(sample_manifest, SampleManifest):
-            raise TypeError("sample_manifest must be a SampleManifest.")
+        if sample_manifest is None and callable_mb is None:
+            raise ValueError(
+                "calculate_tmb_audit() needs the callable territory. Either pass one "
+                "value in megabases for every sample: "
+                "maf.calculate_tmb_audit(callable_mb=35.8); or pass per-sample "
+                "values: maf.calculate_tmb_audit(SampleManifest(df)), where df is "
+                "indexed by sample_ID with the required columns 'patient_id', "
+                f"'eligible' (bool) and {callable_mb_col!r}."
+            )
+        if sample_manifest is not None and not isinstance(
+            sample_manifest, SampleManifest
+        ):
+            raise TypeError(
+                "sample_manifest must be a SampleManifest. For one territory shared "
+                "by every sample use maf.calculate_tmb_audit(callable_mb=35.8)."
+            )
         if "sample_ID" not in self.columns:
             raise ValueError("MAF must contain sample_ID for auditable TMB.")
         if min_vaf is not None and not (0.0 <= min_vaf <= 1.0):
@@ -1040,18 +1182,62 @@ class MAF(pd.DataFrame):
         if max_gnomad_af is not None and not (0.0 <= max_gnomad_af <= 1.0):
             raise ValueError(f"max_gnomad_af must be in [0, 1], got {max_gnomad_af}.")
 
-        sample_manifest.validate_event_samples(self["sample_ID"])
-        manifest = sample_manifest.eligible_frame()
-        if callable_mb_col not in manifest.columns:
-            raise ValueError(
-                f"SampleManifest must contain '{callable_mb_col}' for TMB."
+        if variant_classifications is not None:
+            variant_classifications = self._checked_tmb_classes(variant_classifications)
+
+        if sample_manifest is None:
+            sample_manifest = self.sample_manifest
+        if sample_manifest is not None:
+            sample_manifest.validate_event_samples(self["sample_ID"])
+            manifest = sample_manifest.eligible_frame()
+            universe_source = "sample_manifest"
+        else:
+            if self["sample_ID"].isna().any():
+                raise ValueError(
+                    f"{int(self['sample_ID'].isna().sum())} event(s) have no "
+                    "sample_ID; fill or drop them before calculating TMB."
+                )
+            samples = pd.Index(self["sample_ID"].astype(object).unique())
+            manifest = pd.DataFrame(
+                {"eligible": True}, index=samples.rename("sample_ID")
             )
-        callable_mb = pd.to_numeric(manifest[callable_mb_col], errors="coerce")
-        invalid_territory = callable_mb.isna() | (callable_mb <= 0)
+            universe_source = "maf_events"
+
+        if callable_mb is not None:
+            if callable_mb_col in manifest.columns:
+                raise ValueError(
+                    f"The SampleManifest already has {callable_mb_col!r}; pass either "
+                    "that column (sample_manifest=...) or callable_mb=..., not both."
+                )
+            if isinstance(callable_mb, (bool, np.bool_)) or not np.isscalar(
+                callable_mb
+            ):
+                raise TypeError(
+                    "callable_mb must be one number in megabases, got "
+                    f"{type(callable_mb).__name__}. For per-sample values put them "
+                    f"in a SampleManifest column {callable_mb_col!r}."
+                )
+            manifest[callable_mb_col] = callable_mb
+        elif callable_mb_col not in manifest.columns:
+            raise ValueError(
+                f"SampleManifest must contain '{callable_mb_col}' for TMB. Add the "
+                "column, or pass callable_mb=... for one value shared by every sample."
+            )
+        territory = pd.to_numeric(manifest[callable_mb_col], errors="coerce")
+        invalid_territory = ~np.isfinite(territory.astype(float)) | (territory <= 0)
         if invalid_territory.any():
             raise ValueError(
                 "Eligible samples must have positive callable territory; invalid "
-                f"sample(s): {callable_mb.index[invalid_territory].tolist()}."
+                f"sample(s): {territory.index[invalid_territory].tolist()}."
+            )
+        if (territory > 3500).any():
+            warnings.warn(
+                f"Callable territory of {territory.max():,.0f} Mb exceeds the human "
+                "genome (about 3,100 Mb), so TMB will be far too low. callable_mb is "
+                "in megabases: if the value is in base pairs, divide it by 1e6 "
+                "(35.8e6 bp -> 35.8).",
+                UserWarning,
+                stacklevel=2,
             )
 
         if (genome_build_col is None) != (expected_genome_build is None):
@@ -1082,11 +1268,6 @@ class MAF(pd.DataFrame):
         if somatic_col is not None:
             exclude(~events[somatic_col].isin(somatic_values), "non_somatic")
         if variant_classifications is not None:
-            if "Variant_Classification" not in events.columns:
-                raise ValueError(
-                    "MAF is missing requested TMB filter column "
-                    "'Variant_Classification'."
-                )
             exclude(
                 ~events["Variant_Classification"].isin(variant_classifications),
                 "variant_classification",
@@ -1097,7 +1278,7 @@ class MAF(pd.DataFrame):
                 "genome_build",
             )
         if min_vaf is not None:
-            vaf = self._resolve_qc_series(events, "vaf", vaf_col)
+            vaf = resolve_vaf(events, vaf_col, stacklevel=2)
             exclude(vaf.isna() | (vaf < min_vaf), "low_vaf")
         if min_depth is not None:
             depth = self._resolve_qc_series(events, "depth", depth_col)
@@ -1113,6 +1294,22 @@ class MAF(pd.DataFrame):
             )
             exclude(duplicate, "duplicate_event")
 
+        if variant_classifications is None and "Variant_Classification" in events:
+            counted = events.loc[events["included"], "Variant_Classification"]
+            canonical = _canonical_variant_classifications(counted)
+            other = counted[~canonical.isin(self.nonsynonymous_types)]
+            if len(other):
+                per_class = other.astype(object).fillna("missing").value_counts()
+                warnings.warn(
+                    f"{len(other)} of {len(counted)} events counted in the TMB "
+                    "numerator are Silent or otherwise not nonsynonymous "
+                    f"({per_class.to_dict()}). For nonsynonymous TMB pass "
+                    "variant_classifications=MAF.nonsynonymous_types; to count other "
+                    "classes on purpose, list them in variant_classifications.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
         counts = (
             events.loc[events["included"], "sample_ID"]
             .value_counts()
@@ -1121,7 +1318,7 @@ class MAF(pd.DataFrame):
         )
         summary = manifest.copy()
         summary["mutation_count"] = counts
-        summary["callable_mb"] = callable_mb
+        summary["callable_mb"] = territory
         summary["TMB"] = summary["mutation_count"] / summary["callable_mb"]
         summary["tmb_pass_col"] = pass_col
         summary["tmb_somatic_col"] = somatic_col
@@ -1138,6 +1335,7 @@ class MAF(pd.DataFrame):
         provenance = Provenance(
             analysis="MAF.calculate_tmb_audit",
             parameters={
+                "callable_mb": None if callable_mb is None else float(callable_mb),
                 "callable_mb_col": callable_mb_col,
                 "pass_col": pass_col,
                 "pass_values": list(pass_values),
@@ -1159,9 +1357,7 @@ class MAF(pd.DataFrame):
                 if report is not None and report.sha256 is not None
                 else []
             ),
-            sample_universe=sample_universe(
-                sample_manifest.eligible_samples, source="sample_manifest"
-            ),
+            sample_universe=sample_universe(manifest.index, source=universe_source),
         )
         return TMBAudit(events=events, summary=summary, provenance=provenance)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 import warnings
 from collections.abc import Iterable
@@ -13,7 +15,7 @@ import pandas as pd
 from scipy.stats import fisher_exact, norm
 from statsmodels.stats.multitest import multipletests
 
-from ..core.MAF import repeated_variants
+from ..core.MAF import repeated_variants, resolve_vaf
 from ..core.maf_io import label_missing_classes
 from ..provenance import (
     Provenance,
@@ -25,6 +27,8 @@ from ..provenance import (
 )
 
 if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+
     from ..core.SampleManifest import SampleManifest
 
 
@@ -89,10 +93,18 @@ def top_mutated_genes(maf: pd.DataFrame, top: int = 20) -> pd.Series:
     )
 
 
-def summarize_titv(maf: pd.DataFrame) -> pd.DataFrame:
+def summarize_titv(maf: pd.DataFrame, per_sample: bool = False) -> pd.DataFrame:
     """Return per-sample six-class substitution counts in pyrimidine context.
 
     A variant annotated to several genes counts once.
+
+    Parameters
+    ----------
+    maf : pd.DataFrame
+        MAF table.
+    per_sample : bool, default False
+        Append ``Ti`` (C>T and T>C), ``Tv`` (the other four classes) and
+        ``TiTv`` (their ratio, ``inf`` for a sample without transversions).
     """
     sample_col = _get_sample_col(maf)
     _require_columns(
@@ -108,44 +120,249 @@ def summarize_titv(maf: pd.DataFrame) -> pd.DataFrame:
 
     snp["Base_Change"] = snp.apply(normalize, axis=1)
     counts = pd.crosstab(snp[sample_col], snp["Base_Change"])
-    return counts.reindex(columns=BASE_CHANGE_ORDER, fill_value=0)
+    counts = counts.reindex(columns=BASE_CHANGE_ORDER, fill_value=0)
+    if per_sample:
+        transitions = counts[["C>T", "T>C"]].sum(axis=1)
+        transversions = counts.sum(axis=1) - transitions
+        counts["Ti"] = transitions
+        counts["Tv"] = transversions
+        counts["TiTv"] = transitions / transversions
+    return counts
+
+
+def _short_sample_labels(samples: Iterable[object]) -> list[str]:
+    """Shorten sample names for tick labels without making two of them equal.
+
+    TCGA barcodes keep the fewest leading fields (at least the patient,
+    ``TCGA-05-4244``) that tell all samples apart. Other names lose the trailing
+    ``-``, ``_`` or ``.`` separated fields shared by every sample.
+    """
+    names = [str(sample) for sample in samples]
+    if len(set(names)) < 2:
+        shared_suffix = ""
+    else:
+        shared_suffix = names[0]
+        for name in names[1:]:
+            while not name.endswith(shared_suffix):
+                shared_suffix = shared_suffix[1:]
+    if names and all(re.match(r"TCGA-\w{2}-\w{4}(-|$)", name) for name in names):
+        fields = [name.split("-") for name in names]
+        for n_fields in range(3, max(map(len, fields)) + 1):
+            short = ["-".join(parts[:n_fields]) for parts in fields]
+            if len(set(short)) == len(set(names)):
+                return short
+        return names
+    # Cut at a separator only, and never leave an empty name.
+    start = re.search(r"[-_.]", shared_suffix)
+    if start is None:
+        return names
+    suffix = shared_suffix[start.start() :]
+    short = [name.removesuffix(suffix) for name in names]
+    return short if all(short) else names
+
+
+def _fit_text_row(fig, texts: list) -> bool:
+    """Turn a row of texts upright, or hide it, if neighbours would touch.
+
+    The layout must be final in width. Returns whether the texts are visible.
+    """
+    minimum_gap = 1.5 * fig.dpi / 72
+    for rotation in (0, 90):
+        for text in texts:
+            text.set_rotation(rotation)
+        fig.draw_without_rendering()
+        boxes = [text.get_window_extent() for text in texts]
+        if all(b.x0 - a.x1 >= minimum_gap for a, b in zip(boxes, boxes[1:])):
+            return True
+    for text in texts:
+        text.set_visible(False)
+    return False
+
+
+def _title_above(fig, ax, title: str, subtitle: str, texts: list) -> None:
+    """Set a title and a smaller subtitle that clear ``texts`` above the axes."""
+    from . import style
+
+    fig.draw_without_rendering()
+    axes_top = ax.get_window_extent().y1
+    tops = [text.get_window_extent().y1 for text in texts if text.get_visible()]
+    used = max([0.0, *(top - axes_top for top in tops)]) * 72 / fig.dpi
+    ax.annotate(
+        subtitle,
+        (0.5, 1),
+        xycoords="axes fraction",
+        xytext=(0, used + 6),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=9,
+        color=style.TEXT_COLOR,
+    )
+    ax.set_title(title, pad=used + 21)
+
+
+def _finish_figure(fig, ax, standalone: bool, summary: dict, save_path, dpi: int):
+    """Attach ``summary``, optionally save, and return the figure or the axes."""
+    ax.pymaftools_summary = summary
+    if standalone:
+        fig.pymaftools_summary = summary
+    if save_path is not None:
+        from .BasePlot import BasePlot
+
+        plot = BasePlot()
+        plot.fig = fig
+        plot.save(save_path, dpi=dpi)
+    return fig if standalone else ax
 
 
 def plot_titv(
     maf: pd.DataFrame,
     fraction: bool = True,
-    figsize=(10, 5),
+    figsize: tuple[float, float] = (10, 5),
     show_sample_labels: bool | None = None,
+    *,
+    shorten_labels: bool = True,
+    ax: Axes | None = None,
+    save_path: str | os.PathLike | None = None,
+    dpi: int = 300,
 ):
-    """Draw Ti/Tv six-class substitution composition per sample."""
-    from .ColorManager import ColorManager
-    from . import style
+    """Draw Ti/Tv six-class substitution composition per sample.
 
-    counts = summarize_titv(maf)
-    if counts.empty:
+    The number above each bar is the sample's Ti/Tv ratio. The numbers are left
+    out when there are too many samples to read them; the subtitle always gives
+    the cohort median.
+
+    Parameters
+    ----------
+    maf : pd.DataFrame
+        MAF table.
+    fraction : bool, default True
+        Draw fractions of each sample's SNPs instead of counts.
+    figsize : tuple of float, default (10, 5)
+        Figure size in inches. Ignored when ``ax`` is given.
+    show_sample_labels : bool, optional
+        Force sample labels on or off; by default hidden for large cohorts.
+    shorten_labels : bool, default True
+        Drop the part of the sample names not needed to tell them apart, e.g.
+        ``TCGA-05-4244-01A-01D-1105-08`` becomes ``TCGA-05-4244``. Full names
+        stay in ``pymaftools_summary``.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    save_path : str or os.PathLike, optional
+        Also save the figure to this file.
+    dpi : int, default 300
+        Resolution of the saved file.
+
+    Returns
+    -------
+    matplotlib.figure.Figure or matplotlib.axes.Axes
+        The new figure, or ``ax`` when it was given. What was drawn is recorded
+        in its ``pymaftools_summary`` attribute.
+    """
+    from matplotlib.patches import Patch
+
+    from . import style
+    from .ColorManager import ColorManager
+
+    per_sample = summarize_titv(maf, per_sample=True)
+    if per_sample.empty:
         raise ValueError("No SNP substitutions available for Ti/Tv plot.")
-    plot_data = (
-        counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0)
-        if fraction
-        else counts
-    )
-    cols = list(plot_data.columns)
-    colors = [ColorManager.TITV_CMAP[c] for c in cols]
-    fig, ax, legend_ax = style.fig_with_legend(figsize, legend_width=0.16)
+    counts = per_sample[BASE_CHANGE_ORDER]
+    ratios = per_sample["TiTv"]
+    plot_data = counts.div(counts.sum(axis=1), axis=0) if fraction else counts
+    colors = {change: ColorManager.TITV_CMAP[change] for change in BASE_CHANGE_ORDER}
+
+    standalone = ax is None
+    if standalone:
+        fig, ax, legend_ax = style.fig_with_legend(figsize, legend_width=0.16)
+        style.draw_legend_cards(legend_ax, {"Base change": colors})
+    else:
+        fig = ax.figure
     plot_data.plot(
-        kind="bar", stacked=True, width=0.9, color=colors, ax=ax, legend=False
+        kind="bar",
+        stacked=True,
+        width=0.9,
+        color=list(colors.values()),
+        ax=ax,
+        legend=False,
     )
-    ax.set_title("Transition / Transversion Composition")
+    if not standalone:
+        ax.legend(
+            handles=[Patch(color=color, label=name) for name, color in colors.items()],
+            title="Base change",
+            loc="upper left",
+            bbox_to_anchor=(1.01, 1),
+            frameon=False,
+        )
     ax.set_xlabel(f"sample (n={len(plot_data)})")
     ax.set_ylabel("Fraction" if fraction else "SNP count")
     ax.margins(x=0.01)
+    heights = plot_data.sum(axis=1).to_numpy(dtype=float)
+    ax.set_ylim(0, 1 if fraction else heights.max() * 1.05)
     style.style_axes(ax)
-    style.apply_sample_xticklabels(ax, plot_data.index, show=show_sample_labels)
-    style.draw_legend_cards(
-        legend_ax, {"Base change": {c: ColorManager.TITV_CMAP[c] for c in cols}}
+    labels = (
+        _short_sample_labels(plot_data.index)
+        if shorten_labels
+        else [str(sample) for sample in plot_data.index]
     )
-    fig.tight_layout()
-    return fig
+    style.apply_sample_xticklabels(ax, labels, show=show_sample_labels)
+    for label in ax.get_xticklabels():
+        label.set_horizontalalignment("center")
+
+    ratio_texts = []
+    if len(ratios) <= style.SAMPLE_LABEL_LIMIT:
+        ratio_texts = [
+            ax.annotate(
+                "\u221e" if np.isinf(ratio) else f"{ratio:.2f}",
+                (position, height),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color=style.TEXT_COLOR,
+            )
+            for position, (height, ratio) in enumerate(zip(heights, ratios))
+        ]
+    if standalone:
+        fig.tight_layout()
+    ratios_drawn = bool(ratio_texts) and _fit_text_row(fig, ratio_texts)
+    median_ratio = float(ratios.median())
+    subtitle = f"median Ti/Tv = {median_ratio:.2f}"
+    if ratios_drawn:
+        subtitle = f"Ti/Tv above each bar; {subtitle}"
+    _title_above(
+        fig, ax, "Transition / Transversion Composition", subtitle, ratio_texts
+    )
+    if standalone:
+        fig.tight_layout()
+
+    without_tv = int(np.isinf(ratios).sum())
+    n_snps = counts.sum(axis=1)
+    notes = []
+    if without_tv:
+        notes.append(f"{without_tv} sample(s) have no transversions: Ti/Tv is infinite")
+    if (n_snps < 20).any():
+        notes.append(
+            f"{int((n_snps < 20).sum())} sample(s) have fewer than 20 SNPs; their "
+            "Ti/Tv is unreliable"
+        )
+    summary = {
+        "plot_type": "titv",
+        "fraction": fraction,
+        "n_samples": int(len(counts)),
+        "samples": [str(sample) for sample in counts.index],
+        "sample_labels": labels,
+        "n_snps": {str(sample): int(n) for sample, n in n_snps.items()},
+        "titv_ratio": {str(sample): float(r) for sample, r in ratios.items()},
+        "median_titv_ratio": median_ratio,
+        "ratio_labels_drawn": ratios_drawn,
+        "base_change_counts": {
+            change: int(total) for change, total in counts.sum().items()
+        },
+        "warnings": notes,
+    }
+    return _finish_figure(fig, ax, standalone, summary, save_path, dpi)
 
 
 def _chrom_sort_key(chrom) -> tuple[int, str]:
@@ -818,69 +1035,265 @@ default "substitution"
 
 
 def infer_vaf(maf: pd.DataFrame, vaf_col: str | None = None) -> pd.Series:
-    """Infer VAF from a named column or t_alt_count / t_depth."""
-    candidates = (
-        [vaf_col]
-        if vaf_col
-        else [
-            "t_vaf",
-            "VAF",
-            "Tumor_VAF",
-            "i_TumorVAF_WU",
-            "i_TumorVAF",
-            "tumor_vaf",
-        ]
+    """Return the VAF of each event as a fraction.
+
+    Uses ``vaf_col`` if given (an unknown column is an error), else
+    ``t_alt_count / t_depth``, else ``t_alt_count / (t_alt_count +
+    t_ref_count)``, else a VAF column such as ``VAF`` or ``t_vaf``: the same
+    order as :meth:`MAF.filter_events`. A column in percent is divided by 100,
+    with a warning.
+    """
+    return resolve_vaf(maf, vaf_col, stacklevel=_caller_stacklevel())
+
+
+_MAX_OVERLAID_GENES = 3
+"""``plot_vaf(by="Hugo_Symbol")`` draws gene strips above this many genes."""
+
+_DEFAULT_TOP_GENES = 20
+"""Genes ``plot_vaf(by="Hugo_Symbol")`` draws when neither genes nor top is set."""
+
+
+def _variants_per_gene(data: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows repeating a variant within one gene (e.g. further transcripts)."""
+    sample_col = _get_sample_col(data)
+    # A gene-specific sample name restricts repeated_variants() to single genes.
+    sample = data[sample_col]
+    named = pd.DataFrame(data).assign(
+        **{
+            sample_col: (
+                data["Hugo_Symbol"].astype(str) + "\t" + sample.astype(str)
+            ).where(sample.notna())
+        }
     )
-    for col in candidates:
-        if col and col in maf.columns:
-            vaf = pd.to_numeric(maf[col], errors="coerce")
-            return (
-                vaf / 100 if vaf.max(skipna=True) and vaf.max(skipna=True) > 1 else vaf
-            )
-    if {"t_alt_count", "t_depth"}.issubset(maf.columns):
-        alt = pd.to_numeric(maf["t_alt_count"], errors="coerce")
-        depth = pd.to_numeric(maf["t_depth"], errors="coerce")
-        return alt / depth.replace(0, np.nan)
-    raise ValueError("No VAF column found and t_alt_count/t_depth are unavailable.")
+    return data[~repeated_variants(named)]
+
+
+def _draw_vaf_strips(ax, per_gene: dict[str, np.ndarray]) -> list:
+    """Draw one jittered strip and median bar per gene; return the n= texts."""
+    from . import style
+
+    jitter = np.random.default_rng(0)
+    for position, values in enumerate(per_gene.values()):
+        spread = 0.0 if len(values) == 1 else 0.22
+        ax.scatter(
+            position + jitter.uniform(-spread, spread, len(values)),
+            values,
+            s=26 if len(values) <= 50 else 10,
+            color=style.ACCENT,
+            alpha=0.75,
+            linewidths=0,
+            zorder=2,
+        )
+        ax.hlines(
+            np.median(values),
+            position - 0.32,
+            position + 0.32,
+            color=style.TEXT_COLOR,
+            linewidth=2,
+            zorder=3,
+        )
+    ax.set_xlim(-0.6, len(per_gene) - 0.4)
+    highest = max(values.max() for values in per_gene.values())
+    ax.set_ylim(-0.02, max(1.02, highest * 1.02))
+    ax.set_xticks(range(len(per_gene)), list(per_gene), fontstyle="italic")
+    ax.set_ylabel("VAF")
+    return [
+        ax.annotate(
+            f"n={len(values)}",
+            (position, 1),
+            xycoords=("data", "axes fraction"),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            color=style.TEXT_COLOR,
+        )
+        for position, values in enumerate(per_gene.values())
+    ]
 
 
 def plot_vaf(
     maf: pd.DataFrame,
     vaf_col: str | None = None,
     by: str | None = None,
-    figsize=(8, 5),
+    figsize: tuple[float, float] | None = None,
+    *,
+    genes: list[str] | None = None,
+    top: int | None = None,
+    ax: Axes | None = None,
+    save_path: str | os.PathLike | None = None,
+    dpi: int = 300,
 ):
-    """Draw VAF distribution, optionally grouped by a MAF column.
+    """Draw the VAF distribution of the cohort, of groups, or per gene.
 
-    A variant annotated to several genes counts once. With ``by``, it counts
-    once in each group it belongs to, so ``by="Hugo_Symbol"`` shows it for
-    every gene.
+    By default one histogram of all variants. With ``genes`` or ``top``, one
+    strip of points per gene with a bar at the median and the number of variants
+    above. ``by`` overlays one density histogram per value of a MAF column;
+    ``by="Hugo_Symbol"`` with more than three genes draws the gene strips (the
+    20 genes with most variants) because the overlay would be unreadable.
+
+    A variant annotated to several genes counts once, or once in each gene or
+    group it belongs to.
+
+    Parameters
+    ----------
+    maf : pd.DataFrame
+        MAF table.
+    vaf_col : str, optional
+        VAF column; by default resolved as in :func:`infer_vaf`.
+    by : str, optional
+        MAF column to group by.
+    figsize : tuple of float, optional
+        Figure size in inches; by default ``(8, 5)``, wider for many genes.
+        Ignored when ``ax`` is given.
+    genes : list of str, optional
+        Genes to draw, in this order.
+    top : int, optional
+        Draw the ``top`` genes with most variants, most first.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    save_path : str or os.PathLike, optional
+        Also save the figure to this file.
+    dpi : int, default 300
+        Resolution of the saved file.
+
+    Returns
+    -------
+    matplotlib.figure.Figure or matplotlib.axes.Axes
+        The new figure, or ``ax`` when it was given. What was drawn is recorded
+        in its ``pymaftools_summary`` attribute.
+
+    Raises
+    ------
+    ValueError
+        If ``vaf_col`` or ``by`` is not a column, no variant has a VAF, or none
+        of ``genes`` has one.
     """
     import matplotlib.pyplot as plt
 
     from . import style
 
-    data = maf.copy()
-    data["VAF"] = infer_vaf(data, vaf_col=vaf_col)
-    data = data.dropna(subset=["VAF"])
+    if by is not None and by not in maf.columns:
+        raise ValueError(
+            f"by={by!r} is not a MAF column; available columns: {list(maf.columns)}."
+        )
+    if genes is not None and top is not None:
+        raise ValueError("Pass either genes=[...] or top=N, not both.")
+    if top is not None and top < 1:
+        raise ValueError(f"top must be at least 1, got {top!r}.")
+    per_gene_view = genes is not None or top is not None
+    if per_gene_view and by not in (None, "Hugo_Symbol"):
+        raise ValueError(f"genes/top draw one strip per gene; drop by={by!r}.")
+
+    vaf = infer_vaf(maf, vaf_col=vaf_col)
+    data = maf.assign(VAF=vaf)[vaf.notna().to_numpy()]
     if data.empty:
         raise ValueError("No numeric VAF values available.")
-    fig, ax = plt.subplots(figsize=figsize)
-    if by and by in data.columns:
-        for label, sub in data.groupby(by):
-            sub = sub[~repeated_variants(sub)]
-            ax.hist(sub["VAF"], bins=30, alpha=0.5, label=str(label), density=True)
+    if by is not None and data[by].isna().all():
+        raise ValueError(f"Column {by!r} is empty for every variant with a VAF.")
+    if by == "Hugo_Symbol" and data[by].nunique() > _MAX_OVERLAID_GENES:
+        per_gene_view = True
+
+    summary = {
+        "plot_type": "vaf",
+        "vaf_col": vaf_col,
+        "n_events_without_vaf": int(vaf.isna().sum()),
+    }
+    notes = []
+    strips = {}
+    if per_gene_view:
+        _require_columns(data, ["Hugo_Symbol"])
+        data = _variants_per_gene(data.dropna(subset=["Hugo_Symbol"]))
+        counts = data["Hugo_Symbol"].astype(str).value_counts()
+        ranked = sorted(counts.index, key=lambda gene: (-counts[gene], gene))
+        if genes is None:
+            chosen = ranked[: top or _DEFAULT_TOP_GENES]
+        else:
+            requested = [genes] if isinstance(genes, str) else dict.fromkeys(genes)
+            chosen = [gene for gene in requested if gene in counts.index]
+            missing = [gene for gene in requested if gene not in counts.index]
+            if not chosen:
+                raise ValueError(
+                    f"None of genes={list(requested)} has a variant with a VAF. "
+                    f"Genes with most variants here: {ranked[:10]}."
+                )
+            if missing:
+                notes.append(f"genes without a variant with a VAF: {missing}")
+                warnings.warn(
+                    f"{len(missing)} requested gene(s) have no variant with a VAF "
+                    f"and are not drawn: {missing}.",
+                    UserWarning,
+                    stacklevel=_caller_stacklevel(),
+                )
+        values = data["VAF"].groupby(data["Hugo_Symbol"].astype(str))
+        strips = {gene: values.get_group(gene).to_numpy(float) for gene in chosen}
+
+    standalone = ax is None
+    if standalone:
+        if figsize is None:
+            figsize = (min(max(8, 1.5 + 0.55 * len(strips)), 24), 5)
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+    style.style_axes(ax)
+
+    if per_gene_view:
+        count_texts = _draw_vaf_strips(ax, strips)
+        if standalone:
+            fig.tight_layout()
+        _separate_tick_labels(ax)
+        if not _fit_text_row(fig, count_texts):
+            notes.append("too many genes for the width: n= labels are hidden")
+        subtitle = "bar = median, n = variants"
+        if genes is None:
+            subtitle = (
+                f"{len(strips)} of {len(ranked)} genes, most variants first; {subtitle}"
+            )
+        _title_above(fig, ax, "Variant Allele Frequency by Gene", subtitle, count_texts)
+        summary |= {
+            "layout": "gene_strips",
+            "genes": list(strips),
+            "n_variants": {gene: len(values) for gene, values in strips.items()},
+            "median_vaf": {
+                gene: float(np.median(values)) for gene, values in strips.items()
+            },
+        }
+        if min(map(len, strips.values())) < 3:
+            notes.append("some genes have fewer than 3 variants; ignore their median")
+    elif by is not None:
+        groups = {}
+        for label, sub in data.groupby(by, observed=True):
+            groups[str(label)] = sub.loc[~repeated_variants(sub), "VAF"]
+            ax.hist(
+                groups[str(label)], bins=30, alpha=0.5, label=str(label), density=True
+            )
         ax.legend(title=by, frameon=False)
         ax.set_ylabel("Density")
+        summary |= {
+            "layout": "grouped_histogram",
+            "by": by,
+            "n_variants": {label: len(values) for label, values in groups.items()},
+            "median_vaf": {
+                label: float(values.median()) for label, values in groups.items()
+            },
+        }
     else:
         data = data[~repeated_variants(data)]
         ax.hist(data["VAF"], bins=30, color=style.ACCENT, alpha=0.9)
         ax.set_ylabel("Variants")
-    ax.set_title("Variant Allele Frequency")
-    ax.set_xlabel("VAF")
-    style.style_axes(ax)
-    fig.tight_layout()
-    return fig
+        summary |= {
+            "layout": "histogram",
+            "n_variants": len(data),
+            "median_vaf": float(data["VAF"].median()),
+        }
+    if not per_gene_view:
+        ax.set_title("Variant Allele Frequency")
+        ax.set_xlabel("VAF")
+    if standalone:
+        fig.tight_layout()
+    summary["warnings"] = notes
+    return _finish_figure(fig, ax, standalone, summary, save_path, dpi)
 
 
 def _interaction_observation_frame(binary) -> pd.DataFrame:
