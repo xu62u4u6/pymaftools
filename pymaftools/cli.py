@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import re
 import sys
 import warnings
 from collections.abc import Callable, Sequence
@@ -29,6 +30,51 @@ from typing import Any
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_INVALID_INPUT = 2
+
+
+_CLI_WORDING = [
+    (re.compile(pattern, re.DOTALL), replacement)
+    for pattern, replacement in (
+        (
+            r"To merge each patient's samples first, add analysis_unit=.*$",
+            "To merge each patient's samples first, pass --analysis-unit patient.",
+        ),
+        (
+            r"consider stratifying by TMB or excluding hypermutators before "
+            r"interpreting individual pairs, e\.g\. table\.somatic_interactions\(.*$",
+            "consider excluding hypermutators before interpreting individual pairs.",
+        ),
+        (r"Pass e\.g\. top=(\d+)", r"Pass e.g. --top \1"),
+        (r"Pass e\.g\. alpha=([\d.]+)", r"Pass e.g. --alpha \1"),
+        (
+            r"call maf\.filter_maf\(MAF\.nonsynonymous_types\) first",
+            "leave out --all-classes",
+        ),
+        (
+            r"; pass render\(show_sample_labels=True\) to force them",
+            "; plots of fewer samples show them",
+        ),
+        (r"raise figsize/dpi", "raise --width or --dpi"),
+        (r"pass validate='warn'", "pass --validate warn"),
+        (
+            r"\(see the error's \.report for the full ingest report\)",
+            "(--json prints the full ingest report)",
+        ),
+        (r"Pass deduplicate=True to drop them", "Drop them from the file first"),
+        (
+            r"pass sample_ID=\.\.\. so files",
+            "write the real sample IDs into that column so files",
+        ),
+    )
+]
+"""Python-API advice in library messages, and what a CLI user can do instead."""
+
+
+def _cli_wording(message: str) -> str:
+    """Rewrite Python-API advice in ``message`` as the matching CLI flag."""
+    for pattern, replacement in _CLI_WORDING:
+        message = pattern.sub(replacement, message)
+    return message
 
 
 def _read_maf(path: str, validate: str, all_classes: bool):
@@ -258,6 +304,9 @@ def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
     classes = label_missing_classes(variants["Variant_Classification"]).value_counts()
     nonsynonymous = full.filter_maf(MAF.nonsynonymous_types)
     table = _gene_table(nonsynonymous, args)
+    # None means "unknown": no --samples table with complete patient IDs.
+    manifest = table.sample_manifest
+    samples_per_patient = None if manifest is None else manifest.patient_counts
     return {
         "command": "inspect",
         "ingest_report": report.to_dict() if report is not None else None,
@@ -265,6 +314,14 @@ def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
         "n_samples_with_events": int(full["sample_ID"].nunique()),
         "n_samples": int(table.shape[1]),
         "sample_universe_source": "samples_file" if args.samples else "maf_events",
+        "n_patients": (
+            None if samples_per_patient is None else int(len(samples_per_patient))
+        ),
+        "n_multi_sample_patients": (
+            None
+            if samples_per_patient is None
+            else int((samples_per_patient > 1).sum())
+        ),
         "n_genes": int(full["Hugo_Symbol"].nunique()),
         "n_nonsynonymous_events": int((~repeated_variants(nonsynonymous)).sum()),
         "variant_classification_counts": {
@@ -273,6 +330,26 @@ def cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
         "top_genes_nonsynonymous": _top_genes(table, args.top),
         "session": session_info(),
     }
+
+
+def _single_class_bar_options(maf, table, class_cmap: dict) -> dict[str, Any]:
+    """``add_bar`` options that key the count bars to the matrix legend.
+
+    When every event has the same class, the bars' own legend ("Missense") only
+    repeats the matrix legend ("Missense_Mutation"), so the bars take the matrix
+    colour and drop theirs. Empty when the bars need their own legend.
+    """
+    from .core.maf_io import label_missing_classes
+    from .core.variant_groups import FUNCTIONAL_GROUP
+
+    classes = label_missing_classes(maf["Variant_Classification"]).unique()
+    if len(classes) != 1 or classes[0] not in class_cmap:
+        return {}
+    (only_class,) = classes
+    if not table.eq(only_class).to_numpy().any():  # e.g. only Multi_Hit is drawn
+        return {}
+    group = FUNCTIONAL_GROUP.get(only_class, "Other")
+    return {"cmap": {group: class_cmap[only_class]}, "show_legend": False}
 
 
 def cmd_oncoplot(args: argparse.Namespace) -> dict[str, Any]:
@@ -291,9 +368,15 @@ def cmd_oncoplot(args: argparse.Namespace) -> dict[str, Any]:
     # Waterfall order: samples sorted by the mutation pattern of the plotted genes.
     table = table.sort_samples_by_mutations(top=table.shape[0])
     oncoplot = table.plot.oncoplot(figsize=(args.width, args.height)).main()
-    oncoplot = oncoplot.add_freq().add_bar("mutations_count", side="top").render()
+    bar_options = _single_class_bar_options(maf, table, oncoplot.cmap)
+    oncoplot = (
+        oncoplot.add_freq()
+        .add_bar("mutations_count", side="top", **bar_options)
+        .render()
+    )
     oncoplot.save(args.output, dpi=args.dpi)
     record = oncoplot.summary(dpi=args.dpi)
+    record["warnings"] = [_cli_wording(message) for message in record["warnings"]]
     record["samples_sorted_by"] = "sort_samples_by_mutations (plotted genes, waterfall)"
     if not args.samples:
         record["warnings"].append(
@@ -346,15 +429,15 @@ def cmd_interactions(args: argparse.Namespace) -> dict[str, Any]:
     for caught_warning in caught:
         message = str(caught_warning.message)
         if "several samples in this table" in message:
-            if args.samples and table.sample_manifest is not None:
-                cli_hint = " CLI fix: pass --analysis-unit patient."
-            else:
-                cli_hint = (
-                    " CLI fix: pass --samples <clinical.tsv> with a patient-ID "
-                    "column (or --patient-col NAME) and --analysis-unit patient."
+            message = _cli_wording(message)
+            if table.sample_manifest is None:
+                message += (
+                    " This needs --samples <clinical.tsv> with a patient-ID column "
+                    "(or --patient-col NAME)."
                 )
-            message = message + cli_hint
         warnings.warn(message, caught_warning.category, stacklevel=2)
+    # Tied FDR values are common; order them by the raw p-value.
+    stats = stats.sort_values(["adjusted_p_value", "p_value"], na_position="last")
     extra_params: dict[str, Any] = {"analysis_unit": args.analysis_unit}
     if getattr(args, "patient_col", None):
         extra_params["patient_col"] = args.patient_col
@@ -372,8 +455,17 @@ def cmd_interactions(args: argparse.Namespace) -> dict[str, Any]:
                 sep="\t" if args.output.endswith(".tsv") else ",",
                 index=False,
             )
-    record = dataframe_to_dict(stats, index=False)
-    record["command"] = "interactions"
+    parameters = stats.attrs[PROVENANCE_ATTR]["parameters"]
+    record = {
+        "command": "interactions",
+        "analysis_unit": args.analysis_unit,
+        "n_units_tested": int(
+            parameters["patient_count"]
+            if args.analysis_unit == "patient"
+            else table.shape[1]
+        ),
+        **dataframe_to_dict(stats, index=False),
+    }
     record["n_significant"] = (
         int(stats["is_significant"].sum()) if "is_significant" in stats else 0
     )
@@ -406,6 +498,11 @@ def _print_text(record: dict[str, Any]) -> None:
             f"  source guess: {report.get('source')}; "
             f"genome build: {', '.join(report.get('genome_builds') or []) or 'unknown'}"
         )
+        if record["n_patients"] is not None:
+            print(
+                f"  patients: {record['n_patients']} "
+                f"({record['n_multi_sample_patients']} with several samples)"
+            )
         for issue in report.get("issues") or []:
             print(f"  ISSUE: {issue}")
         for note in report.get("notes") or []:
@@ -424,7 +521,8 @@ def _print_text(record: dict[str, Any]) -> None:
         )
     elif command == "interactions":
         print(
-            f"{record['n_rows']} gene pairs tested, "
+            f"{record['n_rows']} gene pairs tested on {record['n_units_tested']} "
+            f"{record['analysis_unit']}s, "
             f"{record['n_significant']} significant"
         )
         for row in record["records"][:10]:
@@ -497,10 +595,21 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--top", type=int, default=10, help="genes to list")
     inspect.set_defaults(func=cmd_inspect)
 
-    onco = sub.add_parser("oncoplot", help="draw an oncoplot (+ JSON summary)")
+    onco = sub.add_parser(
+        "oncoplot",
+        help="draw an oncoplot (+ JSON summary)",
+        description="Draw an oncoplot and write a JSON summary next to it: "
+        "-o plot.png also writes plot.json (an existing file is overwritten) with "
+        "the genes, sample count, fill fraction, warnings and provenance of the "
+        "figure.",
+    )
     _add_maf_arguments(onco, validate_default="strict")
     onco.add_argument(
-        "-o", "--output", required=True, help="figure path (.png/.pdf/.svg)"
+        "-o",
+        "--output",
+        required=True,
+        help="figure path (.png/.pdf/.svg); the summary goes to the same name with "
+        ".json",
     )
     onco.add_argument("--top", type=int, default=20, help="most mutated genes to plot")
     onco.add_argument(
@@ -597,7 +706,12 @@ def _run(func: Callable[[argparse.Namespace], dict], args) -> tuple[int, dict]:
                 "message": str(error),
             }
             code = EXIT_ERROR
-    messages = list(dict.fromkeys(str(w.message) for w in caught))
+    if "message" in record:
+        record["message"] = _cli_wording(record["message"])
+    if record.get("ingest_report"):
+        report = record["ingest_report"]
+        report["issues"] = [_cli_wording(issue) for issue in report["issues"]]
+    messages = list(dict.fromkeys(_cli_wording(str(w.message)) for w in caught))
     if messages:
         record["python_warnings"] = messages
     return code, _envelope(record)

@@ -381,6 +381,8 @@ def test_cli_interactions_matches_python_api(capsys, table, tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         expected = somatic_interactions(table, top=6)
+    # The CLI orders tied FDR values by the raw p-value.
+    expected = expected.sort_values(["adjusted_p_value", "p_value"])
     assert record["n_rows"] == len(expected)
     assert [r["p_value"] for r in record["records"]] == pytest.approx(
         expected["p_value"].tolist()
